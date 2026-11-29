@@ -79,6 +79,8 @@ pub struct FrameworkApp {
     /// A drag that started in the ruler is moving the playhead.
     scrubbing: bool,
     pub snapping: bool,
+    /// The playhead snaps to clip edges when clicked or scrubbed.
+    pub playhead_snap: bool,
     /// On-screen clip and lane-header rectangles of the last frame.
     pub clip_rects: Vec<(ClipId, Rect)>,
     pub lane_rects: Vec<(TrackId, Rect)>,
@@ -123,6 +125,7 @@ impl FrameworkApp {
             marquee: None,
             scrubbing: false,
             snapping: true,
+            playhead_snap: true,
             clip_rects: Vec::new(),
             lane_rects: Vec::new(),
             pending: None,
@@ -885,6 +888,10 @@ impl FrameworkApp {
             );
             ui.toggle_value(&mut self.snapping, "Snap")
                 .on_hover_text("Snap clips to clip edges and the playhead");
+            ui.toggle_value(&mut self.playhead_snap, "Snap playhead")
+                .on_hover_text(
+                    "The playhead snaps to clip starts and ends; hold Shift to move it freely",
+                );
             ui.separator();
             ui.label(egui::RichText::new("Zoom").color(theme::TEXT_DIM));
             let width = self.timeline_width;
@@ -956,7 +963,10 @@ impl FrameworkApp {
                 self.marquee = None;
             }
         } else if let Some(pos) = response.interact_pointer_pos() {
-            let t = self.state.x_to_time((pos.x - origin).max(0.0));
+            let t = self.snap_playhead(
+                self.state.x_to_time((pos.x - origin).max(0.0)),
+                modifiers.shift,
+            );
             // A press in the ruler scrubs, also when the drag moves over the
             // lanes; empty lane space moves the playhead on click.
             if press.is_some_and(|p| p.x >= origin && !in_lanes(p)) {
@@ -999,6 +1009,22 @@ impl FrameworkApp {
                 self.state.scroll = (self.state.scroll + f64::from(delta)).max(0.0);
             }
         }
+    }
+
+    /// Snaps a playhead position to the nearest clip edge within
+    /// [`SNAP_PX`], unless playhead snapping is off or `free` (Shift held).
+    fn snap_playhead(&self, t: Time, free: bool) -> Time {
+        if !self.playhead_snap || free {
+            return t;
+        }
+        let threshold = (f64::from(SNAP_PX) / f64::from(self.state.zoom)
+            * Time::FLICKS_PER_SECOND as f64) as i64;
+        playback::edit_points(&self.state.project)
+            .into_iter()
+            .map(|p| (p, (p.flicks() - t.flicks()).abs()))
+            .filter(|(_, d)| *d <= threshold)
+            .min_by_key(|(_, d)| *d)
+            .map_or(t, |(p, _)| p)
     }
 
     /// Track indices in on-screen order (highest video lane first, then the
@@ -2871,6 +2897,32 @@ mod tests {
         }
         assert!(app.lane_scroll > 0.0);
         assert!(app.clip_rects.iter().any(|(c, _)| *c == id));
+    }
+
+    #[test]
+    fn playhead_snaps_to_clip_edges() {
+        let (ctx, mut app) = app_with_project();
+        frame(&mut app, &ctx, vec![]);
+        let id = image_clip(&app);
+        let r = rect_of(&app, id);
+        let end = app.state.project.clip(id).unwrap().end();
+        let ruler = pos2(r.right() - 4.0, r.top() - 3.0 - RULER_HEIGHT / 2.0);
+        frame(&mut app, &ctx, click(ruler));
+        assert_eq!(app.state.playhead, end);
+        // Shift moves it freely, as does turning snapping off.
+        let mut events = vec![Event::ModifiersChanged(Modifiers::SHIFT)];
+        events.extend(click(ruler));
+        frame(&mut app, &ctx, events);
+        frame(
+            &mut app,
+            &ctx,
+            vec![Event::ModifiersChanged(Modifiers::NONE)],
+        );
+        assert!(app.state.playhead < end);
+        app.state.set_playhead(Time::ZERO);
+        app.playhead_snap = false;
+        frame(&mut app, &ctx, click(ruler));
+        assert!(app.state.playhead < end && app.state.playhead > Time::ZERO);
     }
 
     #[test]
