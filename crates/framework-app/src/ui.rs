@@ -104,6 +104,8 @@ pub struct FrameworkApp {
     wake: egui::Context,
     #[cfg(target_os = "macos")]
     native_menu: Option<crate::menu::NativeMenu>,
+    /// Text-editing keys from the native menu, replayed in the next drawn frame.
+    text_keys: Vec<egui::Event>,
 }
 
 impl FrameworkApp {
@@ -144,6 +146,7 @@ impl FrameworkApp {
             wake: ctx.clone(),
             #[cfg(target_os = "macos")]
             native_menu: None,
+            text_keys: Vec::new(),
         };
         app.spawn_preview();
         app
@@ -283,6 +286,10 @@ impl FrameworkApp {
     /// Builds the whole UI for one frame.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        if !self.text_keys.is_empty() {
+            let keys = std::mem::take(&mut self.text_keys);
+            ctx.input_mut(|i| i.events.extend(keys));
+        }
         self.poll_preview(&ctx);
         self.menu_bar(ui);
         self.status_bar(ui);
@@ -713,14 +720,12 @@ impl FrameworkApp {
                     mac_cmd: cfg!(target_os = "macos"),
                     ..egui::Modifiers::COMMAND
                 };
-                ctx.input_mut(|i| {
-                    i.events.push(egui::Event::Key {
-                        key,
-                        physical_key: None,
-                        pressed: true,
-                        repeat: false,
-                        modifiers,
-                    });
+                self.text_keys.push(egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
                 });
             }
             (MenuAction::Ui(UiAction::Quit), _) => {
@@ -3165,6 +3170,9 @@ mod tests {
         ctx.memory_mut(|m| m.request_focus(id));
         app.native_menu_action(&ctx, MenuAction::Timeline(TimelineCommand::Undo));
         assert_eq!(app.state.project.tracks, edited);
+        assert_eq!(app.text_keys.len(), 1);
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.text_keys.is_empty());
         ctx.memory_mut(|m| m.surrender_focus(id));
         app.native_menu_action(&ctx, MenuAction::Timeline(TimelineCommand::Undo));
         assert_ne!(app.state.project.tracks, edited);
