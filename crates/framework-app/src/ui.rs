@@ -68,6 +68,7 @@ pub struct FrameworkApp {
     project_revision: u64,
     export_job: Option<ExportJob>,
     pub export_window: bool,
+    pub preset_browser: crate::presets::PresetBrowser,
     pub browser_tab: BrowserTab,
     pub actions: Vec<UiAction>,
     /// Width of the timeline's time area in the last frame, for zoom steps and fitting.
@@ -121,6 +122,7 @@ impl FrameworkApp {
             project_revision: 0,
             export_job: None,
             export_window: false,
+            preset_browser: Default::default(),
             browser_tab: BrowserTab::Media,
             actions: Vec::new(),
             timeline_width: 0.0,
@@ -297,6 +299,7 @@ impl FrameworkApp {
         self.timeline(ui);
         self.preview_panel(ui);
         self.export_dialog(&ctx);
+        self.preset_dialog(&ctx);
         self.unsaved_dialog(&ctx);
         self.handle_shortcuts(&ctx);
         let actions = std::mem::take(&mut self.actions);
@@ -384,7 +387,7 @@ impl FrameworkApp {
             UiAction::CancelPending => self.pending = None,
             UiAction::New => {
                 self.seek(Time::ZERO);
-                self.state = EditorState::default();
+                self.state.replace(EditorState::default());
                 self.touch();
             }
             UiAction::Open => {
@@ -1612,6 +1615,38 @@ impl FrameworkApp {
             });
     }
 
+    /// Restores the user's export presets saved by [`eframe::App::save`].
+    pub fn load_settings(&mut self, storage: &dyn eframe::Storage) {
+        if let Some(presets) = eframe::get_value(storage, PRESETS_KEY) {
+            self.state.set_user_presets(presets);
+        }
+    }
+
+    fn preset_dialog(&mut self, ctx: &egui::Context) {
+        if !self.preset_browser.open {
+            return;
+        }
+        let builtin = self.state.builtin_presets();
+        for action in self.preset_browser.show(ctx, &self.state.profiles, builtin) {
+            self.preset_action(action);
+        }
+    }
+
+    pub fn preset_action(&mut self, action: crate::presets::BrowserAction) {
+        use crate::presets::BrowserAction;
+        match action {
+            BrowserAction::Apply(i) => self.state.choose_profile(i),
+            BrowserAction::Save(name) => {
+                self.preset_browser.selected = self.state.save_preset(&name);
+            }
+            BrowserAction::Delete(i) => {
+                if self.state.delete_preset(i) {
+                    self.preset_browser.deleted(i);
+                }
+            }
+        }
+    }
+
     fn export_dialog(&mut self, ctx: &egui::Context) {
         let mut open = self.export_window;
         egui::Window::new("Export")
@@ -1619,24 +1654,13 @@ impl FrameworkApp {
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
-                let mut chosen = None;
-                egui::ComboBox::from_label("Profile")
-                    .selected_text(self.state.selected_profile().name.clone())
-                    .show_ui(ui, |ui| {
-                        for (i, p) in self.state.profiles.iter().enumerate() {
-                            let selected = self.state.export_profile == Some(i);
-                            if ui.selectable_label(selected, &p.name).clicked() {
-                                chosen = Some(i);
-                            }
-                        }
-                        ui.add_enabled(
-                            false,
-                            egui::Button::selectable(self.state.export_profile.is_none(), "Custom"),
-                        );
-                    });
-                if let Some(i) = chosen {
-                    self.state.choose_profile(i);
-                }
+                ui.horizontal(|ui| {
+                    ui.label("Preset");
+                    ui.label(egui::RichText::new(&self.state.selected_profile().name).strong());
+                    if ui.button("Choose or save presets…").clicked() {
+                        self.preset_browser.open_at(self.state.export_profile);
+                    }
+                });
                 export_settings_editor(ui, &mut self.state.export_settings.video);
                 self.state.sync_custom_profile();
                 ui.label(egui::RichText::new("H.264 / AAC · MP4").color(theme::TEXT_DIM));
@@ -1675,6 +1699,10 @@ impl FrameworkApp {
         self.export_window = open;
     }
 }
+
+/// Storage key of the user's export presets (a stable string, unlike egui's
+/// persisted memory, which is keyed by type and lost after upgrades).
+const PRESETS_KEY: &str = "export_presets";
 
 /// Free resolution, frame rate and bitrate fields of the export dialog.
 fn export_settings_editor(ui: &mut egui::Ui, video: &mut framework_core::VideoSettings) {
@@ -1820,6 +1848,10 @@ impl eframe::App for FrameworkApp {
             self.native_menu_action(ctx, action);
         }
         self.handle_close_request(ctx);
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, PRESETS_KEY, &self.state.user_presets());
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -2233,6 +2265,52 @@ mod tests {
         assert!((app.state.zoom * duration - app.timeline_width).abs() < 1.0);
         // The whole UI does not zoom.
         assert_eq!(ctx.zoom_factor(), 1.0);
+    }
+
+    #[test]
+    fn export_presets_are_saved_from_the_dialog_and_persist() {
+        #[derive(Default)]
+        struct Memory(std::collections::HashMap<String, String>);
+        impl eframe::Storage for Memory {
+            fn get_string(&self, key: &str) -> Option<String> {
+                self.0.get(key).cloned()
+            }
+            fn set_string(&mut self, key: &str, value: String) {
+                self.0.insert(key.into(), value);
+            }
+            fn remove_string(&mut self, key: &str) {
+                self.0.remove(key);
+            }
+            fn flush(&mut self) {}
+        }
+        let (ctx, mut app) = app_with_project();
+        app.export_window = true;
+        app.state.export_settings.video.bitrate_kbps = 7777;
+        let builtin = app.state.builtin_presets();
+        use crate::presets::BrowserAction;
+        app.preset_action(BrowserAction::Save("My preset".into()));
+        assert_eq!(app.state.export_profile, Some(builtin));
+        assert_eq!(app.preset_browser.selected, Some(builtin));
+        app.preset_browser.open_at(Some(builtin));
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.preset_browser.tile_rect(builtin).is_some());
+        app.preset_action(BrowserAction::Apply(0));
+        assert_eq!(app.state.export_profile, Some(0));
+        app.preset_action(BrowserAction::Delete(0));
+        app.preset_action(BrowserAction::Apply(builtin));
+        // New Project keeps the presets.
+        app.perform(UiAction::New, &ctx);
+        assert_eq!(app.state.user_presets().len(), 1);
+        let mut storage = Memory::default();
+        eframe::App::save(&mut app, &mut storage);
+        let mut reopened = FrameworkApp::new(&ctx);
+        assert!(reopened.state.user_presets().is_empty());
+        reopened.load_settings(&storage);
+        assert_eq!(reopened.state.user_presets()[0].video.bitrate_kbps, 7777);
+        storage.0.clear();
+        reopened.load_settings(&storage);
+        assert_eq!(reopened.state.user_presets().len(), 1);
     }
 
     #[test]

@@ -470,6 +470,70 @@ impl EditorState {
         }
     }
 
+    /// Number of built-in presets at the start of `profiles`; user presets follow.
+    pub fn builtin_presets(&self) -> usize {
+        ExportProfile::builtin().len()
+    }
+
+    pub fn user_presets(&self) -> &[ExportProfile] {
+        &self.profiles[self.builtin_presets().min(self.profiles.len())..]
+    }
+
+    /// Switches to `other` (a new or opened project), keeping the user presets.
+    pub fn replace(&mut self, other: Self) {
+        let presets = self.user_presets().to_vec();
+        *self = other;
+        self.set_user_presets(presets);
+    }
+
+    pub fn set_user_presets(&mut self, presets: Vec<ExportProfile>) {
+        self.profiles.truncate(self.builtin_presets());
+        self.profiles.extend(presets);
+    }
+
+    /// Saves the current export settings as a user preset (replacing one with
+    /// the same name) and selects it. Returns its index, or `None` for an empty name.
+    pub fn save_preset(&mut self, name: &str) -> Option<usize> {
+        let name = name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        let mut preset = self.export_settings.clone();
+        preset.name = name.to_owned();
+        preset.id = format!("user:{name}");
+        let builtin = self.builtin_presets();
+        let index = match self.profiles[builtin..].iter().position(|p| p.name == name) {
+            Some(i) => {
+                self.profiles[builtin + i] = preset;
+                builtin + i
+            }
+            None => {
+                self.profiles.push(preset);
+                self.profiles.len() - 1
+            }
+        };
+        self.choose_profile(index);
+        Some(index)
+    }
+
+    /// Deletes user preset `index`; built-in presets cannot be deleted.
+    pub fn delete_preset(&mut self, index: usize) -> bool {
+        if index < self.builtin_presets() || index >= self.profiles.len() {
+            return false;
+        }
+        self.profiles.remove(index);
+        self.export_profile = match self.export_profile {
+            Some(i) if i == index => {
+                self.export_settings.id = "custom".into();
+                self.export_settings.name = "Custom".into();
+                None
+            }
+            Some(i) if i > index => Some(i - 1),
+            other => other,
+        };
+        true
+    }
+
     /// Switches to "Custom" once the export settings no longer match the chosen preset.
     pub fn sync_custom_profile(&mut self) {
         let preset = self.export_profile.and_then(|i| self.profiles.get(i));
@@ -531,7 +595,7 @@ impl EditorState {
     pub fn open(&mut self, path: &Path) -> bool {
         match Project::load(path) {
             Ok(project) => {
-                *self = Self::new(project);
+                self.replace(Self::new(project));
                 let ext_ok = path
                     .extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case(framework_core::PROJECT_EXTENSION));
@@ -687,6 +751,33 @@ mod tests {
         // Fitting needs a non-empty project.
         s.zoom_to_fit(1000.0);
         assert_eq!(s.zoom, 100.0);
+    }
+
+    #[test]
+    fn user_presets_are_saved_replaced_and_deleted() {
+        let mut s = EditorState::default();
+        let builtin = s.builtin_presets();
+        assert_eq!(s.save_preset("  "), None);
+        s.export_settings.video.bitrate_kbps = 4321;
+        assert_eq!(s.save_preset(" Mine "), Some(builtin));
+        assert_eq!(s.export_profile, Some(builtin));
+        assert_eq!(s.selected_profile().name, "Mine");
+        s.export_settings.video.bitrate_kbps = 1234;
+        assert_eq!(s.save_preset("Mine"), Some(builtin));
+        assert_eq!(s.user_presets().len(), 1);
+        assert_eq!(s.user_presets()[0].video.bitrate_kbps, 1234);
+        assert_eq!(s.save_preset("Other"), Some(builtin + 1));
+        assert!(!s.delete_preset(0));
+        assert!(!s.delete_preset(99));
+        assert!(s.delete_preset(builtin));
+        assert_eq!(s.export_profile, Some(builtin));
+        assert!(s.delete_preset(builtin));
+        assert_eq!(s.export_profile, None);
+        assert_eq!(s.selected_profile().name, "Custom");
+        s.set_user_presets(vec![s.profiles[0].clone()]);
+        assert_eq!(s.profiles.len(), builtin + 1);
+        s.replace(EditorState::default());
+        assert_eq!(s.user_presets().len(), 1);
     }
 
     #[test]
