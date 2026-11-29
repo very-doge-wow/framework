@@ -83,6 +83,34 @@ impl Project {
         n
     }
 
+    /// Takes exactly these clips out of their groups; a group left with a
+    /// single clip is dissolved. Returns how many clips left a group.
+    pub fn remove_from_group(&mut self, ids: &[ClipId]) -> usize {
+        let mut n = 0;
+        let mut touched = HashSet::new();
+        for id in ids {
+            if let Ok(clip) = self.clip_mut(*id)
+                && let Some(group) = clip.group.take()
+            {
+                touched.insert(group);
+                n += 1;
+            }
+        }
+        for group in touched {
+            let members: Vec<ClipId> = self
+                .tracks
+                .iter()
+                .flat_map(|t| &t.clips)
+                .filter(|c| c.group == Some(group))
+                .map(|c| c.id)
+                .collect();
+            if let [single] = members[..] {
+                self.clip_mut(single).map(|c| c.group = None).ok();
+            }
+        }
+        n
+    }
+
     /// Length of the clip's source media, `None` for stills (images), which
     /// can be extended indefinitely.
     fn source_length(&self, clip: &Clip) -> Option<Time> {
@@ -250,6 +278,35 @@ impl Project {
     /// the number of removed clips.
     pub fn remove_clips(&mut self, ids: &[ClipId], ripple: bool) -> Result<usize, ProjectError> {
         let all = self.with_groups(ids);
+        self.remove_exact(&all, ripple)
+    }
+
+    /// Deletes exactly these clips, leaving the rest of their groups in place.
+    pub fn remove_single_clips(
+        &mut self,
+        ids: &[ClipId],
+        ripple: bool,
+    ) -> Result<usize, ProjectError> {
+        let removed = self.remove_exact(ids, ripple)?;
+        // Groups reduced to one clip are dissolved.
+        let lone: Vec<ClipId> = {
+            let mut count: HashMap<GroupId, Vec<ClipId>> = HashMap::new();
+            for c in self.tracks.iter().flat_map(|t| &t.clips) {
+                if let Some(g) = c.group {
+                    count.entry(g).or_default().push(c.id);
+                }
+            }
+            count
+                .into_values()
+                .filter(|v| v.len() == 1)
+                .flatten()
+                .collect()
+        };
+        self.remove_from_group(&lone);
+        Ok(removed)
+    }
+
+    fn remove_exact(&mut self, all: &[ClipId], ripple: bool) -> Result<usize, ProjectError> {
         let backup = self.tracks.clone();
         let mut removed = 0;
         let mut shifts: HashMap<GroupId, Time> = HashMap::new();
@@ -601,6 +658,28 @@ mod tests {
         let before = r.clone();
         assert!(r.remove_clips(&[a], true).is_err());
         assert_eq!(r, before);
+    }
+
+    #[test]
+    fn single_clips_leave_or_are_deleted_from_groups() {
+        let (mut p, a, b) = project();
+        let video = p.clip(a).unwrap().media;
+        let a1 = p.tracks[1].id;
+        let d = p
+            .add_clip(a1, Clip::new(video, s(0.0), s(0.0), s(4.0)))
+            .unwrap();
+        p.group_clips(&[a, b, d]).unwrap();
+        assert_eq!(p.remove_from_group(&[b, ClipId::new()]), 1);
+        assert!(p.clip(b).unwrap().group.is_none());
+        assert!(p.clip(a).unwrap().group.is_some());
+        // Deleting one of the remaining pair keeps the other, ungrouped.
+        assert_eq!(p.remove_single_clips(&[d], false).unwrap(), 1);
+        assert!(p.clip(d).is_none());
+        assert!(p.clip(a).unwrap().group.is_none());
+        // Removing one of two leaves a lone clip: its group is dissolved too.
+        p.group_clips(&[a, b]).unwrap();
+        assert_eq!(p.remove_from_group(&[a]), 1);
+        assert!(p.clip(b).unwrap().group.is_none());
     }
 
     #[test]

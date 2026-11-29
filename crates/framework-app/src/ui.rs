@@ -520,6 +520,13 @@ impl FrameworkApp {
                 // Shifted variants first: consume_key ignores an unrequested Shift.
                 let bindings = [
                     (shift_cmd, egui::Key::Z, C::Redo),
+                    (
+                        egui::Modifiers::COMMAND | egui::Modifiers::ALT,
+                        egui::Key::G,
+                        C::RemoveFromGroup,
+                    ),
+                    (egui::Modifiers::ALT, egui::Key::Delete, C::DeleteOnly),
+                    (egui::Modifiers::ALT, egui::Key::Backspace, C::DeleteOnly),
                     (shift_cmd, egui::Key::G, C::Ungroup),
                     (egui::Modifiers::COMMAND, egui::Key::Z, C::Undo),
                     (egui::Modifiers::COMMAND, egui::Key::Y, C::Redo),
@@ -1241,6 +1248,12 @@ impl FrameworkApp {
             TimelineCommand::Group => {
                 st.group_selection();
             }
+            TimelineCommand::DeleteOnly => {
+                st.delete_selected_only();
+            }
+            TimelineCommand::RemoveFromGroup => {
+                st.remove_selection_from_group();
+            }
             TimelineCommand::Ungroup => {
                 st.ungroup_selection();
             }
@@ -1730,6 +1743,10 @@ pub enum TimelineCommand {
     RippleDelete,
     Group,
     Ungroup,
+    /// Delete the selected clips but not the rest of their groups.
+    DeleteOnly,
+    /// Take the selected clips out of their groups.
+    RemoveFromGroup,
     SelectAll,
     Undo,
     Redo,
@@ -1754,6 +1771,15 @@ fn shortcut_label(cmd: bool, shift: bool, key: &str) -> String {
         s.push_str("Shift ");
     }
     s + key
+}
+
+/// Alt is called Option on macOS.
+fn alt_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Opt"
+    } else {
+        "Alt"
+    }
 }
 
 fn menu_item(ui: &mut egui::Ui, label: &str, shortcut: String) -> bool {
@@ -1781,15 +1807,25 @@ fn clip_menu(ui: &mut egui::Ui, commands: &mut Vec<TimelineCommand>) {
         ),
         ("Delete", shortcut_label(false, false, "Del"), C::Delete),
         (
+            "Delete only this clip",
+            format!("{} Del", alt_label()),
+            C::DeleteOnly,
+        ),
+        (
             "Ripple delete",
             shortcut_label(false, true, "Del"),
             C::RippleDelete,
         ),
         ("Group", shortcut_label(true, false, "G"), C::Group),
         ("Ungroup", shortcut_label(true, true, "G"), C::Ungroup),
+        (
+            "Remove from group",
+            format!("{}{} G", shortcut_label(true, false, ""), alt_label()),
+            C::RemoveFromGroup,
+        ),
     ];
     for (i, (label, shortcut, command)) in items.into_iter().enumerate() {
-        if i == 3 || i == 5 {
+        if i == 3 || i == 6 {
             ui.separator();
         }
         if menu_item(ui, label, shortcut) {
@@ -2812,7 +2848,7 @@ mod tests {
     fn menus_offer_all_commands() {
         let ctx = egui::Context::default();
         let mut found = Vec::new();
-        for y in (0..300).step_by(3) {
+        for y in (0..500).step_by(3) {
             let mut commands = Vec::new();
             let mut out = ctx.run_ui(input(click(pos2(40.0, y as f32))), |ui| {
                 clip_menu(ui, &mut commands);
@@ -2832,7 +2868,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(found.len(), 7 + 5, "{found:?}");
+        assert_eq!(found.len(), 9 + 5, "{found:?}");
         assert_eq!(shortcut_label(true, true, "G").split(' ').count(), 3);
     }
 
@@ -2894,6 +2930,19 @@ mod tests {
             vec![key(egui::Key::Delete, Modifiers::SHIFT)],
         );
         assert_eq!(app.state.status, "Ripple delete");
+        // Removing single clips from a group, deleting only one clip.
+        frame(&mut app, &ctx, vec![key(egui::Key::A, Modifiers::COMMAND)]);
+        frame(&mut app, &ctx, vec![key(egui::Key::G, Modifiers::COMMAND)]);
+        let one = app.state.project.tracks[0].clips[0].id;
+        app.state.selected_clips = vec![one];
+        frame(
+            &mut app,
+            &ctx,
+            vec![key(egui::Key::G, Modifiers::COMMAND | Modifiers::ALT)],
+        );
+        assert_eq!(app.state.status, "Removed from group");
+        frame(&mut app, &ctx, vec![key(egui::Key::Delete, Modifiers::ALT)]);
+        assert_eq!(app.state.status, "Deleted clip");
         // Lane commands.
         app.timeline_command(TimelineCommand::AddLane(TrackKind::Video));
         let lane = app.state.project.tracks[1].id;

@@ -341,6 +341,28 @@ impl EditorState {
         .is_some()
     }
 
+    /// Deletes only the selected clips, keeping the rest of their groups.
+    pub fn delete_selected_only(&mut self) -> bool {
+        let ids = self.selected_clips.clone();
+        self.edit("Deleted clip", |p| {
+            match p.remove_single_clips(&ids, false)? {
+                0 => Err(ProjectError::InvalidEdit("nothing selected")),
+                _ => Ok(()),
+            }
+        })
+        .is_some()
+    }
+
+    /// Takes the selected clips out of their groups.
+    pub fn remove_selection_from_group(&mut self) -> bool {
+        let ids = self.selected_clips.clone();
+        self.edit("Removed from group", |p| match p.remove_from_group(&ids) {
+            0 => Err(ProjectError::InvalidEdit("the selection is not grouped")),
+            _ => Ok(()),
+        })
+        .is_some()
+    }
+
     pub fn group_selection(&mut self) -> bool {
         let ids = self.selected_clips.clone();
         self.edit("Grouped", |p| p.group_clips(&ids)).is_some()
@@ -835,6 +857,21 @@ mod tests {
         for id in [a, c] {
             assert_eq!(st.project.clip(id).unwrap().end(), Time::from_seconds(1.0));
         }
+    }
+
+    #[test]
+    fn single_clip_group_edits() {
+        let (mut st, a, b) = editable();
+        st.selected_clips = vec![a];
+        assert!(!st.remove_selection_from_group());
+        st.select_all();
+        assert!(st.group_selection());
+        st.selected_clips = vec![a];
+        assert!(st.delete_selected_only());
+        assert!(st.project.clip(b).is_some());
+        assert!(!st.delete_selected_only());
+        st.select_all();
+        assert!(st.group_selection() || st.project.clip(b).unwrap().group.is_none());
     }
 
     #[test]
