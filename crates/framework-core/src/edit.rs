@@ -534,11 +534,13 @@ mod tests {
         assert_eq!(p.clip(b).unwrap().start, s(6.0));
         // A sub-frame member never makes an inward drag extend the group.
         let tiny = Time::from_flicks(10);
-        let piece = p.split_clips(&[d], p.clip(d).unwrap().end() - tiny)[0];
-        let other = p.clip(piece).unwrap().group;
-        assert!(other.is_some());
-        let partner = p.split_clips(&[a], p.clip(a).unwrap().end() - tiny)[0];
-        assert_eq!(p.clip(partner).unwrap().group, other);
+        let pieces = p.split_clips(&[a, d], s(6.0) - tiny);
+        let partner = pieces[0];
+        assert!(p.clip(partner).unwrap().group.is_some());
+        assert_eq!(
+            p.clip(partner).unwrap().group,
+            p.clip(pieces[1]).unwrap().group
+        );
         let start = p.clip(partner).unwrap().start;
         assert_eq!(p.trim_start(partner, start + s(1.0), min).unwrap(), start);
         let end = p.clip(partner).unwrap().end();
