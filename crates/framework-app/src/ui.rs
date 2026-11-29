@@ -73,7 +73,11 @@ pub struct FrameworkApp {
     /// Width of the timeline's time area in the last frame, for zoom steps and fitting.
     timeline_width: f32,
     drag: Option<ClipDrag>,
+    /// Vertical lane scroll offset in pixels, for timelines with many lanes.
+    lane_scroll: f32,
     marquee: Option<Marquee>,
+    /// A drag that started in the ruler is moving the playhead.
+    scrubbing: bool,
     pub snapping: bool,
     /// On-screen clip and lane-header rectangles of the last frame.
     pub clip_rects: Vec<(ClipId, Rect)>,
@@ -115,7 +119,9 @@ impl FrameworkApp {
             actions: Vec::new(),
             timeline_width: 0.0,
             drag: None,
+            lane_scroll: 0.0,
             marquee: None,
+            scrubbing: false,
             snapping: true,
             clip_rects: Vec::new(),
             lane_rects: Vec::new(),
@@ -954,11 +960,20 @@ impl FrameworkApp {
             // A press in the ruler scrubs, also when the drag moves over the
             // lanes; empty lane space moves the playhead on click.
             if press.is_some_and(|p| p.x >= origin && !in_lanes(p)) {
+                self.scrubbing = true;
+            }
+            // `press_origin` is gone on the release frame: remember the scrub,
+            // and treat a click in the ruler like one.
+            let ruler_click = response.clicked() && pos.x >= origin && !in_lanes(pos);
+            if self.scrubbing || ruler_click {
                 self.state.set_playhead(t);
             } else if response.clicked() && in_lanes(pos) {
                 self.state.set_playhead(t);
                 self.state.selected_clips.clear();
             }
+        }
+        if !down {
+            self.scrubbing = false;
         }
         // Anywhere over the timeline, also over clips and lane headers.
         if ui.rect_contains_pointer(rect) {
@@ -969,8 +984,18 @@ impl FrameworkApp {
                 let x = pointer.map_or(0.0, |p| (p.x - origin).max(0.0));
                 self.state.zoom_around(zoom, x);
             }
-            if scroll.x != 0.0 || scroll.y != 0.0 {
-                let delta = -(scroll.x + scroll.y) / self.state.zoom;
+            // The wheel scrolls lanes when they do not fit; horizontal
+            // scrolling (or Shift + wheel) always scrolls time.
+            let lanes = self.state.project.tracks.len() as f32 * TRACK_HEIGHT;
+            let max = (lanes - (rect.height() - RULER_HEIGHT)).max(0.0);
+            let mut time_scroll = scroll.x + scroll.y;
+            if max > 0.0 && scroll.y != 0.0 && !modifiers.shift {
+                self.lane_scroll -= scroll.y;
+                time_scroll = scroll.x;
+            }
+            self.lane_scroll = self.lane_scroll.clamp(0.0, max);
+            if time_scroll != 0.0 {
+                let delta = -time_scroll / self.state.zoom;
                 self.state.scroll = (self.state.scroll + f64::from(delta)).max(0.0);
             }
         }
@@ -986,7 +1011,7 @@ impl FrameworkApp {
             .into_iter()
             .enumerate()
             .map(|(row, i)| {
-                let top = rect.top() + RULER_HEIGHT + row as f32 * TRACK_HEIGHT;
+                let top = rect.top() + RULER_HEIGHT + row as f32 * TRACK_HEIGHT - self.lane_scroll;
                 (
                     i,
                     Rect::from_min_size(
@@ -1005,7 +1030,7 @@ impl FrameworkApp {
         let x0 = origin + self.state.time_to_x(clip.start);
         let x1 = origin + self.state.time_to_x(clip.end());
         let (top, bottom) = (
-            lane.top() + 3.0,
+            (lane.top() + 3.0).max(rect.top() + RULER_HEIGHT),
             (lane.top() + TRACK_HEIGHT - 5.0).min(rect.bottom()),
         );
         (x1 >= origin && x0 <= rect.right() && top < bottom).then(|| {
@@ -1050,26 +1075,32 @@ impl FrameworkApp {
             let header =
                 Rect::from_min_size(lane.min, Vec2::new(HEADER_WIDTH - 4.0, lane.height()));
             self.lane_rects.push((track, header));
-            ui.interact(header, ui.scope_id().with(("lane", track)), Sense::click())
-                .context_menu(|ui| lane_menu(ui, track, kind, commands));
             let (mute, solo) = Self::lane_buttons(header);
-            let tip = match kind {
-                TrackKind::Video => "Mute: hide this lane",
-                TrackKind::Audio => "Mute: silence this lane",
-            };
-            if ui
-                .interact(mute, ui.scope_id().with(("mute", track)), Sense::click())
-                .on_hover_text(tip)
-                .clicked()
-            {
-                commands.push(TimelineCommand::Mute(track));
-            }
-            if ui
-                .interact(solo, ui.scope_id().with(("solo", track)), Sense::click())
-                .on_hover_text("Solo: play only soloed lanes of this kind")
-                .clicked()
-            {
-                commands.push(TimelineCommand::Solo(track));
+            // Header controls only react while fully visible: lanes scroll
+            // underneath the ruler.
+            let visible =
+                Rect::from_min_max(Pos2::new(rect.left(), rect.top() + RULER_HEIGHT), rect.max);
+            if visible.contains_rect(mute) {
+                ui.interact(header, ui.scope_id().with(("lane", track)), Sense::click())
+                    .context_menu(|ui| lane_menu(ui, track, kind, commands));
+                let tip = match kind {
+                    TrackKind::Video => "Mute: hide this lane",
+                    TrackKind::Audio => "Mute: silence this lane",
+                };
+                if ui
+                    .interact(mute, ui.scope_id().with(("mute", track)), Sense::click())
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    commands.push(TimelineCommand::Mute(track));
+                }
+                if ui
+                    .interact(solo, ui.scope_id().with(("solo", track)), Sense::click())
+                    .on_hover_text("Solo: play only soloed lanes of this kind")
+                    .clicked()
+                {
+                    commands.push(TimelineCommand::Solo(track));
+                }
             }
             for (id, r) in clips {
                 self.clip_rects.push((id, r));
@@ -1313,6 +1344,11 @@ impl FrameworkApp {
             i += 1;
         }
 
+        // Lanes scroll underneath the ruler.
+        let painter = painter.with_clip_rect(Rect::from_min_max(
+            Pos2::new(rect.left(), rect.top() + RULER_HEIGHT),
+            rect.max,
+        ));
         let project = &self.state.project;
         let linked = project.with_groups(&self.state.selected_clips);
         let group_colors = group_colors(project);
@@ -1424,7 +1460,8 @@ impl FrameworkApp {
             );
         }
 
-        // Playhead.
+        // Playhead, across ruler and lanes.
+        let painter = ui.painter_at(rect);
         let x = origin + self.state.time_to_x(self.state.playhead);
         if x >= origin && x <= rect.right() {
             painter.line_segment(
@@ -1807,7 +1844,7 @@ fn clip_menu(ui: &mut egui::Ui, commands: &mut Vec<TimelineCommand>) {
         ),
         ("Delete", shortcut_label(false, false, "Del"), C::Delete),
         (
-            "Delete only this clip",
+            "Delete, keep linked clips",
             format!("{} Del", alt_label()),
             C::DeleteOnly,
         ),
@@ -2788,6 +2825,13 @@ mod tests {
             .state
             .x_to_time(i.center().x - (app.lane_rects[0].1.left() + HEADER_WIDTH));
         assert!((app.state.playhead - expected).flicks().abs() < Time::from_seconds(0.05).flicks());
+        // A single-frame click in the ruler moves the playhead too.
+        let click_at = pos2(i.center().x + 40.0, ruler.y);
+        frame(&mut app, &ctx, click(click_at));
+        let expected = app
+            .state
+            .x_to_time(click_at.x - (app.lane_rects[0].1.left() + HEADER_WIDTH));
+        assert!((app.state.playhead - expected).flicks().abs() < Time::from_seconds(0.05).flicks());
         // A grouped clip shows its link icon.
         app.timeline_command(TimelineCommand::Group);
         frame(&mut app, &ctx, vec![]);
@@ -2807,6 +2851,26 @@ mod tests {
         let id = app.state.project.add_clip(last, clip).unwrap();
         frame(&mut app, &ctx, vec![]);
         assert!(app.clip_rects.iter().all(|(c, _)| *c != id));
+        // The wheel scrolls the lanes into view.
+        let over = app.lane_rects[0].1.center() + vec2(300.0, 0.0);
+        for _ in 0..40 {
+            frame(
+                &mut app,
+                &ctx,
+                vec![
+                    Event::PointerMoved(over),
+                    Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: vec2(0.0, -400.0),
+                        modifiers: Modifiers::NONE,
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Wheel,
+                    },
+                ],
+            );
+        }
+        assert!(app.lane_scroll > 0.0);
+        assert!(app.clip_rects.iter().any(|(c, _)| *c == id));
     }
 
     #[test]
