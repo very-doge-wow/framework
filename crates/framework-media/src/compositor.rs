@@ -67,10 +67,9 @@ impl Compositor {
             .filter_map(|tr| tr.clip_at(t));
         for clip in clips {
             let transform = clip.transform.clamped();
-            // Invisible clips are not decoded at all, so their media need not exist.
-            if transform.opacity <= 0.0 {
-                continue;
-            }
+            // Invisible clips still get a box for the preview handles, but their
+            // media may be missing without failing the frame.
+            let invisible = transform.opacity <= 0.0;
             let Some(asset) = project.media(clip.media) else {
                 continue;
             };
@@ -80,15 +79,23 @@ impl Compositor {
                     e.into_mut()
                 }
                 e => {
-                    let reader = VideoReader::open(&source, asset.kind() == MediaKind::Image)?;
+                    let reader = match VideoReader::open(&source, asset.kind() == MediaKind::Image)
+                    {
+                        Ok(reader) => reader,
+                        Err(_) if invisible => continue,
+                        Err(e) => return Err(e),
+                    };
                     let fitter = Fitter::new(format::Pixel::RGBA, width, height);
                     e.insert_entry((source, reader, fitter)).into_mut()
                 }
             };
             let orientation = reader.orientation();
             let pixel_aspect = reader.pixel_aspect();
-            let Some(src) = reader.frame_at(clip.source_time(t))? else {
-                continue;
+            let src = match reader.frame_at(clip.source_time(t)) {
+                Ok(Some(src)) => src,
+                Ok(None) => continue,
+                Err(_) if invisible => continue,
+                Err(e) => return Err(e),
             };
             let unit = fitter.picture_size(src, orientation, pixel_aspect, 1.0);
             self.boxes.push(LayerBox {
@@ -96,6 +103,9 @@ impl Compositor {
                 width: f64::from(unit.0) / f64::from(width),
                 height: f64::from(unit.1) / f64::from(height),
             });
+            if invisible {
+                continue;
+            }
             let size = fitter.picture_size(src, orientation, pixel_aspect, transform.scale);
             let placement = Placement::new((width, height), size, &transform);
             if let Some(region) = placement.region() {

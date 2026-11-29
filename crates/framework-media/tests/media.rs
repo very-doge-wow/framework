@@ -350,7 +350,7 @@ fn preview_renders_layers_and_gaps() {
     broken.media[0].path = PathBuf::from("/nope.mp4");
     let mut r2 = PreviewRenderer::new(16, 16);
     assert!(r2.render(&broken, Time::from_seconds(0.1)).is_err());
-    // An invisible clip is skipped without opening its media.
+    // An invisible clip with missing media does not fail the frame.
     let id = broken.tracks[0].clips[0].id;
     let (ti, ci) = broken.locate(id).unwrap();
     broken.tracks[ti].clips[ci].transform.opacity = 0.0;
@@ -410,6 +410,11 @@ fn preview_composites_lower_lanes_under_transformed_clips() {
         "zoomed image fills the frame"
     );
     assert_eq!(img.layers.len(), 2);
+    // An invisible clip draws nothing but keeps its box for the preview handles.
+    project.tracks[ti].clips[ci].transform.opacity = 0.0;
+    let hidden = r.render(&project, Time::from_seconds(0.8)).unwrap();
+    assert_eq!(hidden.layers.len(), 2);
+    assert!(hidden.pixels[(16 * 32 + 1) * 4 + 1] < 150);
     project.tracks[ti].clips[ci].transform = framework_core::Transform {
         scale: 0.5,
         rotation: 45.0,
