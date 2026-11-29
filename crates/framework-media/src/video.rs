@@ -59,6 +59,8 @@ pub struct VideoReader {
     start_pts: i64,
     still: bool,
     current: Option<(Time, frame::Video)>,
+    /// Counts frames moved into `current`, identifying each decoded frame.
+    generation: u64,
     pending: Option<(Time, frame::Video)>,
     eof: bool,
     started: bool,
@@ -94,6 +96,7 @@ impl VideoReader {
             start_pts,
             still,
             current: None,
+            generation: 0,
             pending: None,
             eof: false,
             started: false,
@@ -161,11 +164,20 @@ impl VideoReader {
 
     /// Returns the frame that is visible at `t` (relative to the start of the media).
     pub fn frame_at(&mut self, t: Time) -> Result<Option<&frame::Video>, MediaError> {
+        Ok(self.frame_with_id(t)?.map(|(_, f)| f))
+    }
+
+    /// Like [`Self::frame_at`], plus a number that changes with every decoded frame.
+    pub(crate) fn frame_with_id(
+        &mut self,
+        t: Time,
+    ) -> Result<Option<(u64, &frame::Video)>, MediaError> {
         if self.still {
             if self.current.is_none() {
                 self.current = self.decode_next()?;
+                self.generation += 1;
             }
-            return Ok(self.current.as_ref().map(|(_, f)| f));
+            return Ok(self.current.as_ref().map(|(_, f)| (self.generation, f)));
         }
 
         let behind = self.current.as_ref().is_some_and(|(ct, _)| t < *ct);
@@ -187,6 +199,7 @@ impl VideoReader {
                 Some((pt, _)) if *pt <= t || self.current.is_none() => {
                     let first = self.current.is_none() && *pt > t;
                     self.current = self.pending.take();
+                    self.generation += 1;
                     if first {
                         break;
                     }
@@ -198,7 +211,7 @@ impl VideoReader {
             .current
             .as_ref()
             .filter(|(ct, _)| *ct <= t + LEAD_IN_TOLERANCE)
-            .map(|(_, f)| f))
+            .map(|(_, f)| (self.generation, f)))
     }
 }
 
@@ -318,7 +331,7 @@ fn orient(src: &frame::Video, o: Orientation) -> frame::Video {
 /// Source format, width, height and scaled width/height a cached scaler was built for.
 type ScalerKey = (format::Pixel, u32, u32, u32, u32);
 /// Identifies a decoded frame and the region requested from it.
-type RegionKey = (Option<i64>, usize, Orientation, (u32, u32), [u32; 4]);
+type RegionKey = (u64, Orientation, (u32, u32), [u32; 4]);
 
 /// Fits frames of arbitrary size and format into a fixed-size canvas,
 /// preserving aspect ratio (letterboxing / pillarboxing).
@@ -387,18 +400,12 @@ impl Fitter {
     /// zooms stay cheap. Returns the image and its top-left corner in the picture.
     pub(crate) fn picture_region(
         &mut self,
-        src: &frame::Video,
+        (frame, src): (u64, &frame::Video),
         o: Orientation,
         (w, h): (u32, u32),
         [x0, y0, x1, y1]: [u32; 4],
     ) -> Result<(&frame::Video, u32, u32), MediaError> {
-        let id = (
-            src.pts(),
-            src.data(0).as_ptr() as usize,
-            o,
-            (w, h),
-            [x0, y0, x1, y1],
-        );
+        let id = (frame, o, (w, h), [x0, y0, x1, y1]);
         if self.region.as_ref().is_none_or(|(k, ..)| *k != id) {
             let (image, px, py) = self.scale_region(src, o, (w, h), [x0, y0, x1, y1])?;
             self.region = Some((id, image, px, py));
@@ -679,25 +686,25 @@ mod tests {
         assert_eq!(fitter.picture_size(&src, turns(0), 1.0, 1.0), (8, 4));
         assert_eq!(fitter.picture_size(&src, turns(0), 1.0, 0.5), (4, 2));
         let (out, x, y) = fitter
-            .picture_region(&src, turns(1), (4, 8), [0, 0, 4, 8])
+            .picture_region((0, &src), turns(1), (4, 8), [0, 0, 4, 8])
             .unwrap();
         assert_eq!((out.width(), out.height(), x, y), (4, 8, 0, 0));
         // Only the right half of an unscaled picture: its pixels, at its position.
         let mut same = Fitter::new(format::Pixel::RGBA, 4, 2);
         let (out, x, y) = same
-            .picture_region(&src, turns(0), (4, 2), [2, 0, 4, 2])
+            .picture_region((0, &src), turns(0), (4, 2), [2, 0, 4, 2])
             .unwrap();
         assert_eq!((out.width(), out.height(), x, y), (2, 2, 2, 0));
         assert_eq!(red(out, 0, 0), red(&src, 2, 0));
         // A 4× zoom only scales the visible part (crops snap to even source pixels).
         let (out, x, y) = same
-            .picture_region(&src, turns(0), (16, 8), [8, 4, 12, 8])
+            .picture_region((0, &src), turns(0), (16, 8), [8, 4, 12, 8])
             .unwrap();
         assert_eq!((out.width(), out.height(), x, y), (8, 8, 8, 0));
         // The same request again reuses the scaled picture.
         let first = out.data(0).as_ptr();
         let (again, ..) = same
-            .picture_region(&src, turns(0), (16, 8), [8, 4, 12, 8])
+            .picture_region((0, &src), turns(0), (16, 8), [8, 4, 12, 8])
             .unwrap();
         assert_eq!(again.data(0).as_ptr(), first);
         // 2×2 stored pixels: square fits 4×4 in an 8×4 canvas, 2:1 pixels fill it.

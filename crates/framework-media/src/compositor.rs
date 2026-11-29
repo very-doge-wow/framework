@@ -103,8 +103,8 @@ impl Compositor {
             };
             let orientation = reader.orientation();
             let pixel_aspect = reader.pixel_aspect();
-            let src = match reader.frame_at(clip.source_time(t)) {
-                Ok(Some(src)) => src,
+            let (frame, src) = match reader.frame_with_id(clip.source_time(t)) {
+                Ok(Some(found)) => found,
                 Ok(None) => continue,
                 Err(_) if invisible => continue,
                 Err(e) => return Err(e),
@@ -121,7 +121,8 @@ impl Compositor {
             let size = fitter.picture_size(src, orientation, pixel_aspect, transform.scale);
             let placement = Placement::new((width, height), size, &transform);
             if let Some(region) = placement.region() {
-                let (picture, px, py) = fitter.picture_region(src, orientation, size, region)?;
+                let (picture, px, py) =
+                    fitter.picture_region((frame, src), orientation, size, region)?;
                 placement.draw(&mut self.canvas, picture, (px, py), transform.opacity);
             }
         }
