@@ -28,7 +28,9 @@ pub fn init() {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
         ffmpeg_next::init().expect("failed to initialise FFmpeg");
-        ffmpeg_next::log::set_level(ffmpeg_next::log::Level::Error);
+        // Decoders log recoverable stream glitches (e.g. H.264 "mmco" messages
+        // after seeking) as errors; real failures reach us as error codes.
+        ffmpeg_next::log::set_level(ffmpeg_next::log::Level::Fatal);
     });
 }
 
