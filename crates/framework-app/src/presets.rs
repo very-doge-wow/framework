@@ -202,8 +202,12 @@ pub struct PresetBrowser {
     /// Index into the profile list of the highlighted tile.
     pub selected: Option<usize>,
     pub new_name: String,
+    /// Whether "Built-in" (0) and "My presets" (1) are collapsed.
+    pub collapsed: [bool; 2],
     /// Tiles drawn in the last frame, by profile index.
     tiles: Vec<(usize, Rect)>,
+    /// Section headers drawn in the last frame.
+    headers: [Option<Rect>; 2],
 }
 
 impl PresetBrowser {
@@ -258,14 +262,8 @@ impl PresetBrowser {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        self.section(ui, "Built-in", profiles, 0..builtin, &mut actions);
-                        self.section(
-                            ui,
-                            "My presets",
-                            profiles,
-                            builtin..profiles.len(),
-                            &mut actions,
-                        );
+                        self.section(ui, false, profiles, 0..builtin, &mut actions);
+                        self.section(ui, true, profiles, builtin..profiles.len(), &mut actions);
                     });
             });
         if actions.iter().any(|a| matches!(a, BrowserAction::Apply(_))) {
@@ -317,30 +315,47 @@ impl PresetBrowser {
     fn section(
         &mut self,
         ui: &mut egui::Ui,
-        title: &str,
+        custom: bool,
         profiles: &[ExportProfile],
         range: Range<usize>,
         actions: &mut Vec<BrowserAction>,
     ) {
-        let custom = title != "Built-in";
-        ui.label(RichText::new(title).strong().size(15.0));
         let total = range.len();
         let shown: Vec<usize> = range
             .filter(|&i| self.filter.matches(&profiles[i]))
             .collect();
-        if shown.is_empty() {
-            let hint = if total == 0 {
-                "No custom presets yet. Save the current settings below."
-            } else {
-                "No presets match the search and filters."
-            };
-            ui.label(RichText::new(hint).color(theme::TEXT_DIM));
+        let name = if custom { "My presets" } else { "Built-in" };
+        let count = if shown.len() == total {
+            format!("{total}")
+        } else {
+            format!("{} of {total}", shown.len())
+        };
+        let title = RichText::new(format!("{name} ({count})"))
+            .strong()
+            .size(15.0);
+        let collapsed = &mut self.collapsed[usize::from(custom)];
+        let header = egui::CollapsingHeader::new(title)
+            .id_salt(name)
+            .open(Some(!*collapsed))
+            .show_unindented(ui, |ui| {
+                if shown.is_empty() {
+                    let hint = if total == 0 {
+                        "No custom presets yet. Save the current settings below."
+                    } else {
+                        "No presets match the search and filters."
+                    };
+                    ui.label(RichText::new(hint).color(theme::TEXT_DIM));
+                }
+                ui.horizontal_wrapped(|ui| {
+                    for &i in &shown {
+                        self.tile(ui, i, &profiles[i], custom, actions);
+                    }
+                });
+            });
+        if header.header_response.clicked() {
+            self.collapsed[usize::from(custom)] ^= true;
         }
-        ui.horizontal_wrapped(|ui| {
-            for i in shown {
-                self.tile(ui, i, &profiles[i], custom, actions);
-            }
-        });
+        self.headers[usize::from(custom)] = Some(header.header_response.rect);
         ui.add_space(10.0);
     }
 
@@ -659,6 +674,30 @@ mod tests {
         assert_eq!(b.visible_selection(&profiles), None);
         b.filter.query.clear();
         assert_eq!(b.visible_selection(&profiles), Some(0));
+    }
+
+    #[test]
+    fn sections_collapse() {
+        let ctx = egui::Context::default();
+        let mut profiles = ExportProfile::builtin()[..2].to_vec();
+        profiles.push(profile("Mine", 1080, 1080, 25, 5000));
+        let mut b = PresetBrowser::default();
+        b.open_at(None);
+        run(&ctx, &mut b, &profiles, vec![]);
+        run(&ctx, &mut b, &profiles, vec![]);
+        assert!(b.tile_rect(0).is_some());
+        let header = b.headers[0].expect("header").left_center() + vec2(40.0, 0.0);
+        run(
+            &ctx,
+            &mut b,
+            &profiles,
+            press(header, PointerButton::Primary),
+        );
+        assert_eq!(b.collapsed, [true, false]);
+        for _ in 0..20 {
+            run(&ctx, &mut b, &profiles, vec![]);
+        }
+        assert!(b.tile_rect(0).is_none() && b.tile_rect(2).is_some());
     }
 
     #[test]
