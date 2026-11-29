@@ -257,7 +257,10 @@ mod tests {
     fn project_with_tone() -> Project {
         let dir = std::env::temp_dir().join(format!("framework-audio-out-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let wav = dir.join("tone.wav");
+        // One file per test: tests run in parallel.
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let wav = dir.join(format!("tone-{n}.wav"));
         framework_media::synthetic::write_test_wav(&wav, 8000, 1, 1.0, 440).unwrap();
         let mut p = Project::new("t");
         let info = framework_media::probe(&wav).unwrap();

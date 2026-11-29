@@ -11,6 +11,8 @@ fn main() -> eframe::Result<()> {
             if let Some(storage) = cc.storage {
                 app.load_settings(storage);
             }
+            #[cfg(target_os = "macos")]
+            app.install_native_menu();
             if let Some(path) = &project {
                 app.open_project(path);
             }
