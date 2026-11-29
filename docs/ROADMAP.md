@@ -70,7 +70,8 @@ publishes a tagged release.
 - [ ] Generators: solid colour and gradient clips (text via phase 3) and the
       **Generators** browser tab. — [#20](https://github.com/very-doge-wow/framework/issues/20)
 - [x] Export UX: profile picker, custom profile editor (resolution, fps,
-      bitrate), background rendering with progress and cancel. — [#7](https://github.com/very-doge-wow/framework/issues/7)
+      bitrate), saved user presets, background rendering with progress and
+      cancel. — [#7](https://github.com/very-doge-wow/framework/issues/7)
 - [x] `.fwk` project file: Save (references) and Collect and save (embedded
       media). — [#22](https://github.com/very-doge-wow/framework/issues/22)
 - [ ] Keyboard shortcuts: full default set, remappable in Settings. — [#23](https://github.com/very-doge-wow/framework/issues/23)

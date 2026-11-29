@@ -68,6 +68,8 @@ pub struct FrameworkApp {
     project_revision: u64,
     export_job: Option<ExportJob>,
     pub export_window: bool,
+    /// Name typed for "Save preset" in the export dialog.
+    pub preset_name: String,
     pub browser_tab: BrowserTab,
     pub actions: Vec<UiAction>,
     /// Width of the timeline's time area in the last frame, for zoom steps and fitting.
@@ -105,6 +107,7 @@ impl FrameworkApp {
             project_revision: 0,
             export_job: None,
             export_window: false,
+            preset_name: String::new(),
             browser_tab: BrowserTab::Media,
             actions: Vec::new(),
             timeline_width: 0.0,
@@ -121,6 +124,9 @@ impl FrameworkApp {
             preview_quality: PreviewQuality::default(),
             wake: ctx.clone(),
         };
+        if let Some(presets) = ctx.data_mut(|d| d.get_persisted(presets_id())) {
+            app.state.set_user_presets(presets);
+        }
         app.spawn_preview();
         app
     }
@@ -944,6 +950,12 @@ impl FrameworkApp {
             });
     }
 
+    /// Keeps the user's export presets between launches (egui's persisted memory).
+    fn store_presets(&self, ctx: &egui::Context) {
+        let presets = self.state.user_presets().to_vec();
+        ctx.data_mut(|d| d.insert_persisted(presets_id(), presets));
+    }
+
     fn export_dialog(&mut self, ctx: &egui::Context) {
         let mut open = self.export_window;
         egui::Window::new("Export")
@@ -955,7 +967,11 @@ impl FrameworkApp {
                 egui::ComboBox::from_label("Profile")
                     .selected_text(self.state.selected_profile().name.clone())
                     .show_ui(ui, |ui| {
+                        let builtin = self.state.builtin_presets();
                         for (i, p) in self.state.profiles.iter().enumerate() {
+                            if i == builtin {
+                                ui.separator();
+                            }
                             let selected = self.state.export_profile == Some(i);
                             if ui.selectable_label(selected, &p.name).clicked() {
                                 chosen = Some(i);
@@ -969,6 +985,32 @@ impl FrameworkApp {
                 if let Some(i) = chosen {
                     self.state.choose_profile(i);
                 }
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.preset_name)
+                            .hint_text("Preset name")
+                            .desired_width(140.0),
+                    );
+                    let name = self.preset_name.trim().to_owned();
+                    if ui
+                        .add_enabled(!name.is_empty(), egui::Button::new("Save preset"))
+                        .clicked()
+                    {
+                        self.state.save_preset(&name);
+                        self.preset_name.clear();
+                        self.store_presets(ctx);
+                    }
+                    let user = self
+                        .state
+                        .export_profile
+                        .filter(|&i| i >= self.state.builtin_presets());
+                    if let Some(i) = user
+                        && ui.button("Delete preset").clicked()
+                    {
+                        self.state.delete_preset(i);
+                        self.store_presets(ctx);
+                    }
+                });
                 export_settings_editor(ui, &mut self.state.export_settings.video);
                 self.state.sync_custom_profile();
                 ui.label(egui::RichText::new("H.264 / AAC · MP4").color(theme::TEXT_DIM));
@@ -1006,6 +1048,10 @@ impl FrameworkApp {
             });
         self.export_window = open;
     }
+}
+
+fn presets_id() -> egui::Id {
+    egui::Id::unique("user-export-presets")
 }
 
 /// Free resolution, frame rate and bitrate fields of the export dialog.
@@ -1355,6 +1401,27 @@ mod tests {
         assert!((app.state.zoom * duration - app.timeline_width).abs() < 1.0);
         // The whole UI does not zoom.
         assert_eq!(ctx.zoom_factor(), 1.0);
+    }
+
+    #[test]
+    fn export_presets_are_saved_from_the_dialog_and_persist() {
+        let (ctx, mut app) = app_with_project();
+        app.export_window = true;
+        app.preset_name = "My preset".into();
+        app.state.export_settings.video.bitrate_kbps = 7777;
+        let builtin = app.state.builtin_presets();
+        assert_eq!(
+            app.state.save_preset(&app.preset_name.clone()),
+            Some(builtin)
+        );
+        // The dialog lists the user preset and offers to delete it.
+        frame(&mut app, &ctx, vec![]);
+        app.store_presets(&ctx);
+        let reopened = FrameworkApp::new(&ctx);
+        assert_eq!(reopened.state.user_presets()[0].video.bitrate_kbps, 7777);
+        app.state.delete_preset(builtin);
+        app.store_presets(&ctx);
+        assert!(FrameworkApp::new(&ctx).state.user_presets().is_empty());
     }
 
     #[test]
