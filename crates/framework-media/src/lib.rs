@@ -4,6 +4,7 @@
 //! (see `vcpkg.json`), which is why the whole project is GPL-3.0-or-later.
 
 mod audio;
+mod compositor;
 mod error;
 mod export;
 mod preview;
@@ -13,6 +14,7 @@ mod video;
 
 pub use audio::AudioReader;
 pub use audio::OUTPUT_CHANNELS;
+pub use compositor::LayerBox;
 pub use error::MediaError;
 pub use export::{AudioMixer, ExportProgress, export};
 pub use preview::{PreviewRenderer, RgbaImage};
@@ -26,7 +28,9 @@ pub fn init() {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
         ffmpeg_next::init().expect("failed to initialise FFmpeg");
-        ffmpeg_next::log::set_level(ffmpeg_next::log::Level::Error);
+        // Decoders log recoverable stream glitches (e.g. H.264 "mmco" messages
+        // after seeking) as errors; real failures reach us as error codes.
+        ffmpeg_next::log::set_level(ffmpeg_next::log::Level::Fatal);
     });
 }
 

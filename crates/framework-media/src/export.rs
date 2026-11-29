@@ -1,13 +1,11 @@
 use crate::MediaError;
 use crate::audio::{AudioReader, OUTPUT_CHANNELS};
-use crate::video::{Fitter, VideoReader};
+use crate::compositor::Compositor;
 use ffmpeg_next::{
-    ChannelLayout, Dictionary, Packet, codec, color, encoder, format, frame,
+    ChannelLayout, Dictionary, Packet, codec, color, encoder, format, frame, software::scaling,
     util::format::sample::Type,
 };
-use framework_core::{
-    Clip, ClipId, ExportProfile, MediaAsset, MediaKind, Project, Time, TrackKind,
-};
+use framework_core::{ClipId, ExportProfile, MediaKind, Project, Time};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -220,17 +218,6 @@ impl Muxer {
     }
 }
 
-/// The topmost visible video/image clip at `t`, if any.
-pub(crate) fn top_video_clip(project: &Project, t: Time) -> Option<(&Clip, &MediaAsset)> {
-    project
-        .tracks
-        .iter()
-        .rev()
-        .filter(|tr| tr.kind == TrackKind::Video && !tr.hidden && project.lane_active(tr))
-        .find_map(|tr| tr.clip_at(t))
-        .and_then(|clip| project.media(clip.media).map(|m| (clip, m)))
-}
-
 /// Mixes the audio of all unmuted tracks, keeping decoders open between calls.
 /// Shared by export and editor playback.
 pub struct AudioMixer {
@@ -302,8 +289,8 @@ impl AudioMixer {
 
 /// Renders the whole project to `output` using `profile`.
 ///
-/// Video tracks are composited by taking the topmost visible clip at each
-/// frame; audio from all unmuted tracks is mixed. The file is rendered to
+/// All visible video tracks are composited with their transforms and alpha;
+/// audio from all unmuted tracks is mixed. The file is rendered to
 /// `<output>.partial` and only replaces `output` on success.
 pub fn export(
     project: &Project,
@@ -344,12 +331,18 @@ fn render(
 
     let mut muxer = Muxer::create(output, profile, true)?;
     let frame_size = muxer.audio_frame_size() as i64;
-    let mut fitter = Fitter::new(
+    let (width, height) = (profile.video.width, profile.video.height);
+    let mut compositor = Compositor::new(width, height).pixels_only();
+    let mut rgba = frame::Video::new(format::Pixel::RGBA, width, height);
+    let mut to_yuv = scaling::Context::get(
+        format::Pixel::RGBA,
+        width,
+        height,
         format::Pixel::YUV420P,
-        profile.video.width,
-        profile.video.height,
-    );
-    let mut video_readers: HashMap<ClipId, VideoReader> = HashMap::new();
+        width,
+        height,
+        scaling::Flags::BICUBIC,
+    )?;
     let mut mixer = AudioMixer::new(rate);
     let mut audio_pos = 0i64;
     let mut samples = Vec::with_capacity(frame_size as usize * OUTPUT_CHANNELS);
@@ -359,31 +352,14 @@ fn render(
             return Err(MediaError::Cancelled);
         }
         let t = Time::from_frames(index, fps);
-        let mut canvas = match top_video_clip(project, t) {
-            Some((clip, asset)) => {
-                let reader = match video_readers.entry(clip.id) {
-                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(e) => e.insert(VideoReader::open(
-                        &asset.source(),
-                        asset.kind() == MediaKind::Image,
-                    )?),
-                };
-                let orientation = reader.orientation();
-                let pixel_aspect = reader.pixel_aspect();
-                match reader.frame_at(clip.source_time(t))? {
-                    Some(src) => fitter.fit(src, orientation, pixel_aspect)?,
-                    None => fitter.black(),
-                }
-            }
-            None => fitter.black(),
-        };
-        video_readers.retain(|id, _| {
-            project
-                .tracks
-                .iter()
-                .flat_map(|tr| &tr.clips)
-                .any(|c| c.id == *id && c.end() > t)
-        });
+        let pixels = compositor.render(project, t, |c| c.end() > t)?;
+        let stride = rgba.stride(0);
+        let row = width as usize * 4;
+        for (y, src) in pixels.chunks_exact(row).enumerate() {
+            rgba.data_mut(0)[y * stride..y * stride + row].copy_from_slice(src);
+        }
+        let mut canvas = frame::Video::empty();
+        to_yuv.run(&rgba, &mut canvas)?;
         muxer.write_video(&mut canvas, index)?;
 
         let target = Time::from_frames(index + 1, fps)

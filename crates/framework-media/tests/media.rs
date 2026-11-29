@@ -308,6 +308,17 @@ fn export_errors_and_cancellation() {
     let out = tmp("gone-out.mp4");
     assert!(export(&p, &profile, &out, &AtomicBool::new(false), |_| {}).is_err());
     assert!(!out.exists());
+    // Invisible clips are not decoded for export, so their media may be gone.
+    for track in &mut p.tracks {
+        track
+            .clips
+            .retain(|c| c.media == id && track.kind == TrackKind::Video);
+        for clip in &mut track.clips {
+            clip.transform.opacity = 0.0;
+            clip.audio_detached = true;
+        }
+    }
+    export(&p, &profile, &out, &AtomicBool::new(false), |_| {}).unwrap();
 
     assert_eq!(
         ExportProgress {
@@ -350,6 +361,11 @@ fn preview_renders_layers_and_gaps() {
     broken.media[0].path = PathBuf::from("/nope.mp4");
     let mut r2 = PreviewRenderer::new(16, 16);
     assert!(r2.render(&broken, Time::from_seconds(0.1)).is_err());
+    // An invisible clip with missing media does not fail the frame.
+    let id = broken.tracks[0].clips[0].id;
+    let (ti, ci) = broken.locate(id).unwrap();
+    broken.tracks[ti].clips[ci].transform.opacity = 0.0;
+    assert!(r2.render(&broken, Time::from_seconds(0.1)).is_ok());
 }
 
 #[test]
@@ -360,4 +376,89 @@ fn synthetic_wav_error_path() {
         synthetic::write_test_video(Path::new("/no/such/dir/x.mp4"), (16, 16), 10, 1, false)
             .is_err()
     );
+}
+
+#[test]
+fn preview_composites_lower_lanes_under_transformed_clips() {
+    let mut project = layered_project();
+    // The image (V2) overlaps the video (V1) from 0.5 s to 1 s.
+    let image = project
+        .tracks
+        .iter()
+        .flat_map(|t| &t.clips)
+        .find(|c| c.start == Time::from_seconds(0.5))
+        .unwrap()
+        .id;
+    let (ti, ci) = project.locate(image).unwrap();
+    project.tracks[ti].clips[ci].transform = framework_core::Transform {
+        x: 0.25,
+        scale: 0.5,
+        opacity: 0.5,
+        ..Default::default()
+    };
+    let mut r = PreviewRenderer::new(32, 32);
+    let img = r.render(&project, Time::from_seconds(0.8)).unwrap();
+    let px = |x: u32, y: u32| {
+        let i = ((y * 32 + x) * 4) as usize;
+        [img.pixels[i], img.pixels[i + 1], img.pixels[i + 2]]
+    };
+    // Left half: only the grey video. Right of centre: half-transparent green over it.
+    let [lr, lg, lb] = px(4, 16);
+    let grey = lr.abs_diff(lg) < 8 && lb.abs_diff(lg) < 8 && lg > 10;
+    assert!(grey, "video {lr} {lg} {lb}");
+    let [rr, rg, _] = px(24, 16);
+    assert!(rg > lg + 40 && rr < rg, "blend {rr} {rg}");
+
+    // A 4× zoom (only the visible part is scaled) and a rotation render too.
+    let (ti, ci) = project.locate(image).unwrap();
+    project.tracks[ti].clips[ci].transform = framework_core::Transform {
+        scale: 4.0,
+        ..Default::default()
+    };
+    let img = r.render(&project, Time::from_seconds(0.8)).unwrap();
+    assert!(
+        img.pixels[(16 * 32 + 1) * 4 + 1] > 150,
+        "zoomed image fills the frame"
+    );
+    assert_eq!(img.layers.len(), 2);
+    // An invisible clip draws nothing but keeps its box for the preview handles.
+    project.tracks[ti].clips[ci].transform.opacity = 0.0;
+    let hidden = r.render(&project, Time::from_seconds(0.8)).unwrap();
+    assert_eq!(hidden.layers.len(), 2);
+    assert!(hidden.pixels[(16 * 32 + 1) * 4 + 1] < 150);
+    project.tracks[ti].clips[ci].transform = framework_core::Transform {
+        scale: 0.5,
+        rotation: 45.0,
+        ..Default::default()
+    };
+    let img = r.render(&project, Time::from_seconds(0.8)).unwrap();
+    let centre = img.pixels[(16 * 32 + 16) * 4 + 1];
+    let corner = img.pixels[(9 * 32 + 9) * 4 + 1];
+    assert!(
+        centre > 150 && corner < centre,
+        "rotated diamond {centre} {corner}"
+    );
+}
+
+#[test]
+fn transparent_images_show_the_lanes_below() {
+    let f = fixtures();
+    let png = tmp("half-transparent.png");
+    synthetic::write_test_png_rgba(&png, (16, 16), [255, 255, 255, 0]).unwrap();
+    let mut p = Project::new("alpha");
+    let video = asset(&mut p, &f.video);
+    let image = asset(&mut p, &png);
+    let v1 = p.default_track_for(MediaKind::Video);
+    p.append_media(v1, video).unwrap();
+    let v2 = p.add_track(TrackKind::Video);
+    p.add_clip(
+        v2,
+        Clip::new(image, Time::ZERO, Time::ZERO, Time::from_seconds(1.0)),
+    )
+    .unwrap();
+    let mut r = PreviewRenderer::new(16, 16);
+    let img = r.render(&p, Time::from_seconds(0.5)).unwrap();
+    let centre = &img.pixels[(8 * 16 + 8) * 4..(8 * 16 + 8) * 4 + 3];
+    assert!(centre.iter().all(|&c| c < 200), "white shows: {centre:?}");
+    assert!(centre[1] > 10, "video hidden: {centre:?}");
 }

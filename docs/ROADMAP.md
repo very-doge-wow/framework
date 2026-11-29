@@ -58,8 +58,16 @@ publishes a tagged release.
 - [ ] Timeline polish: ripple trim/insert, marquee selection, dragging media
       from the pool onto lanes, vertical lane scrolling. — [#3](https://github.com/very-doge-wow/framework/issues/3)
 - [ ] Compositing: per-clip transform (position, scale, rotation, crop,
-      opacity), keyframes, transparency for images (alpha).
+      opacity), keyframes, transparency for images (alpha). Done: all visible
+      lanes are layered with alpha; position, scale, rotation and opacity are
+      edited in the inspector or with handles on the preview. Open: crop,
+      keyframes (#41), GPU compositor.
       — [#4](https://github.com/very-doge-wow/framework/issues/4)
+- [ ] Keyframes for practically every adjustable setting (transforms, effect
+      parameters and toggles, grading, volume): a keyframe icon per setting
+      that shows whether it is animated, a keyframe lane between preview and
+      timeline, and removing keyframes per setting, per clip or everywhere.
+      — [#41](https://github.com/very-doge-wow/framework/issues/41)
 - [ ] Media management: import of video/image/audio, thumbnails, waveforms,
       relinking missing media, optional proxy generation. — [#5](https://github.com/very-doge-wow/framework/issues/5)
 - [ ] Transitions: cross dissolve, dip to colour, wipes, slide/push, zoom,
@@ -83,6 +91,8 @@ publishes a tagged release.
       definition as the in-window menu bar on Windows/Linux.
 - [ ] Consolidate clips: join through edits, compound clips, render in
       place. — [#35](https://github.com/very-doge-wow/framework/issues/35)
+- [ ] "Set clip duration…" in the clip context menu: trims or extends a clip
+      (and its group) from its current start. — [#43](https://github.com/very-doge-wow/framework/issues/43)
 - [ ] UI redesign: design system (palette, typography, spacing, motion),
       bundled UI font and icon set, custom controls, cleaner layout; mockups
       approved by the maintainer first. — [#29](https://github.com/very-doge-wow/framework/issues/29)

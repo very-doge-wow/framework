@@ -5,7 +5,9 @@ use uuid::Uuid;
 
 /// Current on-disk project format version. Bump when the schema changes in a
 /// way that older readers cannot handle and add a migration in [`Project::from_json`].
-pub const PROJECT_FORMAT_VERSION: u32 = 2;
+pub const PROJECT_FORMAT_VERSION: u32 = 3;
+/// Version 3 added clip transforms; projects without them are still written as 2.
+const TRANSFORM_FORMAT_VERSION: u32 = 3;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProjectError {
@@ -180,6 +182,56 @@ impl TrackKind {
     }
 }
 
+/// Where and how a video or image clip is drawn on the output frame.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Transform {
+    /// Horizontal offset of the picture centre, as a fraction of the output width.
+    pub x: f64,
+    /// Vertical offset of the picture centre, as a fraction of the output height (down is positive).
+    pub y: f64,
+    /// Size relative to fitting the whole picture into the frame.
+    pub scale: f64,
+    /// 0 is invisible, 1 is opaque.
+    pub opacity: f64,
+    /// Clockwise rotation around the picture centre, in degrees.
+    pub rotation: f64,
+}
+
+impl Transform {
+    pub const IDENTITY: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        scale: 1.0,
+        opacity: 1.0,
+        rotation: 0.0,
+    };
+    pub const MIN_SCALE: f64 = 0.01;
+    pub const MAX_SCALE: f64 = 4.0;
+
+    pub fn is_identity(&self) -> bool {
+        *self == Self::IDENTITY
+    }
+
+    /// The same transform with every value in its valid range.
+    pub fn clamped(self) -> Self {
+        let finite = |v: f64, d: f64| if v.is_finite() { v } else { d };
+        Self {
+            x: finite(self.x, 0.0).clamp(-2.0, 2.0),
+            y: finite(self.y, 0.0).clamp(-2.0, 2.0),
+            scale: finite(self.scale, 1.0).clamp(Self::MIN_SCALE, Self::MAX_SCALE),
+            opacity: finite(self.opacity, 1.0).clamp(0.0, 1.0),
+            rotation: finite(self.rotation, 0.0).clamp(-3600.0, 3600.0),
+        }
+    }
+}
+
+impl Default for Transform {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
 /// A placement of (part of) a media asset on a track.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Clip {
@@ -197,6 +249,8 @@ pub struct Clip {
     /// it is not mixed twice.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub audio_detached: bool,
+    #[serde(default, skip_serializing_if = "Transform::is_identity")]
+    pub transform: Transform,
 }
 
 impl Clip {
@@ -209,6 +263,7 @@ impl Clip {
             duration,
             group: None,
             audio_detached: false,
+            transform: Transform::IDENTITY,
         }
     }
 
@@ -411,8 +466,22 @@ impl Project {
         }
     }
 
+    /// Serialises the project with the oldest format version that can read it,
+    /// so older editors refuse files whose features they would drop on save.
     pub fn to_json(&self) -> Result<String, ProjectError> {
-        Ok(serde_json::to_string_pretty(self)?)
+        let transforms = self
+            .tracks
+            .iter()
+            .flat_map(|t| &t.clips)
+            .any(|c| !c.transform.is_identity());
+        let mut value = serde_json::to_value(self)?;
+        value["format_version"] = if transforms {
+            TRANSFORM_FORMAT_VERSION
+        } else {
+            2
+        }
+        .into();
+        Ok(serde_json::to_string_pretty(&value)?)
     }
 
     pub fn from_json(json: &str) -> Result<Self, ProjectError> {
@@ -427,13 +496,53 @@ impl Project {
                 supported: PROJECT_FORMAT_VERSION,
             });
         }
-        Ok(serde_json::from_str(json)?)
+        // Once loaded, the project is in the current model.
+        let mut project: Self = serde_json::from_str(json)?;
+        project.format_version = PROJECT_FORMAT_VERSION;
+        Ok(project)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transform_defaults_clamps_and_serializes() {
+        let mut clip = Clip::new(
+            MediaId::new(),
+            Time::ZERO,
+            Time::ZERO,
+            Time::from_seconds(1.0),
+        );
+        assert!(clip.transform.is_identity());
+        let json = serde_json::to_string(&clip).unwrap();
+        assert!(!json.contains("transform"));
+        clip.transform.scale = 0.5;
+        let json = serde_json::to_string(&clip).unwrap();
+        let back: Clip = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.transform.scale, 0.5);
+        assert_eq!(back.transform.opacity, 1.0);
+        let wild = Transform {
+            x: f64::NAN,
+            y: -9.0,
+            scale: 99.0,
+            opacity: -1.0,
+            rotation: f64::INFINITY,
+        }
+        .clamped();
+        assert_eq!(
+            wild,
+            Transform {
+                x: 0.0,
+                y: -2.0,
+                scale: Transform::MAX_SCALE,
+                opacity: 0.0,
+                rotation: 0.0,
+            }
+        );
+        assert_eq!(Transform::default(), Transform::IDENTITY);
+    }
 
     fn video_asset(seconds: f64) -> MediaAsset {
         MediaAsset::new(
@@ -501,6 +610,36 @@ mod tests {
         p.append_media(v1, m).unwrap();
         let back = Project::from_json(&p.to_json().unwrap()).unwrap();
         assert_eq!(p, back);
+    }
+
+    #[test]
+    fn format_version_follows_the_features_used() {
+        let mut p = Project::new("v");
+        let m = p.add_media(MediaAsset::new(
+            "a.png",
+            MediaInfo {
+                kind: MediaKind::Image,
+                duration: None,
+                video: None,
+                audio: None,
+            },
+        ));
+        let v1 = p.tracks[0].id;
+        let id = p
+            .add_clip(
+                v1,
+                Clip::new(m, Time::ZERO, Time::ZERO, Time::from_seconds(1.0)),
+            )
+            .unwrap();
+        let version = |p: &Project| -> u64 {
+            let v: serde_json::Value = serde_json::from_str(&p.to_json().unwrap()).unwrap();
+            v["format_version"].as_u64().unwrap()
+        };
+        assert_eq!(version(&p), 2);
+        let (t, c) = p.locate(id).unwrap();
+        p.tracks[t].clips[c].transform.opacity = 0.5;
+        assert_eq!(version(&p), 3);
+        assert!(Project::from_json(&p.to_json().unwrap()).is_ok());
     }
 
     #[test]

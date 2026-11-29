@@ -53,10 +53,20 @@ pub fn write_test_video(
 }
 
 /// Writes a single-colour PNG image.
-pub fn write_test_png(
+pub fn write_test_png(path: &Path, size: (u32, u32), rgb: [u8; 3]) -> Result<(), MediaError> {
+    write_png(path, size, format::Pixel::RGB24, &rgb)
+}
+
+/// Writes a single-colour PNG image with an alpha channel (`rgba[3]` is the alpha).
+pub fn write_test_png_rgba(path: &Path, size: (u32, u32), rgba: [u8; 4]) -> Result<(), MediaError> {
+    write_png(path, size, format::Pixel::RGBA, &rgba)
+}
+
+fn write_png(
     path: &Path,
     (width, height): (u32, u32),
-    rgb: [u8; 3],
+    pixel: format::Pixel,
+    colour: &[u8],
 ) -> Result<(), MediaError> {
     crate::init();
     let mut output = format::output_as(path, "image2").map_err(|source| MediaError::Open {
@@ -69,17 +79,18 @@ pub fn write_test_png(
         .video()?;
     enc.set_width(width);
     enc.set_height(height);
-    enc.set_format(format::Pixel::RGB24);
+    enc.set_format(pixel);
     enc.set_time_base((1, 1));
     let mut enc = enc.open_with(Dictionary::new())?;
     let mut st = output.add_stream(png)?;
     st.set_parameters(&enc);
     output.write_header()?;
-    let mut f = frame::Video::new(format::Pixel::RGB24, width, height);
+    let mut f = frame::Video::new(pixel, width, height);
     let stride = f.stride(0);
+    let bpp = colour.len();
     for row in f.data_mut(0).chunks_mut(stride) {
-        for px in row[..width as usize * 3].as_chunks_mut::<3>().0 {
-            px.copy_from_slice(&rgb);
+        for px in row[..width as usize * bpp].chunks_exact_mut(bpp) {
+            px.copy_from_slice(colour);
         }
     }
     f.set_pts(Some(0));

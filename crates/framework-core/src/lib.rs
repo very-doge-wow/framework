@@ -13,6 +13,7 @@ pub use package::{PROJECT_EXTENSION, PROJECT_MIME, SaveMode};
 pub use profile::{AudioCodec, AudioSettings, Container, ExportProfile, VideoCodec, VideoSettings};
 pub use project::{
     AudioStreamInfo, Clip, ClipId, EmbeddedLocation, GroupId, MediaAsset, MediaId, MediaInfo,
-    MediaKind, Project, ProjectError, ProjectSettings, Track, TrackId, TrackKind, VideoStreamInfo,
+    MediaKind, Project, ProjectError, ProjectSettings, Track, TrackId, TrackKind, Transform,
+    VideoStreamInfo,
 };
 pub use time::{Rational, Time};

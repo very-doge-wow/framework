@@ -34,3 +34,8 @@ codegen-units = 1
 
 [profile.dev.package."*"]
 opt-level = 2
+
+# Pixel loops in the compositor are far too slow unoptimised for interactive
+# preview in debug builds (`make run`).
+[profile.dev.package.framework-media]
+opt-level = 2

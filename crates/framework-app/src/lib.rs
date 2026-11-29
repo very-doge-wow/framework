@@ -1,6 +1,7 @@
 //! The Framework desktop editor (egui/eframe with the wgpu renderer).
 
 pub mod audio_out;
+pub mod canvas;
 pub mod menu;
 pub mod playback;
 pub mod presets;
