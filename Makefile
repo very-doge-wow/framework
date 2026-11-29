@@ -15,7 +15,8 @@ else
 endif
 
 # Every cargo call needs FFmpeg on the build and library paths.
-ENV := eval "$$(scripts/ffmpeg-env.sh | sed 's/^/export /')" &&
+# Read line by line so paths with spaces stay intact.
+ENV := while IFS= read -r kv; do export "$$kv"; done < <(scripts/ffmpeg-env.sh) &&
 
 .PHONY: help setup ffmpeg build release run cli fmt lint test check coverage deny package install clean
 
@@ -29,8 +30,12 @@ endif
 	@command -v cargo >/dev/null || { echo "Install Rust from https://rustup.rs"; exit 1; }
 	@$(MAKE) --no-print-directory ffmpeg
 
-ffmpeg: ## Build the pinned FFmpeg + x264 if it is missing
-	@ls -d vcpkg_installed/*-release >/dev/null 2>&1 || scripts/vcpkg-install.sh
+ffmpeg: vcpkg_installed/.stamp ## Build the pinned FFmpeg + x264 if missing or outdated
+
+# Rebuilt when the pins in vcpkg.json or the install script change.
+vcpkg_installed/.stamp: vcpkg.json scripts/vcpkg-install.sh
+	scripts/vcpkg-install.sh
+	touch $@
 
 build: ffmpeg ## Debug build of the editor and CLI
 	$(ENV) cargo build --locked --bin framework --bin framework-cli
