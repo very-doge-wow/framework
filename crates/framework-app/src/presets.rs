@@ -170,7 +170,15 @@ impl PresetFilter {
         let hay = keywords(p);
         let hay: Vec<&str> = words(&hay).collect();
         let query = self.query.to_lowercase();
-        words(&query).all(|word| hay.iter().any(|h| h.starts_with(word)))
+        query.split_whitespace().all(|term| {
+            // "9:16" or "2160×3840" must match in order, the last word as a prefix.
+            let term: Vec<&str> = words(term).collect();
+            let Some((last, init)) = term.split_last() else {
+                return true;
+            };
+            hay.windows(term.len())
+                .any(|w| w[..init.len()] == *init && w[init.len()].starts_with(last))
+        })
     }
 }
 
@@ -533,6 +541,13 @@ mod tests {
         assert!(!f.matches(&uhd30));
         f.query = "1080 h.264".into();
         assert!(f.matches(&reel) && !f.matches(&uhd));
+        let wide = profile("Wide", 1920, 1080, 30, 8000);
+        for q in ["9:16", "1080×1920", "1080x19"] {
+            f.query = q.into();
+            assert!(f.matches(&reel) && !f.matches(&wide), "{q}");
+        }
+        f.query = ":".into();
+        assert!(f.matches(&reel));
         f.query = "vertical".into();
         assert!(f.matches(&reel) && !f.matches(&uhd));
         f.query.clear();
