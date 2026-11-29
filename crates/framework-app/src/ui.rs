@@ -1159,7 +1159,7 @@ impl FrameworkApp {
                             clip: id,
                             origin: pos,
                             lane_scroll: self.lane_scroll,
-                            time_scroll: self.state.scroll,
+                            origin_secs: self.x_to_secs(rect, pos.x),
                         });
                     }
                 }
@@ -1192,7 +1192,7 @@ impl FrameworkApp {
         }
         if let Some(drag) = self.drag {
             if ui.input(|i| i.pointer.primary_down()) {
-                self.update_drag(ui, drag);
+                self.update_drag(ui, rect, drag);
             } else {
                 let label = match drag.kind {
                     DragKind::Move => "Moved",
@@ -1205,7 +1205,12 @@ impl FrameworkApp {
     }
 
     /// Re-applies the ongoing drag to the project as it was when the drag started.
-    fn update_drag(&mut self, ui: &egui::Ui, drag: ClipDrag) {
+    /// Timeline time under screen `x`, unclamped so it stays linear.
+    fn x_to_secs(&self, rect: Rect, x: f32) -> f64 {
+        f64::from(x - rect.left() - HEADER_WIDTH) / f64::from(self.state.zoom) + self.state.scroll
+    }
+
+    fn update_drag(&mut self, ui: &egui::Ui, rect: Rect, drag: ClipDrag) {
         let (Some(pos), Some(before)) = (
             ui.input(|i| i.pointer.interact_pos()),
             self.state.gesture_start().cloned(),
@@ -1216,9 +1221,7 @@ impl FrameworkApp {
             return;
         };
         let zoom = f64::from(self.state.zoom);
-        let dx = Time::from_seconds(
-            f64::from(pos.x - drag.origin.x) / zoom + (self.state.scroll - drag.time_scroll),
-        );
+        let dx = Time::from_seconds(self.x_to_secs(rect, pos.x) - drag.origin_secs);
         let ids = if self.state.selected_clips.contains(&clip.id) {
             self.state.selected_clips.clone()
         } else {
@@ -1754,10 +1757,10 @@ struct ClipDrag {
     kind: DragKind,
     clip: ClipId,
     origin: Pos2,
-    /// Lane and time scroll when the drag started, so scrolling mid-drag
-    /// keeps the clip under the pointer.
+    /// Lane scroll and timeline time (seconds) under the pointer at the press,
+    /// so scrolling or zooming mid-drag keeps the clip under the pointer.
     lane_scroll: f32,
-    time_scroll: f64,
+    origin_secs: f64,
 }
 
 /// Box selection in the timeline; `base` is kept when Shift/Cmd was held.
@@ -2688,6 +2691,44 @@ mod tests {
         let moved = app.state.project.clip(id).unwrap().start - start;
         assert!(
             (moved - Time::from_seconds(1.0)).flicks().abs() < Time::from_seconds(0.05).flicks()
+        );
+    }
+
+    #[test]
+    fn zooming_during_a_drag_does_not_move_the_clip() {
+        let (ctx, mut app) = app_with_project();
+        app.snapping = false;
+        frame(&mut app, &ctx, vec![]);
+        let id = image_clip(&app);
+        let clip = app.state.project.clip(id).cloned().unwrap();
+        let r = rect_of(&app, id);
+        let left = r.left() - app.state.time_to_x(clip.start);
+        let c = r.center();
+        frame(
+            &mut app,
+            &ctx,
+            vec![
+                Event::PointerMoved(c),
+                pointer(c, PointerButton::Primary, true),
+            ],
+        );
+        frame(
+            &mut app,
+            &ctx,
+            vec![Event::PointerMoved(c + vec2(20.0, 0.0))],
+        );
+        frame(&mut app, &ctx, vec![Event::PointerMoved(c)]);
+        app.state.zoom_around(2.0, c.x - left);
+        frame(&mut app, &ctx, vec![Event::PointerMoved(c)]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![pointer(c, PointerButton::Primary, false)],
+        );
+        let moved = app.state.project.clip(id).unwrap().start - clip.start;
+        assert!(
+            moved.flicks().abs() < Time::from_seconds(0.05).flicks(),
+            "{moved:?}"
         );
     }
 
