@@ -244,14 +244,14 @@ fn accelerator(s: Shortcut) -> Option<muda::accelerator::Accelerator> {
         "Z" => Code::KeyZ,
         _ => return None,
     };
-    let mut mods = Modifiers::SUPER;
+    let mut mods = Modifiers::META;
     if s.shift {
         mods |= Modifiers::SHIFT;
     }
     if s.alt {
         mods |= Modifiers::ALT;
     }
-    Some(Accelerator::new(Some(mods), code))
+    Some(Accelerator::new(mods, code))
 }
 
 #[cfg(test)]
