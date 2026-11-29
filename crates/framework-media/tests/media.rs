@@ -361,3 +361,35 @@ fn synthetic_wav_error_path() {
             .is_err()
     );
 }
+
+#[test]
+fn preview_composites_lower_lanes_under_transformed_clips() {
+    let mut project = layered_project();
+    // The image (V2) overlaps the video (V1) from 0.5 s to 1 s.
+    let image = project
+        .tracks
+        .iter()
+        .flat_map(|t| &t.clips)
+        .find(|c| c.start == Time::from_seconds(0.5))
+        .unwrap()
+        .id;
+    let (ti, ci) = project.locate(image).unwrap();
+    project.tracks[ti].clips[ci].transform = framework_core::Transform {
+        x: 0.25,
+        scale: 0.5,
+        opacity: 0.5,
+        ..Default::default()
+    };
+    let mut r = PreviewRenderer::new(32, 32);
+    let img = r.render(&project, Time::from_seconds(0.8)).unwrap();
+    let px = |x: u32, y: u32| {
+        let i = ((y * 32 + x) * 4) as usize;
+        [img.pixels[i], img.pixels[i + 1], img.pixels[i + 2]]
+    };
+    // Left half: only the grey video. Right of centre: half-transparent green over it.
+    let [lr, lg, lb] = px(4, 16);
+    let grey = lr.abs_diff(lg) < 8 && lb.abs_diff(lg) < 8 && lg > 10;
+    assert!(grey, "video {lr} {lg} {lb}");
+    let [rr, rg, _] = px(24, 16);
+    assert!(rg > lg + 40 && rr < rg, "blend {rr} {rg}");
+}

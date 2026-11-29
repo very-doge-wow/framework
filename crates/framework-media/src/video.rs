@@ -354,30 +354,29 @@ impl Fitter {
         (w, h, x, y)
     }
 
-    /// A black canvas in the target format.
-    pub(crate) fn black(&self) -> frame::Video {
-        let mut canvas = frame::Video::new(self.format, self.width, self.height);
-        fill_black(&mut canvas);
-        canvas
-    }
-
-    /// Renders `src` with non-square pixels of width `pixel_aspect`, oriented by `o`,
-    /// letterboxed into a fresh canvas.
-    pub(crate) fn fit(
+    /// Renders `src` oriented by `o` at `scale` times the size that fits the canvas,
+    /// without a canvas around it.
+    pub(crate) fn picture(
         &mut self,
         src: &frame::Video,
         o: Orientation,
         pixel_aspect: f64,
+        scale: f64,
     ) -> Result<frame::Video, MediaError> {
-        let turns = o.quarter_turns % 4;
-        let sideways = turns % 2 == 1;
+        let sideways = o.quarter_turns % 2 == 1;
         let display_w = f64::from(src.width()) * pixel_aspect;
         let (sw, sh) = if sideways {
             (f64::from(src.height()), display_w)
         } else {
             (display_w, f64::from(src.height()))
         };
-        let (w, h, x, y) = self.fit_rect(sw, sh);
+        let (fw, fh, _, _) = self.fit_rect(sw, sh);
+        let even = |v: u32| ((f64::from(v) * scale).round().clamp(2.0, 16_384.0) as u32) & !1;
+        let (w, h) = if scale == 1.0 {
+            (fw, fh)
+        } else {
+            (even(fw), even(fh))
+        };
         let (scale_w, scale_h) = if sideways { (h, w) } else { (w, h) };
         let key = (src.format(), src.width(), src.height(), scale_w, scale_h);
         if self.scaler.as_ref().is_none_or(|(k, _, _)| *k != key) {
@@ -392,19 +391,13 @@ impl Fitter {
             )?;
             self.scaler = Some((key, ctx, frame::Video::empty()));
         }
-        let full = w == self.width && h == self.height;
-        let mut canvas = if full { None } else { Some(self.black()) };
         let (_, ctx, scaled) = self.scaler.as_mut().expect("scaler initialised above");
         ctx.run(src, scaled)?;
-        let rotated = (o != Orientation::default()).then(|| orient(scaled, o));
-        let picture = rotated.as_ref().unwrap_or(scaled);
-        match canvas.as_mut() {
-            None => Ok(picture.clone()),
-            Some(c) => {
-                blit(picture, c, x, y);
-                Ok(canvas.expect("canvas exists"))
-            }
-        }
+        Ok(if o == Orientation::default() {
+            scaled.clone()
+        } else {
+            orient(scaled, o)
+        })
     }
 }
 
@@ -419,48 +412,6 @@ fn bytes_per_pixel(format: format::Pixel) -> usize {
     match format {
         format::Pixel::RGBA => 4,
         _ => 1,
-    }
-}
-
-fn fill_black(canvas: &mut frame::Video) {
-    let format = canvas.format();
-    for plane in 0..canvas.planes() {
-        let value = match (format, plane) {
-            (format::Pixel::YUV420P, 0) => 16,
-            (format::Pixel::YUV420P, _) => 128,
-            _ => 0,
-        };
-        canvas.data_mut(plane).fill(value);
-    }
-    if format == format::Pixel::RGBA {
-        let stride = canvas.stride(0);
-        let width = canvas.width() as usize;
-        for row in canvas.data_mut(0).chunks_mut(stride) {
-            for px in row[..width * 4].as_chunks_mut::<4>().0 {
-                px[3] = 255;
-            }
-        }
-    }
-}
-
-fn blit(src: &frame::Video, dst: &mut frame::Video, x: u32, y: u32) {
-    let format = dst.format();
-    let bpp = bytes_per_pixel(format);
-    for plane in 0..dst.planes() {
-        let (sx, sy) = plane_scale(format, plane);
-        let src_stride = src.stride(plane);
-        let dst_stride = dst.stride(plane);
-        let row_bytes = (src.width() / sx) as usize * bpp;
-        let rows = (src.height() / sy) as usize;
-        let off_x = (x / sx) as usize * bpp;
-        let off_y = (y / sy) as usize;
-        let src_data = src.data(plane);
-        let dst_data = dst.data_mut(plane);
-        for row in 0..rows {
-            let s = row * src_stride;
-            let d = (row + off_y) * dst_stride + off_x;
-            dst_data[d..d + row_bytes].copy_from_slice(&src_data[s..s + row_bytes]);
-        }
     }
 }
 
@@ -576,32 +527,23 @@ mod tests {
     }
 
     #[test]
-    fn fit_applies_rotation_before_letterboxing() {
+    fn picture_applies_rotation_scale_and_pixel_aspect() {
         let mut fitter = Fitter::new(format::Pixel::RGBA, 8, 8);
-        // A wide 4×2 picture turned sideways becomes tall: pillarboxed at x = 2..6.
-        let out = fitter.fit(&rgba(4, 2), turns(1), 1.0).unwrap();
-        assert_eq!((out.width(), out.height()), (8, 8));
-        assert_eq!(red(&out, 0, 4), 0);
-        assert_ne!(red(&out, 4, 4), 0);
-        // Unrotated, the same picture is letterboxed instead.
-        let out = fitter.fit(&rgba(4, 2), turns(0), 1.0).unwrap();
-        assert_eq!(red(&out, 4, 0), 0);
-        assert_ne!(red(&out, 4, 4), 0);
-    }
-
-    #[test]
-    fn fit_applies_pixel_aspect() {
+        // A wide 4×2 picture turned sideways becomes tall.
+        let out = fitter.picture(&rgba(4, 2), turns(1), 1.0, 1.0).unwrap();
+        assert_eq!((out.width(), out.height()), (4, 8));
+        assert_ne!(red(&out, 2, 4), 0);
+        let out = fitter.picture(&rgba(4, 2), turns(0), 1.0, 1.0).unwrap();
+        assert_eq!((out.width(), out.height()), (8, 4));
+        let out = fitter.picture(&rgba(4, 2), turns(0), 1.0, 0.5).unwrap();
+        assert_eq!((out.width(), out.height()), (4, 2));
+        // 2×2 stored pixels: square fits 4×4 in an 8×4 canvas, 2:1 pixels fill it.
         let mut fitter = Fitter::new(format::Pixel::RGBA, 8, 4);
-        let mut src = rgba(2, 2);
-        for px in src.data_mut(0).as_chunks_mut::<4>().0 {
-            px.copy_from_slice(&[200, 0, 0, 255]);
-        }
-        // 2×2 stored pixels: square shows pillarboxed, 2:1 pixels fill the 8×4 canvas.
-        let out = fitter.fit(&src, turns(0), 1.0).unwrap();
-        assert_eq!(red(&out, 0, 2), 0);
-        let out = fitter.fit(&src, turns(0), 2.0).unwrap();
-        assert_ne!(red(&out, 0, 2), 0);
-        assert_ne!(red(&out, 7, 2), 0);
+        let src = rgba(2, 2);
+        let out = fitter.picture(&src, turns(0), 1.0, 1.0).unwrap();
+        assert_eq!((out.width(), out.height()), (4, 4));
+        let out = fitter.picture(&src, turns(0), 2.0, 1.0).unwrap();
+        assert_eq!((out.width(), out.height()), (8, 4));
         // 720×480 with 32:27 pixels is exactly 16:9: no black columns at 1080p.
         let hd = Fitter::new(format::Pixel::RGBA, 1920, 1080);
         assert_eq!(hd.fit_rect(720.0 * 32.0 / 27.0, 480.0), (1920, 1080, 0, 0));

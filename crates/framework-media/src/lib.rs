@@ -4,6 +4,7 @@
 //! (see `vcpkg.json`), which is why the whole project is GPL-3.0-or-later.
 
 mod audio;
+mod compositor;
 mod error;
 mod export;
 mod preview;
