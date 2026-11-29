@@ -38,7 +38,7 @@ pub const PLANNED_GENERATORS: &[(&str, &str)] = &[
 ];
 
 /// Actions requested by the UI that need platform services (file dialogs).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiAction {
     New,
     Open,
@@ -102,6 +102,8 @@ pub struct FrameworkApp {
     audio_revision: u64,
     pub preview_quality: PreviewQuality,
     wake: egui::Context,
+    #[cfg(target_os = "macos")]
+    native_menu: Option<crate::menu::NativeMenu>,
 }
 
 impl FrameworkApp {
@@ -140,6 +142,8 @@ impl FrameworkApp {
             audio_revision: 0,
             preview_quality: PreviewQuality::default(),
             wake: ctx.clone(),
+            #[cfg(target_os = "macos")]
+            native_menu: None,
         };
         app.spawn_preview();
         app
@@ -675,24 +679,58 @@ impl FrameworkApp {
         });
     }
 
+    /// Runs a menu entry (in-window or native).
+    pub fn menu_action(&mut self, action: crate::menu::MenuAction) {
+        use crate::menu::MenuAction;
+        match action {
+            MenuAction::Ui(a) => self.actions.push(a),
+            MenuAction::Timeline(c) => self.timeline_command(c),
+            MenuAction::Export => self.export_window = true,
+        }
+    }
+
+    /// Installs the native macOS menu bar (call from the app's creation closure).
+    #[cfg(target_os = "macos")]
+    pub fn install_native_menu(&mut self) {
+        self.native_menu = crate::menu::NativeMenu::install();
+    }
+
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
+        let mut chosen = Vec::new();
+        #[cfg(target_os = "macos")]
+        if let Some(native) = &self.native_menu {
+            chosen.extend(native.poll());
+        }
         egui::Panel::top("menu").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
-                ui.menu_button("File", |ui| {
-                    for (label, action) in [
-                        ("New project", UiAction::New),
-                        ("Open…", UiAction::Open),
-                        ("Save", UiAction::Save),
-                        ("Save as…", UiAction::SaveAs),
-                        ("Collect and save…", UiAction::CollectAndSave),
-                        ("Import media…", UiAction::Import),
-                    ] {
-                        if ui.button(label).clicked() {
-                            self.actions.push(action);
-                            ui.close();
-                        }
+                // macOS shows the same menus in the system menu bar.
+                if !cfg!(target_os = "macos") {
+                    for menu in crate::menu::menus() {
+                        ui.menu_button(menu.title, |ui| {
+                            for entry in menu.entries {
+                                match entry {
+                                    crate::menu::Entry::Separator => {
+                                        ui.separator();
+                                    }
+                                    crate::menu::Entry::Item(item) => {
+                                        let shortcut =
+                                            item.shortcut.map(|s| s.label()).unwrap_or_default();
+                                        if ui
+                                            .add(
+                                                egui::Button::new(item.label)
+                                                    .shortcut_text(shortcut),
+                                            )
+                                            .clicked()
+                                        {
+                                            chosen.push(item.action);
+                                            ui.close();
+                                        }
+                                    }
+                                }
+                            }
+                        });
                     }
-                });
+                }
                 ui.separator();
                 ui.label(egui::RichText::new(self.state.title()).color(theme::TEXT_DIM));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -705,6 +743,9 @@ impl FrameworkApp {
                 });
             });
         });
+        for action in chosen {
+            self.menu_action(action);
+        }
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
@@ -3003,6 +3044,25 @@ mod tests {
         let colors = group_colors(&app.state.project);
         assert_eq!(colors.len(), 1);
         assert_eq!(colors[&first], GROUP_PALETTE[0]);
+    }
+
+    #[test]
+    fn menu_actions_dispatch() {
+        let (ctx, mut app) = app_with_project();
+        app.menu_action(crate::menu::MenuAction::Export);
+        assert!(app.export_window);
+        app.menu_action(crate::menu::MenuAction::Ui(UiAction::Save));
+        assert_eq!(app.actions.last(), Some(&UiAction::Save));
+        app.actions.clear();
+        app.menu_action(crate::menu::MenuAction::Timeline(
+            TimelineCommand::SelectAll,
+        ));
+        assert!(!app.state.selected_clips.is_empty());
+        // Open the File menu in the window and pick an entry.
+        frame(&mut app, &ctx, click(pos2(15.0, 10.0)));
+        for y in (20..400).step_by(4) {
+            frame(&mut app, &ctx, click(pos2(40.0, y as f32)));
+        }
     }
 
     #[test]

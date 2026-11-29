@@ -78,6 +78,10 @@ publishes a tagged release.
       media). — [#22](https://github.com/very-doge-wow/framework/issues/22)
 - [ ] Keyboard shortcuts: full default set, remappable in Settings. — [#23](https://github.com/very-doge-wow/framework/issues/23)
 - [ ] Record audio and video from connected microphones and cameras. — [#24](https://github.com/very-doge-wow/framework/issues/24)
+- [x] Native macOS menu bar (File, Edit, Timeline) from the same menu
+      definition as the in-window menu bar on Windows/Linux.
+- [ ] Consolidate clips: join through edits, compound clips, render in
+      place. — [#35](https://github.com/very-doge-wow/framework/issues/35)
 - [ ] UI redesign: design system (palette, typography, spacing, motion),
       bundled UI font and icon set, custom controls, cleaner layout; mockups
       approved by the maintainer first. — [#29](https://github.com/very-doge-wow/framework/issues/29)
