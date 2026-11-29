@@ -927,7 +927,7 @@ impl FrameworkApp {
         let mut reset = false;
         egui::Panel::right("inspector")
             .resizable(false)
-            .exact_size(220.0)
+            .exact_size(250.0)
             .show(ui, |ui| {
                 ui.add_space(6.0);
                 ui.label(egui::RichText::new("Transform").strong().size(15.0));
