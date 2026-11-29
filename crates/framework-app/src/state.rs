@@ -1,6 +1,6 @@
 use framework_core::{
     ClipId, ExportProfile, MediaAsset, MediaId, Project, ProjectError, SaveMode, Time, TrackId,
-    TrackKind,
+    TrackKind, Transform,
 };
 use std::path::{Path, PathBuf};
 
@@ -214,6 +214,40 @@ impl EditorState {
         self.undo_stack.push(next);
         self.after_history_step("Redo");
         true
+    }
+
+    /// Selected clips on video lanes, which have a picture to transform.
+    pub fn selected_visuals(&self) -> Vec<ClipId> {
+        let project = &self.project;
+        self.selected_clips
+            .iter()
+            .copied()
+            .filter(|&id| {
+                project
+                    .locate(id)
+                    .is_some_and(|(t, _)| project.tracks[t].kind == TrackKind::Video)
+            })
+            .collect()
+    }
+
+    /// Applies `f` to the transform of every clip in `ids`, without an undo
+    /// step: callers wrap it in a gesture. Returns whether anything changed.
+    pub fn update_transforms(&mut self, ids: &[ClipId], f: impl Fn(&mut Transform)) -> bool {
+        let mut changed = false;
+        for &id in ids {
+            if let Some((t, c)) = self.project.locate(id) {
+                let clip = &mut self.project.tracks[t].clips[c];
+                let mut next = clip.transform;
+                f(&mut next);
+                let next = next.clamped();
+                changed |= next != clip.transform;
+                clip.transform = next;
+            }
+        }
+        if changed {
+            self.dirty = true;
+        }
+        changed
     }
 
     /// Drops selected clips that no longer exist.
@@ -819,6 +853,29 @@ mod tests {
             .add_clip(v1, Clip::new(m, s(3.0), s(0.0), s(2.0)))
             .unwrap();
         (EditorState::new(p), a, b)
+    }
+
+    #[test]
+    fn transforms_of_selected_visual_clips() {
+        let (mut st, a, b) = editable();
+        let audio = st
+            .project
+            .tracks
+            .iter()
+            .position(|t| t.kind == TrackKind::Audio);
+        assert!(audio.is_some());
+        st.selected_clips = vec![a, ClipId::new()];
+        assert_eq!(st.selected_visuals(), vec![a]);
+        st.begin_gesture();
+        assert!(st.update_transforms(&[a, b], |t| t.scale = 9.0));
+        assert!(!st.update_transforms(&[a], |t| t.scale = 5.0));
+        st.end_gesture("Transform");
+        assert_eq!(
+            st.project.clip(a).unwrap().transform.scale,
+            Transform::MAX_SCALE
+        );
+        assert!(st.dirty && st.undo());
+        assert!(st.project.clip(b).unwrap().transform.is_identity());
     }
 
     #[test]

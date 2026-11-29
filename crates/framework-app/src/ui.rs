@@ -69,6 +69,10 @@ pub struct FrameworkApp {
     export_job: Option<ExportJob>,
     pub export_window: bool,
     pub preset_browser: crate::presets::PresetBrowser,
+    /// An inspector edit is in progress (one undo step until the control is released).
+    inspector_gesture: bool,
+    /// Inspector controls drawn in the last frame: X, Y, Scale, Opacity, Reset.
+    inspector_controls: Vec<Rect>,
     pub browser_tab: BrowserTab,
     pub actions: Vec<UiAction>,
     /// Width of the timeline's time area in the last frame, for zoom steps and fitting.
@@ -123,6 +127,8 @@ impl FrameworkApp {
             export_job: None,
             export_window: false,
             preset_browser: Default::default(),
+            inspector_gesture: false,
+            inspector_controls: Vec::new(),
             browser_tab: BrowserTab::Media,
             actions: Vec::new(),
             timeline_width: 0.0,
@@ -297,6 +303,7 @@ impl FrameworkApp {
         self.status_bar(ui);
         self.media_bin(ui);
         self.timeline(ui);
+        self.inspector(ui);
         self.preview_panel(ui);
         self.export_dialog(&ctx);
         self.preset_dialog(&ctx);
@@ -875,6 +882,114 @@ impl FrameworkApp {
         }
         if add && self.state.append_selected_media().is_some() {
             self.touch();
+        }
+    }
+
+    /// Transform controls for the selected video/image clips.
+    fn inspector(&mut self, ui: &mut egui::Ui) {
+        self.inspector_controls.clear();
+        let ids = self.state.selected_visuals();
+        let Some(current) = ids
+            .first()
+            .and_then(|&id| self.state.project.clip(id))
+            .map(|c| c.transform)
+        else {
+            self.end_inspector_gesture();
+            return;
+        };
+        // Values are edited in percent.
+        let mut pct = [current.x, current.y, current.scale, current.opacity].map(|v| v * 100.0);
+        let mut active = false;
+        let mut reset = false;
+        egui::Panel::right("inspector")
+            .resizable(false)
+            .default_size(220.0)
+            .show(ui, |ui| {
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Transform").strong().size(15.0));
+                if ids.len() > 1 {
+                    ui.label(
+                        egui::RichText::new(format!("{} clips selected", ids.len()))
+                            .color(theme::TEXT_DIM),
+                    );
+                }
+                ui.add_space(4.0);
+                egui::Grid::new("transform")
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        let ranges = [
+                            ("Position X", -200.0..=200.0),
+                            ("Position Y", -200.0..=200.0),
+                            ("Scale", 1.0..=400.0),
+                        ];
+                        for (i, (label, range)) in ranges.into_iter().enumerate() {
+                            ui.label(label);
+                            let r = ui.add(
+                                egui::DragValue::new(&mut pct[i])
+                                    .range(range)
+                                    .speed(0.5)
+                                    .fixed_decimals(1)
+                                    .suffix(" %"),
+                            );
+                            active |= r.dragged() || r.has_focus();
+                            self.inspector_controls.push(r.rect);
+                            ui.end_row();
+                        }
+                        ui.label("Opacity");
+                        let r = ui.add(
+                            egui::Slider::new(&mut pct[3], 0.0..=100.0)
+                                .fixed_decimals(0)
+                                .suffix(" %"),
+                        );
+                        active |= r.dragged() || r.has_focus();
+                        self.inspector_controls.push(r.rect);
+                        ui.end_row();
+                    });
+                ui.add_space(6.0);
+                let r = ui.button("Reset transform");
+                reset = r.clicked();
+                self.inspector_controls.push(r.rect);
+            });
+        let [x, y, scale, opacity] = pct.map(|v| v / 100.0);
+        let edited = [
+            x != current.x,
+            y != current.y,
+            scale != current.scale,
+            opacity != current.opacity,
+        ];
+        if reset || edited.contains(&true) {
+            self.state.begin_gesture();
+            self.inspector_gesture = true;
+            // Only the edited value is applied, so other differences between clips stay.
+            let changed = self.state.update_transforms(&ids, |t| {
+                if reset {
+                    *t = framework_core::Transform::IDENTITY;
+                    return;
+                }
+                for (field, value, on) in [
+                    (&mut t.x, x, edited[0]),
+                    (&mut t.y, y, edited[1]),
+                    (&mut t.scale, scale, edited[2]),
+                    (&mut t.opacity, opacity, edited[3]),
+                ] {
+                    if on {
+                        *field = value;
+                    }
+                }
+            });
+            if changed {
+                self.touch();
+            }
+        }
+        if !active {
+            self.end_inspector_gesture();
+        }
+    }
+
+    fn end_inspector_gesture(&mut self) {
+        if std::mem::take(&mut self.inspector_gesture) {
+            self.state.end_gesture("Changed transform");
         }
     }
 
@@ -2826,6 +2941,47 @@ mod tests {
 
     fn image_clip(app: &FrameworkApp) -> ClipId {
         app.state.project.tracks[0].clips[1].id
+    }
+
+    #[test]
+    fn inspector_edits_transforms_as_one_undo_step() {
+        let (ctx, mut app) = app_with_project();
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.inspector_controls.is_empty());
+        let image = image_clip(&app);
+        app.state.selected_clips = vec![image];
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.inspector_controls.len(), 5);
+        let scale = app.inspector_controls[2].center();
+        drag(&mut app, &ctx, scale, scale - vec2(40.0, 0.0));
+        let t = app.state.project.clip(image).unwrap().transform;
+        assert!(t.scale < 1.0 && t.x == 0.0, "{t:?}");
+        assert!(app.state.undo());
+        assert!(
+            app.state
+                .project
+                .clip(image)
+                .unwrap()
+                .transform
+                .is_identity()
+        );
+        assert!(!app.state.can_undo());
+
+        app.state.update_transforms(&[image], |t| t.opacity = 0.25);
+        frame(&mut app, &ctx, vec![]);
+        let reset = app.inspector_controls[4].center();
+        frame(&mut app, &ctx, click(reset));
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            app.state
+                .project
+                .clip(image)
+                .unwrap()
+                .transform
+                .is_identity()
+        );
+        assert!(app.state.can_undo());
     }
 
     #[test]

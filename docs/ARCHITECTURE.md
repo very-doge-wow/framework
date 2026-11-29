@@ -26,8 +26,9 @@ framework-app    egui/eframe desktop editor (wgpu renderer)
 - `Time`: `i64` in **flicks** (1/705 600 000 s). Every common frame rate and
   sample rate divides it exactly, so frame/sample positions never drift.
 - `Project` → `MediaAsset`s (probed metadata) and `Track`s (lanes) holding
-  non-overlapping `Clip`s (`start`, `source_in`, `duration`). For video
-  tracks, a higher index is composited on top. Clips may share a `GroupId`
+  non-overlapping `Clip`s (`start`, `source_in`, `duration`, `transform`).
+  For video tracks, a higher index is composited on top. `Transform` holds
+  the position (fraction of the frame), scale (1 = fit) and opacity. Clips may share a `GroupId`
   (moved, split and deleted together); `audio_detached` marks a video clip
   whose audio sits on its own audio lane. Tracks have `muted` and `solo`
   (`Project::lane_active`).
@@ -48,8 +49,11 @@ framework-app    egui/eframe desktop editor (wgpu renderer)
   return their single frame for any time.
 - `AudioReader` – decodes and resamples to interleaved stereo `f32` at the
   project rate; `mix_into` adds samples at an arbitrary source position.
-- `export` – renders a project: per output frame, the topmost visible clip is
-  decoded, letterboxed into the output size and encoded with libx264; audio
+- `compositor` – per output frame, every visible video/image clip is decoded,
+  scaled with its transform and alpha-blended over the lanes below it into an
+  RGBA frame. Preview and export share it, so both show the same picture.
+- `export` – renders a project: each composited frame is converted to YUV and
+  encoded with libx264; audio
   from all unmuted tracks is mixed and encoded with FFmpeg's AAC encoder into
   MP4 (`+faststart`). Cancellable, reports progress.
 - `PreviewRenderer` – renders single RGBA frames for the editor preview,
@@ -57,8 +61,8 @@ framework-app    egui/eframe desktop editor (wgpu renderer)
 - `synthetic` – generates test videos/images/WAVs (used by tests and
   `framework-cli self-test`).
 
-Phase 2 replaces the CPU letterboxing compositor with a wgpu compositor that
-is shared by preview and export (transforms, opacity, keyframes).
+The compositor runs on the CPU. A later step moves it to wgpu (still shared
+by preview and export) and adds rotation, crop and keyframes.
 
 ### framework-app
 

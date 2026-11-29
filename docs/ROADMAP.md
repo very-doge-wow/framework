@@ -58,7 +58,9 @@ publishes a tagged release.
 - [ ] Timeline polish: ripple trim/insert, marquee selection, dragging media
       from the pool onto lanes, vertical lane scrolling. — [#3](https://github.com/very-doge-wow/framework/issues/3)
 - [ ] Compositing: per-clip transform (position, scale, rotation, crop,
-      opacity), keyframes, transparency for images (alpha).
+      opacity), keyframes, transparency for images (alpha). Done: all visible
+      lanes are layered with alpha, and position, scale and opacity are edited
+      in the inspector. Open: rotation, crop, keyframes, GPU compositor.
       — [#4](https://github.com/very-doge-wow/framework/issues/4)
 - [ ] Media management: import of video/image/audio, thumbnails, waveforms,
       relinking missing media, optional proxy generation. — [#5](https://github.com/very-doge-wow/framework/issues/5)
