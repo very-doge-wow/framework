@@ -8,6 +8,8 @@ fn main() -> eframe::Result<()> {
         framework_app::native_options(),
         Box::new(move |cc| {
             let mut app = framework_app::FrameworkApp::new(&cc.egui_ctx);
+            #[cfg(target_os = "macos")]
+            app.install_native_menu();
             if let Some(path) = &project {
                 app.open_project(path);
             }

@@ -68,6 +68,11 @@ is shared by preview and export (transforms, opacity, keyframes).
   UI code is exercised headlessly in tests through `egui::Context::run`.
 - `worker` – `PreviewWorker` (latest-request-wins background rendering) and
   `ExportJob` (background export with progress and cancel).
+- `menu` – the menu definition (`menus()`), drawn in the window on
+  Windows/Linux and installed as the native macOS menu bar (`NativeMenu`,
+  muda). Only Cmd shortcuts become native key equivalents so plain keys
+  keep reaching text fields; Quit is our own item to keep the unsaved-changes
+  prompt.
 - `playback` – transport (play/pause, J/K/L shuttle), preview quality,
   edit points and timecode, independent of egui.
 - `audio_out` – `AudioEngine` mixes the timeline (`framework_media::AudioMixer`,

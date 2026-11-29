@@ -38,7 +38,7 @@ pub const PLANNED_GENERATORS: &[(&str, &str)] = &[
 ];
 
 /// Actions requested by the UI that need platform services (file dialogs).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiAction {
     New,
     Open,
@@ -102,6 +102,10 @@ pub struct FrameworkApp {
     audio_revision: u64,
     pub preview_quality: PreviewQuality,
     wake: egui::Context,
+    #[cfg(target_os = "macos")]
+    native_menu: Option<crate::menu::NativeMenu>,
+    /// Text-editing keys from the native menu, replayed in the next drawn frame.
+    text_keys: Vec<egui::Event>,
 }
 
 impl FrameworkApp {
@@ -140,6 +144,9 @@ impl FrameworkApp {
             audio_revision: 0,
             preview_quality: PreviewQuality::default(),
             wake: ctx.clone(),
+            #[cfg(target_os = "macos")]
+            native_menu: None,
+            text_keys: Vec::new(),
         };
         app.spawn_preview();
         app
@@ -279,6 +286,10 @@ impl FrameworkApp {
     /// Builds the whole UI for one frame.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        if !self.text_keys.is_empty() {
+            let keys = std::mem::take(&mut self.text_keys);
+            ctx.input_mut(|i| i.events.extend(keys));
+        }
         self.poll_preview(&ctx);
         self.menu_bar(ui);
         self.status_bar(ui);
@@ -675,24 +686,92 @@ impl FrameworkApp {
         });
     }
 
+    /// Runs a menu entry (in-window or native).
+    pub fn menu_action(&mut self, action: crate::menu::MenuAction) {
+        use crate::menu::MenuAction;
+        match action {
+            MenuAction::Ui(a) => self.actions.push(a),
+            MenuAction::Timeline(c) => self.timeline_command(c),
+            MenuAction::Export => self.export_window = true,
+        }
+    }
+
+    /// Installs the native macOS menu bar (call from the app's creation closure).
+    #[cfg(target_os = "macos")]
+    pub fn install_native_menu(&mut self) {
+        self.native_menu = crate::menu::NativeMenu::install(self.wake.clone());
+    }
+
+    /// Runs an entry of the native menu bar. Its Cmd shortcuts reach the app
+    /// only through the menu, so text fields get their own undo, redo and
+    /// select-all back, and Quit closes like the window's close button.
+    pub fn native_menu_action(&mut self, ctx: &egui::Context, action: crate::menu::MenuAction) {
+        use crate::menu::MenuAction;
+        let text_key = match action {
+            MenuAction::Timeline(TimelineCommand::Undo) => Some((egui::Key::Z, false)),
+            MenuAction::Timeline(TimelineCommand::Redo) => Some((egui::Key::Z, true)),
+            MenuAction::Timeline(TimelineCommand::SelectAll) => Some((egui::Key::A, false)),
+            _ => None,
+        };
+        match (action, text_key) {
+            (_, Some((key, shift))) if ctx.text_edit_focused() => {
+                let modifiers = egui::Modifiers {
+                    shift,
+                    mac_cmd: cfg!(target_os = "macos"),
+                    ..egui::Modifiers::COMMAND
+                };
+                self.text_keys.push(egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                });
+            }
+            (MenuAction::Ui(UiAction::Quit), _) => {
+                // Works while minimised; the unsaved-changes prompt needs the window.
+                if self.state.dirty {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            _ => self.menu_action(action),
+        }
+    }
+
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
+        let mut chosen = Vec::new();
         egui::Panel::top("menu").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
-                ui.menu_button("File", |ui| {
-                    for (label, action) in [
-                        ("New project", UiAction::New),
-                        ("Open…", UiAction::Open),
-                        ("Save", UiAction::Save),
-                        ("Save as…", UiAction::SaveAs),
-                        ("Collect and save…", UiAction::CollectAndSave),
-                        ("Import media…", UiAction::Import),
-                    ] {
-                        if ui.button(label).clicked() {
-                            self.actions.push(action);
-                            ui.close();
-                        }
+                // macOS shows the same menus in the system menu bar.
+                if !cfg!(target_os = "macos") {
+                    for menu in crate::menu::menus() {
+                        ui.menu_button(menu.title, |ui| {
+                            for entry in menu.entries {
+                                match entry {
+                                    crate::menu::Entry::Separator => {
+                                        ui.separator();
+                                    }
+                                    crate::menu::Entry::Item(item) => {
+                                        let shortcut =
+                                            item.shortcut.map(|s| s.label()).unwrap_or_default();
+                                        if ui
+                                            .add(
+                                                egui::Button::new(item.label)
+                                                    .shortcut_text(shortcut),
+                                            )
+                                            .clicked()
+                                        {
+                                            chosen.push(item.action);
+                                            ui.close();
+                                        }
+                                    }
+                                }
+                            }
+                        });
                     }
-                });
+                }
                 ui.separator();
                 ui.label(egui::RichText::new(self.state.title()).color(theme::TEXT_DIM));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -705,6 +784,9 @@ impl FrameworkApp {
                 });
             });
         });
+        for action in chosen {
+            self.menu_action(action);
+        }
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
@@ -1728,6 +1810,15 @@ pub fn project_save_target(chosen: &std::path::Path) -> Result<PathBuf, String> 
 impl eframe::App for FrameworkApp {
     // `logic` also runs while the window is minimised, unlike `ui`.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(target_os = "macos")]
+        for action in self
+            .native_menu
+            .as_ref()
+            .map(|m| m.poll())
+            .unwrap_or_default()
+        {
+            self.native_menu_action(ctx, action);
+        }
         self.handle_close_request(ctx);
     }
 
@@ -3044,6 +3135,51 @@ mod tests {
         let colors = group_colors(&app.state.project);
         assert_eq!(colors.len(), 1);
         assert_eq!(colors[&first], GROUP_PALETTE[0]);
+    }
+
+    #[test]
+    fn menu_actions_dispatch() {
+        let (ctx, mut app) = app_with_project();
+        app.menu_action(crate::menu::MenuAction::Export);
+        assert!(app.export_window);
+        app.menu_action(crate::menu::MenuAction::Ui(UiAction::Save));
+        assert_eq!(app.actions.last(), Some(&UiAction::Save));
+        app.actions.clear();
+        app.menu_action(crate::menu::MenuAction::Timeline(
+            TimelineCommand::SelectAll,
+        ));
+        assert!(!app.state.selected_clips.is_empty());
+        // Open the File menu in the window and pick an entry.
+        frame(&mut app, &ctx, click(pos2(15.0, 10.0)));
+        for y in (20..400).step_by(4) {
+            frame(&mut app, &ctx, click(pos2(40.0, y as f32)));
+        }
+    }
+
+    #[test]
+    fn native_menu_actions_respect_text_fields() {
+        use crate::menu::MenuAction;
+        let (ctx, mut app) = app_with_project();
+        frame(&mut app, &ctx, vec![]);
+        app.state.select_all();
+        assert!(app.state.split_at_playhead() || app.state.delete_selection(false));
+        let edited = app.state.project.tracks.clone();
+        // A focused text field gets Cmd+Z itself; the timeline is untouched.
+        let id = egui::Id::unique("export-path-test");
+        egui::text_edit::TextEditState::default().store(&ctx, id);
+        ctx.memory_mut(|m| m.request_focus(id));
+        app.native_menu_action(&ctx, MenuAction::Timeline(TimelineCommand::Undo));
+        assert_eq!(app.state.project.tracks, edited);
+        assert_eq!(app.text_keys.len(), 1);
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.text_keys.is_empty());
+        ctx.memory_mut(|m| m.surrender_focus(id));
+        app.native_menu_action(&ctx, MenuAction::Timeline(TimelineCommand::Undo));
+        assert_ne!(app.state.project.tracks, edited);
+        app.native_menu_action(&ctx, MenuAction::Export);
+        assert!(app.export_window);
+        app.state.dirty = true;
+        app.native_menu_action(&ctx, MenuAction::Ui(UiAction::Quit));
     }
 
     #[test]
