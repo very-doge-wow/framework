@@ -62,6 +62,11 @@ publishes a tagged release.
       lanes are layered with alpha, and position, scale and opacity are edited
       in the inspector. Open: rotation, crop, keyframes, GPU compositor.
       — [#4](https://github.com/very-doge-wow/framework/issues/4)
+- [ ] Keyframes for practically every adjustable setting (transforms, effect
+      parameters and toggles, grading, volume): a keyframe icon per setting
+      that shows whether it is animated, a keyframe lane between preview and
+      timeline, and removing keyframes per setting, per clip or everywhere.
+      — [#41](https://github.com/very-doge-wow/framework/issues/41)
 - [ ] Media management: import of video/image/audio, thumbnails, waveforms,
       relinking missing media, optional proxy generation. — [#5](https://github.com/very-doge-wow/framework/issues/5)
 - [ ] Transitions: cross dissolve, dip to colour, wipes, slide/push, zoom,
