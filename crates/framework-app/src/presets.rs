@@ -139,6 +139,12 @@ fn keywords(p: &ExportProfile) -> String {
     .to_lowercase()
 }
 
+/// Alphanumeric words, so "60" matches "60fps" but not "2160p".
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+}
+
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct PresetFilter {
     pub query: String,
@@ -162,10 +168,9 @@ impl PresetFilter {
             return false;
         }
         let hay = keywords(p);
-        self.query
-            .to_lowercase()
-            .split_whitespace()
-            .all(|word| hay.contains(word))
+        let hay: Vec<&str> = words(&hay).collect();
+        let query = self.query.to_lowercase();
+        words(&query).all(|word| hay.iter().any(|h| h.starts_with(word)))
     }
 }
 
@@ -504,6 +509,10 @@ mod tests {
         assert!(!f.is_active() && f.matches(&uhd) && f.matches(&reel));
         f.query = "4K  60".into();
         assert!(f.is_active() && f.matches(&uhd) && !f.matches(&reel));
+        let uhd30 = profile("4K 30 fps", 3840, 2160, 30, 45_000);
+        assert!(!f.matches(&uhd30));
+        f.query = "1080 h.264".into();
+        assert!(f.matches(&reel) && !f.matches(&uhd));
         f.query = "vertical".into();
         assert!(f.matches(&reel) && !f.matches(&uhd));
         f.query.clear();
