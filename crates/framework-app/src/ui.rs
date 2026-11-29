@@ -916,13 +916,14 @@ impl FrameworkApp {
             return;
         };
         // Values are edited in percent, the rotation in degrees.
-        let mut pct = [
+        let shown = [
             current.x * 100.0,
             current.y * 100.0,
             current.scale * 100.0,
             current.rotation,
             current.opacity * 100.0,
         ];
+        let mut pct = shown;
         let mut active = false;
         let mut reset = false;
         egui::Panel::right("inspector")
@@ -983,14 +984,10 @@ impl FrameworkApp {
             pct[3],
             pct[4] / 100.0,
         ];
-        let edited = [
-            x != current.x,
-            y != current.y,
-            scale != current.scale,
-            rotation != current.rotation,
-            opacity != current.opacity,
-        ];
-        if reset || edited.contains(&true) {
+        // Compared in display units: converting to percent and back can differ in
+        // the last bit, which must not count as an edit.
+        let edited: [bool; 5] = std::array::from_fn(|i| pct[i] != shown[i]);
+        if self.canvas_drag.is_none() && (reset || edited.contains(&true)) {
             self.state.begin_gesture();
             self.inspector_gesture = true;
             // Only the edited value is applied, so other differences between clips stay.
@@ -3192,6 +3189,16 @@ mod tests {
                 .is_identity()
         );
         assert!(app.state.can_undo());
+
+        // A value that does not survive the round trip through percent is no edit.
+        let (ctx, mut app) = app_with_project();
+        let image = image_clip(&app);
+        app.state.selected_clips = vec![image];
+        app.state.update_transforms(&[image], |t| t.y = 0.07);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(!app.inspector_gesture && !app.state.can_undo());
+        assert_eq!(app.state.project.clip(image).unwrap().transform.y, 0.07);
     }
 
     #[test]
