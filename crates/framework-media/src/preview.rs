@@ -1,13 +1,15 @@
 use crate::MediaError;
-use crate::compositor::Compositor;
+use crate::compositor::{Compositor, LayerBox};
 use framework_core::{Project, Time};
 
 /// A tightly packed 8-bit RGBA image.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RgbaImage {
     pub width: u32,
     pub height: u32,
     pub pixels: Vec<u8>,
+    /// The clips drawn into the frame, bottom first.
+    pub layers: Vec<LayerBox>,
 }
 
 /// Renders single timeline frames for the editor preview, keeping decoders
@@ -37,6 +39,7 @@ impl PreviewRenderer {
             width,
             height,
             pixels,
+            layers: self.compositor.boxes().to_vec(),
         })
     }
 }

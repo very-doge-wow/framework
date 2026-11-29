@@ -392,6 +392,31 @@ fn preview_composites_lower_lanes_under_transformed_clips() {
     assert!(grey, "video {lr} {lg} {lb}");
     let [rr, rg, _] = px(24, 16);
     assert!(rg > lg + 40 && rr < rg, "blend {rr} {rg}");
+
+    // A 4× zoom (only the visible part is scaled) and a rotation render too.
+    let (ti, ci) = project.locate(image).unwrap();
+    project.tracks[ti].clips[ci].transform = framework_core::Transform {
+        scale: 4.0,
+        ..Default::default()
+    };
+    let img = r.render(&project, Time::from_seconds(0.8)).unwrap();
+    assert!(
+        img.pixels[(16 * 32 + 1) * 4 + 1] > 150,
+        "zoomed image fills the frame"
+    );
+    assert_eq!(img.layers.len(), 2);
+    project.tracks[ti].clips[ci].transform = framework_core::Transform {
+        scale: 0.5,
+        rotation: 45.0,
+        ..Default::default()
+    };
+    let img = r.render(&project, Time::from_seconds(0.8)).unwrap();
+    let centre = img.pixels[(16 * 32 + 16) * 4 + 1];
+    let corner = img.pixels[(9 * 32 + 9) * 4 + 1];
+    assert!(
+        centre > 150 && corner < centre,
+        "rotated diamond {centre} {corner}"
+    );
 }
 
 #[test]

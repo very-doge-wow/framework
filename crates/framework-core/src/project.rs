@@ -194,6 +194,8 @@ pub struct Transform {
     pub scale: f64,
     /// 0 is invisible, 1 is opaque.
     pub opacity: f64,
+    /// Clockwise rotation around the picture centre, in degrees.
+    pub rotation: f64,
 }
 
 impl Transform {
@@ -202,6 +204,7 @@ impl Transform {
         y: 0.0,
         scale: 1.0,
         opacity: 1.0,
+        rotation: 0.0,
     };
     pub const MIN_SCALE: f64 = 0.01;
     pub const MAX_SCALE: f64 = 4.0;
@@ -218,6 +221,7 @@ impl Transform {
             y: finite(self.y, 0.0).clamp(-2.0, 2.0),
             scale: finite(self.scale, 1.0).clamp(Self::MIN_SCALE, Self::MAX_SCALE),
             opacity: finite(self.opacity, 1.0).clamp(0.0, 1.0),
+            rotation: finite(self.rotation, 0.0).clamp(-3600.0, 3600.0),
         }
     }
 }
@@ -524,6 +528,7 @@ mod tests {
             y: -9.0,
             scale: 99.0,
             opacity: -1.0,
+            rotation: f64::INFINITY,
         }
         .clamped();
         assert_eq!(
@@ -532,7 +537,8 @@ mod tests {
                 x: 0.0,
                 y: -2.0,
                 scale: Transform::MAX_SCALE,
-                opacity: 0.0
+                opacity: 0.0,
+                rotation: 0.0,
             }
         );
         assert_eq!(Transform::default(), Transform::IDENTITY);

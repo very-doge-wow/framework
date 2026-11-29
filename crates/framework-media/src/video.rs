@@ -354,51 +354,167 @@ impl Fitter {
         (w, h, x, y)
     }
 
-    /// Renders `src` oriented by `o` at `scale` times the size that fits the canvas,
-    /// without a canvas around it.
-    pub(crate) fn picture(
-        &mut self,
+    /// Size of `src` oriented by `o` at `scale` times the size that fits the canvas.
+    pub(crate) fn picture_size(
+        &self,
         src: &frame::Video,
         o: Orientation,
         pixel_aspect: f64,
         scale: f64,
-    ) -> Result<frame::Video, MediaError> {
-        let sideways = o.quarter_turns % 2 == 1;
+    ) -> (u32, u32) {
         let display_w = f64::from(src.width()) * pixel_aspect;
-        let (sw, sh) = if sideways {
+        let (sw, sh) = if o.quarter_turns % 2 == 1 {
             (f64::from(src.height()), display_w)
         } else {
             (display_w, f64::from(src.height()))
         };
         let (fw, fh, _, _) = self.fit_rect(sw, sh);
-        let even = |v: u32| ((f64::from(v) * scale).round().clamp(2.0, 16_384.0) as u32) & !1;
-        let (w, h) = if scale == 1.0 {
-            (fw, fh)
+        if scale == 1.0 {
+            return (fw, fh);
+        }
+        let even = |v: u32| ((f64::from(v) * scale).round().clamp(2.0, 1e9) as u32) & !1;
+        (even(fw), even(fh))
+    }
+
+    /// Renders the part `[x0, y0, x1, y1]` of the `size` picture of `src` (see
+    /// [`Self::picture_size`]). Only that part of the source is scaled, so large
+    /// zooms stay cheap. Returns the image and its top-left corner in the picture.
+    pub(crate) fn picture_region(
+        &mut self,
+        src: &frame::Video,
+        o: Orientation,
+        (w, h): (u32, u32),
+        [x0, y0, x1, y1]: [u32; 4],
+    ) -> Result<(frame::Video, u32, u32), MediaError> {
+        let (scale_w, scale_h) = if o.quarter_turns % 2 == 1 {
+            (h, w)
         } else {
-            (even(fw), even(fh))
+            (w, h)
         };
-        let (scale_w, scale_h) = if sideways { (h, w) } else { (w, h) };
-        let key = (src.format(), src.width(), src.height(), scale_w, scale_h);
+        let (fw, fh) = (f64::from(w), f64::from(h));
+        let wanted = [
+            f64::from(x0) / fw,
+            f64::from(y0) / fh,
+            f64::from(x1) / fw,
+            f64::from(y1) / fh,
+        ];
+        let [a0, b0, a1, b1] = to_source(wanted, o);
+        let (sw, sh) = (src.width(), src.height());
+        // Even crop offsets keep chroma-subsampled planes aligned.
+        let lo = |v: f64, n: u32| {
+            ((v * f64::from(n)).floor().max(0.0) as u32 & !1).min(n.saturating_sub(1) & !1)
+        };
+        let hi = |v: f64, n: u32, from: u32| {
+            ((((v * f64::from(n)).ceil().max(0.0) as u32) + 1) & !1).clamp(from + 1, n)
+        };
+        let (cx0, cy0) = (lo(a0, sw), lo(b0, sh));
+        let (cx1, cy1) = (hi(a1, sw, cx0), hi(b1, sh, cy0));
+        let out_w =
+            ((f64::from(cx1 - cx0) * f64::from(scale_w) / f64::from(sw)).round() as u32).max(1);
+        let out_h =
+            ((f64::from(cy1 - cy0) * f64::from(scale_h) / f64::from(sh)).round() as u32).max(1);
+        let cropped;
+        let input = if (cx0, cy0, cx1, cy1) == (0, 0, sw, sh) {
+            src
+        } else {
+            cropped = crop(src, [cx0, cy0, cx1, cy1])?;
+            &cropped
+        };
+        let key = (input.format(), input.width(), input.height(), out_w, out_h);
         if self.scaler.as_ref().is_none_or(|(k, _, _)| *k != key) {
             let ctx = scaling::Context::get(
-                src.format(),
-                src.width(),
-                src.height(),
+                input.format(),
+                input.width(),
+                input.height(),
                 self.format,
-                scale_w,
-                scale_h,
+                out_w,
+                out_h,
                 scaling::Flags::BICUBIC,
             )?;
             self.scaler = Some((key, ctx, frame::Video::empty()));
         }
         let (_, ctx, scaled) = self.scaler.as_mut().expect("scaler initialised above");
-        ctx.run(src, scaled)?;
-        Ok(if o == Orientation::default() {
+        ctx.run(input, scaled)?;
+        let image = if o == Orientation::default() {
             scaled.clone()
         } else {
             orient(scaled, o)
-        })
+        };
+        let source = [
+            f64::from(cx0) / f64::from(sw),
+            f64::from(cy0) / f64::from(sh),
+            f64::from(cx1) / f64::from(sw),
+            f64::from(cy1) / f64::from(sh),
+        ];
+        let [u0, v0, _, _] = to_picture(source, o);
+        Ok((image, (u0 * fw).round() as u32, (v0 * fh).round() as u32))
     }
+}
+
+/// A rectangle `[x0, y0, x1, y1]` in normalised picture coordinates (after
+/// orientation) mapped to normalised source coordinates (before it).
+fn to_source([u0, v0, u1, v1]: [f64; 4], o: Orientation) -> [f64; 4] {
+    let (u0, u1) = if o.hflip {
+        (1.0 - u1, 1.0 - u0)
+    } else {
+        (u0, u1)
+    };
+    let (v0, v1) = if o.vflip {
+        (1.0 - v1, 1.0 - v0)
+    } else {
+        (v0, v1)
+    };
+    match o.quarter_turns % 4 {
+        1 => [v0, 1.0 - u1, v1, 1.0 - u0],
+        2 => [1.0 - u1, 1.0 - v1, 1.0 - u0, 1.0 - v0],
+        3 => [1.0 - v1, u0, 1.0 - v0, u1],
+        _ => [u0, v0, u1, v1],
+    }
+}
+
+/// The inverse of [`to_source`].
+fn to_picture([a0, b0, a1, b1]: [f64; 4], o: Orientation) -> [f64; 4] {
+    let [u0, v0, u1, v1] = match o.quarter_turns % 4 {
+        1 => [1.0 - b1, a0, 1.0 - b0, a1],
+        2 => [1.0 - a1, 1.0 - b1, 1.0 - a0, 1.0 - b0],
+        3 => [b0, 1.0 - a1, b1, 1.0 - a0],
+        _ => [a0, b0, a1, b1],
+    };
+    let (u0, u1) = if o.hflip {
+        (1.0 - u1, 1.0 - u0)
+    } else {
+        (u0, u1)
+    };
+    let (v0, v1) = if o.vflip {
+        (1.0 - v1, 1.0 - v0)
+    } else {
+        (v0, v1)
+    };
+    [u0, v0, u1, v1]
+}
+
+/// A view of `src` limited to `[x0, y0, x1, y1]`, sharing its pixel data.
+fn crop(src: &frame::Video, [x0, y0, x1, y1]: [u32; 4]) -> Result<frame::Video, MediaError> {
+    use ffmpeg_next::ffi;
+    let mut out = frame::Video::empty();
+    // SAFETY: both frames are valid; `out` is empty and takes its own reference.
+    let r = unsafe {
+        let dst = out.as_mut_ptr();
+        let r = ffi::av_frame_ref(dst, src.as_ptr());
+        if r < 0 {
+            r
+        } else {
+            (*dst).crop_left = x0 as usize;
+            (*dst).crop_top = y0 as usize;
+            (*dst).crop_right = (src.width() - x1) as usize;
+            (*dst).crop_bottom = (src.height() - y1) as usize;
+            ffi::av_frame_apply_cropping(dst, ffi::AV_FRAME_CROP_UNALIGNED as std::os::raw::c_int)
+        }
+    };
+    if r < 0 {
+        return Err(ffmpeg_next::Error::from(r).into());
+    }
+    Ok(out)
 }
 
 fn plane_scale(format: format::Pixel, plane: usize) -> (u32, u32) {
@@ -527,23 +643,60 @@ mod tests {
     }
 
     #[test]
-    fn picture_applies_rotation_scale_and_pixel_aspect() {
+    fn picture_regions_follow_rotation_scale_and_pixel_aspect() {
         let mut fitter = Fitter::new(format::Pixel::RGBA, 8, 8);
+        let src = rgba(4, 2);
         // A wide 4×2 picture turned sideways becomes tall.
-        let out = fitter.picture(&rgba(4, 2), turns(1), 1.0, 1.0).unwrap();
-        assert_eq!((out.width(), out.height()), (4, 8));
-        assert_ne!(red(&out, 2, 4), 0);
-        let out = fitter.picture(&rgba(4, 2), turns(0), 1.0, 1.0).unwrap();
-        assert_eq!((out.width(), out.height()), (8, 4));
-        let out = fitter.picture(&rgba(4, 2), turns(0), 1.0, 0.5).unwrap();
-        assert_eq!((out.width(), out.height()), (4, 2));
+        assert_eq!(fitter.picture_size(&src, turns(1), 1.0, 1.0), (4, 8));
+        assert_eq!(fitter.picture_size(&src, turns(0), 1.0, 1.0), (8, 4));
+        assert_eq!(fitter.picture_size(&src, turns(0), 1.0, 0.5), (4, 2));
+        let (out, x, y) = fitter
+            .picture_region(&src, turns(1), (4, 8), [0, 0, 4, 8])
+            .unwrap();
+        assert_eq!((out.width(), out.height(), x, y), (4, 8, 0, 0));
+        // Only the right half of an unscaled picture: its pixels, at its position.
+        let mut same = Fitter::new(format::Pixel::RGBA, 4, 2);
+        let (out, x, y) = same
+            .picture_region(&src, turns(0), (4, 2), [2, 0, 4, 2])
+            .unwrap();
+        assert_eq!((out.width(), out.height(), x, y), (2, 2, 2, 0));
+        assert_eq!(red(&out, 0, 0), red(&src, 2, 0));
+        // A 4× zoom only scales the visible part (crops snap to even source pixels).
+        let (out, x, y) = same
+            .picture_region(&src, turns(0), (16, 8), [8, 4, 12, 8])
+            .unwrap();
+        assert_eq!((out.width(), out.height(), x, y), (8, 8, 8, 0));
         // 2×2 stored pixels: square fits 4×4 in an 8×4 canvas, 2:1 pixels fill it.
-        let mut fitter = Fitter::new(format::Pixel::RGBA, 8, 4);
-        let src = rgba(2, 2);
-        let out = fitter.picture(&src, turns(0), 1.0, 1.0).unwrap();
-        assert_eq!((out.width(), out.height()), (4, 4));
-        let out = fitter.picture(&src, turns(0), 2.0, 1.0).unwrap();
-        assert_eq!((out.width(), out.height()), (8, 4));
+        let wide = Fitter::new(format::Pixel::RGBA, 8, 4);
+        assert_eq!(wide.picture_size(&rgba(2, 2), turns(0), 1.0, 1.0), (4, 4));
+        assert_eq!(wide.picture_size(&rgba(2, 2), turns(0), 2.0, 1.0), (8, 4));
+    }
+
+    #[test]
+    fn region_mapping_round_trips_for_every_orientation() {
+        let rect = [0.1, 0.2, 0.5, 0.9];
+        for q in 0..4 {
+            for (h, v) in [(false, false), (true, false), (false, true), (true, true)] {
+                let o = Orientation {
+                    quarter_turns: q,
+                    hflip: h,
+                    vflip: v,
+                };
+                let back = to_picture(to_source(rect, o), o);
+                for (a, b) in back.iter().zip(rect) {
+                    assert!((a - b).abs() < 1e-12, "{o:?}");
+                }
+            }
+        }
+        // Cropping a YUV frame shares its data and keeps the requested size.
+        let mut yuv = frame::Video::new(format::Pixel::YUV420P, 8, 4);
+        yuv.data_mut(0).fill(77);
+        let c = crop(&yuv, [2, 0, 6, 4]).unwrap();
+        assert_eq!((c.width(), c.height(), c.data(0)[0]), (4, 4, 77));
+    }
+
+    #[test]
+    fn fit_rect_and_pixel_aspect() {
         // 720×480 with 32:27 pixels is exactly 16:9: no black columns at 1080p.
         let hd = Fitter::new(format::Pixel::RGBA, 1920, 1080);
         assert_eq!(hd.fit_rect(720.0 * 32.0 / 27.0, 480.0), (1920, 1080, 0, 0));
