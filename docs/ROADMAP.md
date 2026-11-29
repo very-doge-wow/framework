@@ -85,6 +85,8 @@ publishes a tagged release.
       cancel. — [#7](https://github.com/very-doge-wow/framework/issues/7)
 - [x] `.fwk` project file: Save (references) and Collect and save (embedded
       media). — [#22](https://github.com/very-doge-wow/framework/issues/22)
+- [ ] Open `.fwk` projects by double-click: OS file association on macOS,
+      Windows and Linux, and opening a project passed on the command line. — [#47](https://github.com/very-doge-wow/framework/issues/47)
 - [ ] Keyboard shortcuts: full default set, remappable in Settings. — [#23](https://github.com/very-doge-wow/framework/issues/23)
 - [ ] Record audio and video from connected microphones and cameras. — [#24](https://github.com/very-doge-wow/framework/issues/24)
 - [x] Native macOS menu bar (File, Edit, Timeline) from the same menu
