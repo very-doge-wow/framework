@@ -183,6 +183,10 @@ pub enum BrowserAction {
 
 const TILE: Vec2 = vec2(156.0, 150.0);
 
+fn window_id() -> egui::Id {
+    egui::Id::unique("export_presets_window")
+}
+
 #[derive(Debug, Default)]
 pub struct PresetBrowser {
     pub open: bool,
@@ -227,6 +231,7 @@ impl PresetBrowser {
         let mut open = self.open;
         self.tiles.clear();
         egui::Window::new("Export presets")
+            .id(window_id())
             .open(&mut open)
             .collapsible(false)
             .default_size([700.0, 720.0])
@@ -235,8 +240,14 @@ impl PresetBrowser {
             .show(ctx, |ui| {
                 self.filter_bar(ui, profiles);
                 ui.separator();
+                // The footer is reserved first so the list fills exactly the space
+                // left; sizing the list from `available_height` made the window grow.
+                let selection = self.visible_selection(profiles);
+                egui::Panel::bottom("preset_footer")
+                    .resizable(false)
+                    .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 6)))
+                    .show(ui, |ui| self.footer(ui, selection, &mut actions));
                 egui::ScrollArea::vertical()
-                    .max_height((ui.available_height() - 40.0).max(160.0))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         self.section(ui, "Built-in", profiles, 0..builtin, &mut actions);
@@ -248,9 +259,6 @@ impl PresetBrowser {
                             &mut actions,
                         );
                     });
-                ui.separator();
-                let selection = self.visible_selection(profiles);
-                self.footer(ui, selection, &mut actions);
             });
         if actions.iter().any(|a| matches!(a, BrowserAction::Apply(_))) {
             open = false;
@@ -636,5 +644,26 @@ mod tests {
         assert_eq!(b.visible_selection(&profiles), None);
         b.filter.query.clear();
         assert_eq!(b.visible_selection(&profiles), Some(0));
+    }
+
+    #[test]
+    fn window_keeps_its_size() {
+        let ctx = egui::Context::default();
+        let profiles = ExportProfile::builtin();
+        let mut b = PresetBrowser::default();
+        b.open_at(None);
+        let height = |ctx: &egui::Context| {
+            ctx.memory(|m| m.area_rect(window_id()))
+                .expect("window")
+                .height()
+        };
+        for _ in 0..3 {
+            run(&ctx, &mut b, &profiles, vec![]);
+        }
+        let first = height(&ctx);
+        for _ in 0..30 {
+            run(&ctx, &mut b, &profiles, vec![]);
+        }
+        assert_eq!(height(&ctx), first);
     }
 }

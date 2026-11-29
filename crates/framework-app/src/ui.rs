@@ -1657,7 +1657,7 @@ impl FrameworkApp {
                 ui.horizontal(|ui| {
                     ui.label("Preset");
                     ui.label(egui::RichText::new(&self.state.selected_profile().name).strong());
-                    if ui.button("Choose preset…").clicked() {
+                    if ui.button("Choose or save presets…").clicked() {
                         self.preset_browser.open_at(self.state.export_profile);
                     }
                 });
