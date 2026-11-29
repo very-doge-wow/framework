@@ -254,7 +254,7 @@ impl PresetBrowser {
                 ui.separator();
                 // The footer is reserved first so the list fills exactly the space
                 // left; sizing the list from `available_height` made the window grow.
-                let selection = self.visible_selection(profiles);
+                let selection = self.visible_selection(profiles, builtin);
                 egui::Panel::bottom("preset_footer")
                     .resizable(false)
                     .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 6)))
@@ -441,9 +441,11 @@ impl PresetBrowser {
     }
 
     /// The selected preset, if it is shown with the current search and filters.
-    fn visible_selection(&self, profiles: &[ExportProfile]) -> Option<usize> {
-        self.selected
-            .filter(|&i| profiles.get(i).is_some_and(|p| self.filter.matches(p)))
+    fn visible_selection(&self, profiles: &[ExportProfile], builtin: usize) -> Option<usize> {
+        self.selected.filter(|&i| {
+            !self.collapsed[usize::from(i >= builtin)]
+                && profiles.get(i).is_some_and(|p| self.filter.matches(p))
+        })
     }
 
     fn footer(
@@ -671,9 +673,11 @@ mod tests {
         b.new_name = "Name".into();
         assert!(run(&ctx, &mut b, &profiles, vec![]).is_empty());
         assert!(b.tile_rect(0).is_none());
-        assert_eq!(b.visible_selection(&profiles), None);
+        assert_eq!(b.visible_selection(&profiles, 2), None);
         b.filter.query.clear();
-        assert_eq!(b.visible_selection(&profiles), Some(0));
+        assert_eq!(b.visible_selection(&profiles, 2), Some(0));
+        b.collapsed[0] = true;
+        assert_eq!(b.visible_selection(&profiles, 2), None);
     }
 
     #[test]
