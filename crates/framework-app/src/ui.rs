@@ -1158,6 +1158,8 @@ impl FrameworkApp {
                             kind,
                             clip: id,
                             origin: pos,
+                            lane_scroll: self.lane_scroll,
+                            time_scroll: self.state.scroll,
                         });
                     }
                 }
@@ -1214,7 +1216,9 @@ impl FrameworkApp {
             return;
         };
         let zoom = f64::from(self.state.zoom);
-        let dx = Time::from_seconds(f64::from(pos.x - drag.origin.x) / zoom);
+        let dx = Time::from_seconds(
+            f64::from(pos.x - drag.origin.x) / zoom + (self.state.scroll - drag.time_scroll),
+        );
         let ids = if self.state.selected_clips.contains(&clip.id) {
             self.state.selected_clips.clone()
         } else {
@@ -1257,7 +1261,9 @@ impl FrameworkApp {
                     .unwrap_or(Time::ZERO);
                 let mut delta = dx + snap(&[clip.start + dx, clip.end() + dx]);
                 delta = delta.max(-earliest);
-                let rows = ((pos.y - drag.origin.y) / TRACK_HEIGHT).round() as isize;
+                let rows = ((pos.y - drag.origin.y + self.lane_scroll - drag.lane_scroll)
+                    / TRACK_HEIGHT)
+                    .round() as isize;
                 let video = before
                     .locate(clip.id)
                     .is_some_and(|(t, _)| before.tracks[t].kind == TrackKind::Video);
@@ -1748,6 +1754,10 @@ struct ClipDrag {
     kind: DragKind,
     clip: ClipId,
     origin: Pos2,
+    /// Lane and time scroll when the drag started, so scrolling mid-drag
+    /// keeps the clip under the pointer.
+    lane_scroll: f32,
+    time_scroll: f64,
 }
 
 /// Box selection in the timeline; `base` is kept when Shift/Cmd was held.
@@ -2644,6 +2654,41 @@ mod tests {
 
     fn image_clip(app: &FrameworkApp) -> ClipId {
         app.state.project.tracks[0].clips[1].id
+    }
+
+    #[test]
+    fn scrolling_during_a_drag_keeps_the_clip_under_the_pointer() {
+        let (ctx, mut app) = app_with_project();
+        app.snapping = false;
+        frame(&mut app, &ctx, vec![]);
+        let id = image_clip(&app);
+        let start = app.state.project.clip(id).unwrap().start;
+        let c = rect_of(&app, id).center();
+        frame(
+            &mut app,
+            &ctx,
+            vec![
+                Event::PointerMoved(c),
+                pointer(c, PointerButton::Primary, true),
+            ],
+        );
+        frame(
+            &mut app,
+            &ctx,
+            vec![Event::PointerMoved(c + vec2(20.0, 0.0))],
+        );
+        // The view scrolls 1 s to the right while the pointer returns.
+        app.state.scroll += 1.0;
+        frame(&mut app, &ctx, vec![Event::PointerMoved(c)]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![pointer(c, PointerButton::Primary, false)],
+        );
+        let moved = app.state.project.clip(id).unwrap().start - start;
+        assert!(
+            (moved - Time::from_seconds(1.0)).flicks().abs() < Time::from_seconds(0.05).flicks()
+        );
     }
 
     #[test]
