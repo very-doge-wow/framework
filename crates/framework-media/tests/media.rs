@@ -393,3 +393,26 @@ fn preview_composites_lower_lanes_under_transformed_clips() {
     let [rr, rg, _] = px(24, 16);
     assert!(rg > lg + 40 && rr < rg, "blend {rr} {rg}");
 }
+
+#[test]
+fn transparent_images_show_the_lanes_below() {
+    let f = fixtures();
+    let png = tmp("half-transparent.png");
+    synthetic::write_test_png_rgba(&png, (16, 16), [255, 255, 255, 0]).unwrap();
+    let mut p = Project::new("alpha");
+    let video = asset(&mut p, &f.video);
+    let image = asset(&mut p, &png);
+    let v1 = p.default_track_for(MediaKind::Video);
+    p.append_media(v1, video).unwrap();
+    let v2 = p.add_track(TrackKind::Video);
+    p.add_clip(
+        v2,
+        Clip::new(image, Time::ZERO, Time::ZERO, Time::from_seconds(1.0)),
+    )
+    .unwrap();
+    let mut r = PreviewRenderer::new(16, 16);
+    let img = r.render(&p, Time::from_seconds(0.5)).unwrap();
+    let centre = &img.pixels[(8 * 16 + 8) * 4..(8 * 16 + 8) * 4 + 3];
+    assert!(centre.iter().all(|&c| c < 200), "white shows: {centre:?}");
+    assert!(centre[1] > 10, "video hidden: {centre:?}");
+}
