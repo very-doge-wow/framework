@@ -516,6 +516,8 @@ mod tests {
     fn split_keeps_source_continuity_and_regroups() {
         let (mut p, a, b) = project();
         p.group_clips(&[a, b]).unwrap();
+        let (t, c) = p.locate(a).unwrap();
+        p.tracks[t].clips[c].transform.rotation = 30.0;
         assert!(p.split_clips(&[a, b], s(8.0)).is_empty());
         let new = p.split_clips(&[a, b], s(1.0));
         assert_eq!(new.len(), 1);
@@ -527,6 +529,9 @@ mod tests {
         );
         assert_ne!(left.group, right.group);
         assert!(right.group.is_some());
+        // Both halves keep the transform, so the picture doesn't jump at the cut.
+        assert_eq!(right.transform.rotation, 30.0);
+        assert_eq!(left.transform, right.transform);
         assert!(p.split_clips(&[ClipId::new()], s(1.0)).is_empty());
     }
 
