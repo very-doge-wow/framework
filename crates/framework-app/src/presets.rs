@@ -249,7 +249,8 @@ impl PresetBrowser {
                         );
                     });
                 ui.separator();
-                self.footer(ui, &mut actions);
+                let selection = self.visible_selection(profiles);
+                self.footer(ui, selection, &mut actions);
             });
         if actions.iter().any(|a| matches!(a, BrowserAction::Apply(_))) {
             open = false;
@@ -408,7 +409,18 @@ impl PresetBrowser {
         resp.on_hover_text(&p.name);
     }
 
-    fn footer(&mut self, ui: &mut egui::Ui, actions: &mut Vec<BrowserAction>) {
+    /// The selected preset, if it is shown with the current search and filters.
+    fn visible_selection(&self, profiles: &[ExportProfile]) -> Option<usize> {
+        self.selected
+            .filter(|&i| profiles.get(i).is_some_and(|p| self.filter.matches(p)))
+    }
+
+    fn footer(
+        &mut self,
+        ui: &mut egui::Ui,
+        selection: Option<usize>,
+        actions: &mut Vec<BrowserAction>,
+    ) {
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.new_name)
@@ -425,8 +437,8 @@ impl PresetBrowser {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let apply = egui::Button::new("Apply").fill(theme::ACCENT);
-                if ui.add_enabled(self.selected.is_some(), apply).clicked()
-                    && let Some(i) = self.selected
+                if ui.add_enabled(selection.is_some(), apply).clicked()
+                    && let Some(i) = selection
                 {
                     actions.push(BrowserAction::Apply(i));
                 }
@@ -621,5 +633,8 @@ mod tests {
         b.new_name = "Name".into();
         assert!(run(&ctx, &mut b, &profiles, vec![]).is_empty());
         assert!(b.tile_rect(0).is_none());
+        assert_eq!(b.visible_selection(&profiles), None);
+        b.filter.query.clear();
+        assert_eq!(b.visible_selection(&profiles), Some(0));
     }
 }
