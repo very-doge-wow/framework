@@ -7,6 +7,20 @@ versions pinned in `vcpkg.json`, so local builds match CI and releases.
 The first FFmpeg build takes 15–40 minutes depending on your machine; later
 builds reuse vcpkg's binary cache.
 
+## Quick start with make
+
+On macOS and Linux the steps below are wrapped in a `Makefile`. After
+installing the prerequisites (section 1):
+
+```sh
+make setup     # first time: builds FFmpeg (15–40 min)
+make build     # debug build;  make run starts the editor
+make check     # fmt, clippy and tests, as in CI
+make install   # macOS: release build, package and copy to /Applications
+```
+
+`make` alone lists all targets.
+
 ## 1. Prerequisites
 
 | | macOS (Apple silicon) | Linux (x86_64, arm64) | Windows (x86_64, arm64) |
