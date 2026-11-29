@@ -47,9 +47,19 @@ impl Outline {
     }
 
     /// Moves the rotation handle inside the picture when it would leave `area`.
+    /// Puts the rotation handle above the picture, or below it when that would
+    /// leave `area`. Only when neither fits does it go inside, where it competes
+    /// with moving the picture.
     pub fn keep_handle_in(mut self, area: Rect) -> Self {
-        if !area.contains(self.rotate_handle()) {
-            self.handle = -self.half.y + ROTATE_DISTANCE;
+        for handle in [
+            -self.half.y - ROTATE_DISTANCE,
+            self.half.y + ROTATE_DISTANCE,
+            -self.half.y + ROTATE_DISTANCE,
+        ] {
+            self.handle = handle;
+            if area.contains(self.rotate_handle()) {
+                break;
+            }
         }
         self
     }
@@ -176,7 +186,14 @@ mod tests {
             (tc.x - 125.0).abs() < 1e-3 && (tc.y - 50.0).abs() < 1e-3,
             "{tc:?}"
         );
-        // A handle that would leave the visible area moves inside the picture.
+        // Near the top edge the handle goes below the picture instead.
+        let high = Transform {
+            y: -0.25,
+            ..Transform::IDENTITY
+        };
+        let below = Outline::new(view(), (0.5, 0.5), &high).keep_handle_in(view());
+        assert_eq!(below.rotate_handle(), pos2(100.0, 50.0 + ROTATE_DISTANCE));
+        // Only when neither fits does it move inside the picture.
         let full = Outline::new(view(), (1.0, 1.0), &Transform::IDENTITY);
         let inside = full.keep_handle_in(view());
         assert_eq!(inside.rotate_handle(), pos2(100.0, ROTATE_DISTANCE));
