@@ -46,7 +46,6 @@ impl Outline {
         }
     }
 
-    /// Moves the rotation handle inside the picture when it would leave `area`.
     /// Puts the rotation handle above the picture, or below it when that would
     /// leave `area`. Only when neither fits does it go inside, where it competes
     /// with moving the picture.
@@ -75,8 +74,15 @@ impl Outline {
             .map(|(sx, sy)| self.centre + self.rotate(vec2(sx * self.half.x, sy * self.half.y)))
     }
 
-    pub fn top_centre(&self) -> Pos2 {
-        self.centre + self.rotate(vec2(0.0, -self.half.y))
+    /// Where the line to the rotation handle starts: the middle of the edge
+    /// facing the handle, so the line never crosses the picture.
+    pub fn handle_base(&self) -> Pos2 {
+        let edge = if self.handle > 0.0 {
+            self.half.y
+        } else {
+            -self.half.y
+        };
+        self.centre + self.rotate(vec2(0.0, edge))
     }
 
     pub fn rotate_handle(&self) -> Pos2 {
@@ -105,7 +111,7 @@ impl Outline {
         let accent = Stroke::new(1.5, theme::ACCENT);
         let corners = self.corners();
         painter.add(egui::Shape::closed_line(corners.to_vec(), accent));
-        painter.line_segment([self.top_centre(), self.rotate_handle()], accent);
+        painter.line_segment([self.handle_base(), self.rotate_handle()], accent);
         painter.circle(self.rotate_handle(), 5.0, Color32::WHITE, accent);
         for c in corners {
             let r = Rect::from_center_size(c, vec2(8.0, 8.0));
@@ -181,7 +187,7 @@ mod tests {
         };
         let o = Outline::new(view(), (0.5, 0.5), &t);
         assert!(o.contains(pos2(100.0, 99.0)) && !o.contains(pos2(140.0, 50.0)));
-        let tc = o.top_centre();
+        let tc = o.handle_base();
         assert!(
             (tc.x - 125.0).abs() < 1e-3 && (tc.y - 50.0).abs() < 1e-3,
             "{tc:?}"
@@ -193,6 +199,7 @@ mod tests {
         };
         let below = Outline::new(view(), (0.5, 0.5), &high).keep_handle_in(view());
         assert_eq!(below.rotate_handle(), pos2(100.0, 50.0 + ROTATE_DISTANCE));
+        assert_eq!(below.handle_base(), pos2(100.0, 50.0));
         // Only when neither fits does it move inside the picture.
         let full = Outline::new(view(), (1.0, 1.0), &Transform::IDENTITY);
         let inside = full.keep_handle_in(view());
