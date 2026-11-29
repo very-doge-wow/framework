@@ -180,6 +180,52 @@ impl TrackKind {
     }
 }
 
+/// Where and how a video or image clip is drawn on the output frame.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Transform {
+    /// Horizontal offset of the picture centre, as a fraction of the output width.
+    pub x: f64,
+    /// Vertical offset of the picture centre, as a fraction of the output height (down is positive).
+    pub y: f64,
+    /// Size relative to fitting the whole picture into the frame.
+    pub scale: f64,
+    /// 0 is invisible, 1 is opaque.
+    pub opacity: f64,
+}
+
+impl Transform {
+    pub const IDENTITY: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        scale: 1.0,
+        opacity: 1.0,
+    };
+    pub const MIN_SCALE: f64 = 0.01;
+    pub const MAX_SCALE: f64 = 4.0;
+
+    pub fn is_identity(&self) -> bool {
+        *self == Self::IDENTITY
+    }
+
+    /// The same transform with every value in its valid range.
+    pub fn clamped(self) -> Self {
+        let finite = |v: f64, d: f64| if v.is_finite() { v } else { d };
+        Self {
+            x: finite(self.x, 0.0).clamp(-2.0, 2.0),
+            y: finite(self.y, 0.0).clamp(-2.0, 2.0),
+            scale: finite(self.scale, 1.0).clamp(Self::MIN_SCALE, Self::MAX_SCALE),
+            opacity: finite(self.opacity, 1.0).clamp(0.0, 1.0),
+        }
+    }
+}
+
+impl Default for Transform {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
 /// A placement of (part of) a media asset on a track.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Clip {
@@ -197,6 +243,8 @@ pub struct Clip {
     /// it is not mixed twice.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub audio_detached: bool,
+    #[serde(default, skip_serializing_if = "Transform::is_identity")]
+    pub transform: Transform,
 }
 
 impl Clip {
@@ -209,6 +257,7 @@ impl Clip {
             duration,
             group: None,
             audio_detached: false,
+            transform: Transform::IDENTITY,
         }
     }
 
@@ -434,6 +483,41 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transform_defaults_clamps_and_serializes() {
+        let mut clip = Clip::new(
+            MediaId::new(),
+            Time::ZERO,
+            Time::ZERO,
+            Time::from_seconds(1.0),
+        );
+        assert!(clip.transform.is_identity());
+        let json = serde_json::to_string(&clip).unwrap();
+        assert!(!json.contains("transform"));
+        clip.transform.scale = 0.5;
+        let json = serde_json::to_string(&clip).unwrap();
+        let back: Clip = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.transform.scale, 0.5);
+        assert_eq!(back.transform.opacity, 1.0);
+        let wild = Transform {
+            x: f64::NAN,
+            y: -9.0,
+            scale: 99.0,
+            opacity: -1.0,
+        }
+        .clamped();
+        assert_eq!(
+            wild,
+            Transform {
+                x: 0.0,
+                y: -2.0,
+                scale: Transform::MAX_SCALE,
+                opacity: 0.0
+            }
+        );
+        assert_eq!(Transform::default(), Transform::IDENTITY);
+    }
 
     fn video_asset(seconds: f64) -> MediaAsset {
         MediaAsset::new(
