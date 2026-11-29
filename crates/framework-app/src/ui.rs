@@ -124,9 +124,6 @@ impl FrameworkApp {
             preview_quality: PreviewQuality::default(),
             wake: ctx.clone(),
         };
-        if let Some(presets) = ctx.data_mut(|d| d.get_persisted(presets_id())) {
-            app.state.set_user_presets(presets);
-        }
         app.spawn_preview();
         app
     }
@@ -359,7 +356,7 @@ impl FrameworkApp {
             UiAction::CancelPending => self.pending = None,
             UiAction::New => {
                 self.seek(Time::ZERO);
-                self.state = EditorState::default();
+                self.state.replace(EditorState::default());
                 self.touch();
             }
             UiAction::Open => {
@@ -950,10 +947,11 @@ impl FrameworkApp {
             });
     }
 
-    /// Keeps the user's export presets between launches (egui's persisted memory).
-    fn store_presets(&self, ctx: &egui::Context) {
-        let presets = self.state.user_presets().to_vec();
-        ctx.data_mut(|d| d.insert_persisted(presets_id(), presets));
+    /// Restores the user's export presets saved by [`eframe::App::save`].
+    pub fn load_settings(&mut self, storage: &dyn eframe::Storage) {
+        if let Some(presets) = eframe::get_value(storage, PRESETS_KEY) {
+            self.state.set_user_presets(presets);
+        }
     }
 
     fn export_dialog(&mut self, ctx: &egui::Context) {
@@ -998,7 +996,6 @@ impl FrameworkApp {
                     {
                         self.state.save_preset(&name);
                         self.preset_name.clear();
-                        self.store_presets(ctx);
                     }
                     let user = self
                         .state
@@ -1008,7 +1005,6 @@ impl FrameworkApp {
                         && ui.button("Delete preset").clicked()
                     {
                         self.state.delete_preset(i);
-                        self.store_presets(ctx);
                     }
                 });
                 export_settings_editor(ui, &mut self.state.export_settings.video);
@@ -1050,9 +1046,9 @@ impl FrameworkApp {
     }
 }
 
-fn presets_id() -> egui::Id {
-    egui::Id::unique("user-export-presets")
-}
+/// Storage key of the user's export presets (a stable string, unlike egui's
+/// persisted memory, which is keyed by type and lost after upgrades).
+const PRESETS_KEY: &str = "export_presets";
 
 /// Free resolution, frame rate and bitrate fields of the export dialog.
 fn export_settings_editor(ui: &mut egui::Ui, video: &mut framework_core::VideoSettings) {
@@ -1189,6 +1185,10 @@ impl eframe::App for FrameworkApp {
     // `logic` also runs while the window is minimised, unlike `ui`.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_close_request(ctx);
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, PRESETS_KEY, &self.state.user_presets());
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1405,23 +1405,39 @@ mod tests {
 
     #[test]
     fn export_presets_are_saved_from_the_dialog_and_persist() {
+        #[derive(Default)]
+        struct Memory(std::collections::HashMap<String, String>);
+        impl eframe::Storage for Memory {
+            fn get_string(&self, key: &str) -> Option<String> {
+                self.0.get(key).cloned()
+            }
+            fn set_string(&mut self, key: &str, value: String) {
+                self.0.insert(key.into(), value);
+            }
+            fn remove_string(&mut self, key: &str) {
+                self.0.remove(key);
+            }
+            fn flush(&mut self) {}
+        }
         let (ctx, mut app) = app_with_project();
         app.export_window = true;
-        app.preset_name = "My preset".into();
         app.state.export_settings.video.bitrate_kbps = 7777;
         let builtin = app.state.builtin_presets();
-        assert_eq!(
-            app.state.save_preset(&app.preset_name.clone()),
-            Some(builtin)
-        );
+        assert_eq!(app.state.save_preset("My preset"), Some(builtin));
         // The dialog lists the user preset and offers to delete it.
         frame(&mut app, &ctx, vec![]);
-        app.store_presets(&ctx);
-        let reopened = FrameworkApp::new(&ctx);
+        // New Project keeps the presets.
+        app.perform(UiAction::New, &ctx);
+        assert_eq!(app.state.user_presets().len(), 1);
+        let mut storage = Memory::default();
+        eframe::App::save(&mut app, &mut storage);
+        let mut reopened = FrameworkApp::new(&ctx);
+        assert!(reopened.state.user_presets().is_empty());
+        reopened.load_settings(&storage);
         assert_eq!(reopened.state.user_presets()[0].video.bitrate_kbps, 7777);
-        app.state.delete_preset(builtin);
-        app.store_presets(&ctx);
-        assert!(FrameworkApp::new(&ctx).state.user_presets().is_empty());
+        storage.0.clear();
+        reopened.load_settings(&storage);
+        assert_eq!(reopened.state.user_presets().len(), 1);
     }
 
     #[test]

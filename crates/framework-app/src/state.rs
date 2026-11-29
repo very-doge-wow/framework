@@ -174,6 +174,13 @@ impl EditorState {
         &self.profiles[self.builtin_presets().min(self.profiles.len())..]
     }
 
+    /// Switches to `other` (a new or opened project), keeping the user presets.
+    pub fn replace(&mut self, other: Self) {
+        let presets = self.user_presets().to_vec();
+        *self = other;
+        self.set_user_presets(presets);
+    }
+
     pub fn set_user_presets(&mut self, presets: Vec<ExportProfile>) {
         self.profiles.truncate(self.builtin_presets());
         self.profiles.extend(presets);
@@ -283,7 +290,7 @@ impl EditorState {
     pub fn open(&mut self, path: &Path) -> bool {
         match Project::load(path) {
             Ok(project) => {
-                *self = Self::new(project);
+                self.replace(Self::new(project));
                 let ext_ok = path
                     .extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case(framework_core::PROJECT_EXTENSION));
@@ -461,6 +468,8 @@ mod tests {
         assert_eq!(s.selected_profile().name, "Custom");
         s.set_user_presets(vec![s.profiles[0].clone()]);
         assert_eq!(s.profiles.len(), builtin + 1);
+        s.replace(EditorState::default());
+        assert_eq!(s.user_presets().len(), 1);
     }
 
     #[test]
