@@ -5,7 +5,9 @@ use uuid::Uuid;
 
 /// Current on-disk project format version. Bump when the schema changes in a
 /// way that older readers cannot handle and add a migration in [`Project::from_json`].
-pub const PROJECT_FORMAT_VERSION: u32 = 2;
+pub const PROJECT_FORMAT_VERSION: u32 = 3;
+/// Version 3 added clip transforms; projects without them are still written as 2.
+const TRANSFORM_FORMAT_VERSION: u32 = 3;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProjectError {
@@ -460,8 +462,22 @@ impl Project {
         }
     }
 
+    /// Serialises the project with the oldest format version that can read it,
+    /// so older editors refuse files whose features they would drop on save.
     pub fn to_json(&self) -> Result<String, ProjectError> {
-        Ok(serde_json::to_string_pretty(self)?)
+        let transforms = self
+            .tracks
+            .iter()
+            .flat_map(|t| &t.clips)
+            .any(|c| !c.transform.is_identity());
+        let mut value = serde_json::to_value(self)?;
+        value["format_version"] = if transforms {
+            TRANSFORM_FORMAT_VERSION
+        } else {
+            2
+        }
+        .into();
+        Ok(serde_json::to_string_pretty(&value)?)
     }
 
     pub fn from_json(json: &str) -> Result<Self, ProjectError> {
@@ -476,7 +492,10 @@ impl Project {
                 supported: PROJECT_FORMAT_VERSION,
             });
         }
-        Ok(serde_json::from_str(json)?)
+        // Once loaded, the project is in the current model.
+        let mut project: Self = serde_json::from_str(json)?;
+        project.format_version = PROJECT_FORMAT_VERSION;
+        Ok(project)
     }
 }
 
@@ -585,6 +604,36 @@ mod tests {
         p.append_media(v1, m).unwrap();
         let back = Project::from_json(&p.to_json().unwrap()).unwrap();
         assert_eq!(p, back);
+    }
+
+    #[test]
+    fn format_version_follows_the_features_used() {
+        let mut p = Project::new("v");
+        let m = p.add_media(MediaAsset::new(
+            "a.png",
+            MediaInfo {
+                kind: MediaKind::Image,
+                duration: None,
+                video: None,
+                audio: None,
+            },
+        ));
+        let v1 = p.tracks[0].id;
+        let id = p
+            .add_clip(
+                v1,
+                Clip::new(m, Time::ZERO, Time::ZERO, Time::from_seconds(1.0)),
+            )
+            .unwrap();
+        let version = |p: &Project| -> u64 {
+            let v: serde_json::Value = serde_json::from_str(&p.to_json().unwrap()).unwrap();
+            v["format_version"].as_u64().unwrap()
+        };
+        assert_eq!(version(&p), 2);
+        let (t, c) = p.locate(id).unwrap();
+        p.tracks[t].clips[c].transform.opacity = 0.5;
+        assert_eq!(version(&p), 3);
+        assert!(Project::from_json(&p.to_json().unwrap()).is_ok());
     }
 
     #[test]
