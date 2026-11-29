@@ -1049,11 +1049,17 @@ impl FrameworkApp {
             .copied()
             .collect();
         let resp = ui.interact(area, ui.scope_id().with("canvas"), Sense::click_and_drag());
+        // Corner and rotation handles of any selected clip win over moving a body.
         let hit = |p: Pos2| {
-            handles
-                .iter()
-                .rev()
-                .find_map(|(_, o)| o.hit(p).map(|h| (h, *o)))
+            let hits = || {
+                handles
+                    .iter()
+                    .rev()
+                    .filter_map(move |(_, o)| o.hit(p).map(|h| (h, *o)))
+            };
+            hits()
+                .find(|(h, _)| *h != Handle::Move)
+                .or_else(|| hits().next())
         };
         if resp.drag_started()
             && let Some(start) = ui.input(|i| i.pointer.press_origin())
