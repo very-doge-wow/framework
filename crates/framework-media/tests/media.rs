@@ -308,6 +308,17 @@ fn export_errors_and_cancellation() {
     let out = tmp("gone-out.mp4");
     assert!(export(&p, &profile, &out, &AtomicBool::new(false), |_| {}).is_err());
     assert!(!out.exists());
+    // Invisible clips are not decoded for export, so their media may be gone.
+    for track in &mut p.tracks {
+        track
+            .clips
+            .retain(|c| c.media == id && track.kind == TrackKind::Video);
+        for clip in &mut track.clips {
+            clip.transform.opacity = 0.0;
+            clip.audio_detached = true;
+        }
+    }
+    export(&p, &profile, &out, &AtomicBool::new(false), |_| {}).unwrap();
 
     assert_eq!(
         ExportProgress {

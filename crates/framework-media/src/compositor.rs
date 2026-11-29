@@ -25,6 +25,8 @@ pub(crate) struct Compositor {
     /// Tightly packed RGBA, `width * height * 4` bytes.
     canvas: Vec<u8>,
     boxes: Vec<LayerBox>,
+    /// Whether invisible clips are still decoded for their [`LayerBox`].
+    handles: bool,
 }
 
 impl Compositor {
@@ -35,7 +37,14 @@ impl Compositor {
             layers: HashMap::new(),
             canvas: vec![0; width as usize * height as usize * 4],
             boxes: Vec::new(),
+            handles: true,
         }
+    }
+
+    /// Skips invisible clips entirely, for callers that only need the pixels.
+    pub(crate) fn pixels_only(mut self) -> Self {
+        self.handles = false;
+        self
     }
 
     pub(crate) fn size(&self) -> (u32, u32) {
@@ -70,6 +79,9 @@ impl Compositor {
             // Invisible clips still get a box for the preview handles, but their
             // media may be missing without failing the frame.
             let invisible = transform.opacity <= 0.0;
+            if invisible && !self.handles {
+                continue;
+            }
             let Some(asset) = project.media(clip.media) else {
                 continue;
             };

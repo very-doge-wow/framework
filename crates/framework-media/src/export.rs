@@ -332,7 +332,7 @@ fn render(
     let mut muxer = Muxer::create(output, profile, true)?;
     let frame_size = muxer.audio_frame_size() as i64;
     let (width, height) = (profile.video.width, profile.video.height);
-    let mut compositor = Compositor::new(width, height);
+    let mut compositor = Compositor::new(width, height).pixels_only();
     let mut rgba = frame::Video::new(format::Pixel::RGBA, width, height);
     let mut to_yuv = scaling::Context::get(
         format::Pixel::RGBA,
