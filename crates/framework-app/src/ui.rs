@@ -1387,6 +1387,9 @@ impl FrameworkApp {
                 self.state
                     .select_clip(drag.clip, modifiers.shift || modifiers.command);
             }
+            // A drag rebuilds the timeline from the gesture start, so a pending
+            // inspector edit must become its own step first.
+            self.end_inspector_gesture();
             self.state.begin_gesture();
             self.drag = Some(drag);
         }
@@ -2982,6 +2985,24 @@ mod tests {
                 .is_identity()
         );
         assert!(app.state.can_undo());
+    }
+
+    #[test]
+    fn clip_drags_keep_a_pending_inspector_edit() {
+        let (ctx, mut app) = app_with_project();
+        let image = image_clip(&app);
+        frame(&mut app, &ctx, vec![]);
+        // As if the scale was typed and the text field still has focus.
+        app.state.selected_clips = vec![image];
+        app.state.begin_gesture();
+        app.state.update_transforms(&[image], |t| t.scale = 0.5);
+        app.inspector_gesture = true;
+        let from = rect_of(&app, image).center();
+        drag(&mut app, &ctx, from, from + vec2(30.0, 0.0));
+        let clip = app.state.project.clip(image).unwrap();
+        assert_eq!(clip.transform.scale, 0.5);
+        assert!(app.state.undo());
+        assert_eq!(app.state.project.clip(image).unwrap().transform.scale, 0.5);
     }
 
     #[test]
