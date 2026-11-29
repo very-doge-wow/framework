@@ -1,0 +1,616 @@
+//! Preset browser: a window of tiles for choosing, saving and deleting export presets.
+
+use crate::theme;
+use egui::{Align2, Color32, FontId, Rect, RichText, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
+use framework_core::{ExportProfile, VideoSettings};
+use std::ops::Range;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Orientation {
+    Landscape,
+    Portrait,
+    Square,
+}
+
+impl Orientation {
+    pub const ALL: [Self; 3] = [Self::Landscape, Self::Portrait, Self::Square];
+
+    pub fn of(v: &VideoSettings) -> Self {
+        match v.width.cmp(&v.height) {
+            std::cmp::Ordering::Greater => Self::Landscape,
+            std::cmp::Ordering::Less => Self::Portrait,
+            std::cmp::Ordering::Equal => Self::Square,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Landscape => "Landscape",
+            Self::Portrait => "Portrait",
+            Self::Square => "Square",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolutionClass {
+    Sd,
+    Hd,
+    FullHd,
+    Uhd,
+}
+
+impl ResolutionClass {
+    pub const ALL: [Self; 4] = [Self::Sd, Self::Hd, Self::FullHd, Self::Uhd];
+
+    /// Classified by the short side, so portrait presets land in the same class.
+    pub fn of(v: &VideoSettings) -> Self {
+        match v.width.min(v.height) {
+            ..720 => Self::Sd,
+            720..1080 => Self::Hd,
+            1080..2160 => Self::FullHd,
+            _ => Self::Uhd,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sd => "SD",
+            Self::Hd => "HD",
+            Self::FullHd => "Full HD",
+            Self::Uhd => "4K",
+        }
+    }
+}
+
+/// Frame rate rounded to whole frames per second.
+pub fn fps(v: &VideoSettings) -> u32 {
+    v.frame_rate.as_f64().round() as u32
+}
+
+/// Aspect ratio as "16:9", or "2.39:1" when the reduced ratio is unwieldy.
+pub fn aspect(width: u32, height: u32) -> String {
+    fn gcd(a: u32, b: u32) -> u32 {
+        if b == 0 { a.max(1) } else { gcd(b, a % b) }
+    }
+    let g = gcd(width, height);
+    let (w, h) = (width / g, height / g);
+    if w <= 32 && h <= 32 {
+        format!("{w}:{h}")
+    } else {
+        format!("{:.2}:1", f64::from(width) / f64::from(height.max(1)))
+    }
+}
+
+pub fn bitrate(kbps: u32) -> String {
+    if kbps >= 1000 {
+        let mbps = f64::from(kbps) / 1000.0;
+        if kbps.is_multiple_of(1000) {
+            format!("{mbps:.0} Mbit/s")
+        } else {
+            format!("{mbps:.1} Mbit/s")
+        }
+    } else {
+        format!("{kbps} kbit/s")
+    }
+}
+
+/// The detail lines shown on a tile under the preset name.
+pub fn details(p: &ExportProfile) -> [String; 3] {
+    let v = &p.video;
+    [
+        format!(
+            "{} · {}×{} · {}",
+            ResolutionClass::of(v).label(),
+            v.width,
+            v.height,
+            aspect(v.width, v.height)
+        ),
+        format!("{} fps · {}", fps(v), bitrate(v.bitrate_kbps)),
+        format!("H.264 / AAC · {}", p.container.extension().to_uppercase()),
+    ]
+}
+
+/// Everything a search term can match, in lower case.
+fn keywords(p: &ExportProfile) -> String {
+    let v = &p.video;
+    let orientation = Orientation::of(v);
+    let vertical = if orientation == Orientation::Portrait {
+        "vertical"
+    } else {
+        ""
+    };
+    let uhd = if ResolutionClass::of(v) == ResolutionClass::Uhd {
+        "uhd 2160p"
+    } else {
+        ""
+    };
+    let [a, b, c] = details(p);
+    format!(
+        "{} {a} {b} {c} {w}x{h} {short}p {fps}fps {} {} {vertical} {uhd} h264 mp4",
+        p.name,
+        orientation.label(),
+        ResolutionClass::of(v).label(),
+        w = v.width,
+        h = v.height,
+        short = v.width.min(v.height),
+        fps = fps(v),
+    )
+    .to_lowercase()
+}
+
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct PresetFilter {
+    pub query: String,
+    pub orientation: Option<Orientation>,
+    pub class: Option<ResolutionClass>,
+    pub fps: Option<u32>,
+}
+
+impl PresetFilter {
+    pub fn is_active(&self) -> bool {
+        *self != Self::default()
+    }
+
+    /// Every search word must appear and every chosen filter must match.
+    pub fn matches(&self, p: &ExportProfile) -> bool {
+        let v = &p.video;
+        if self.orientation.is_some_and(|o| o != Orientation::of(v))
+            || self.class.is_some_and(|c| c != ResolutionClass::of(v))
+            || self.fps.is_some_and(|f| f != fps(v))
+        {
+            return false;
+        }
+        let hay = keywords(p);
+        self.query
+            .to_lowercase()
+            .split_whitespace()
+            .all(|word| hay.contains(word))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrowserAction {
+    Apply(usize),
+    Save(String),
+    Delete(usize),
+}
+
+const TILE: Vec2 = vec2(156.0, 150.0);
+
+#[derive(Debug, Default)]
+pub struct PresetBrowser {
+    pub open: bool,
+    pub filter: PresetFilter,
+    /// Index into the profile list of the highlighted tile.
+    pub selected: Option<usize>,
+    pub new_name: String,
+    /// Tiles drawn in the last frame, by profile index.
+    tiles: Vec<(usize, Rect)>,
+}
+
+impl PresetBrowser {
+    pub fn open_at(&mut self, selected: Option<usize>) {
+        self.open = true;
+        self.selected = selected;
+    }
+
+    pub fn tile_rect(&self, index: usize) -> Option<Rect> {
+        self.tiles
+            .iter()
+            .find(|(i, _)| *i == index)
+            .map(|(_, r)| *r)
+    }
+
+    /// Keeps the highlight on the same preset after preset `index` is deleted.
+    pub fn deleted(&mut self, index: usize) {
+        self.selected = match self.selected {
+            Some(s) if s == index => None,
+            Some(s) if s > index => Some(s - 1),
+            other => other,
+        };
+    }
+
+    /// Shows the window; `profiles[..builtin]` are the built-in presets.
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        profiles: &[ExportProfile],
+        builtin: usize,
+    ) -> Vec<BrowserAction> {
+        let mut actions = Vec::new();
+        let mut open = self.open;
+        self.tiles.clear();
+        egui::Window::new("Export presets")
+            .open(&mut open)
+            .collapsible(false)
+            .default_size([700.0, 720.0])
+            .pivot(Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
+            .show(ctx, |ui| {
+                self.filter_bar(ui, profiles);
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .max_height((ui.available_height() - 40.0).max(160.0))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        self.section(ui, "Built-in", profiles, 0..builtin, &mut actions);
+                        self.section(
+                            ui,
+                            "My presets",
+                            profiles,
+                            builtin..profiles.len(),
+                            &mut actions,
+                        );
+                    });
+                ui.separator();
+                self.footer(ui, &mut actions);
+            });
+        if actions.iter().any(|a| matches!(a, BrowserAction::Apply(_))) {
+            open = false;
+        }
+        self.open = open;
+        actions
+    }
+
+    fn filter_bar(&mut self, ui: &mut egui::Ui, profiles: &[ExportProfile]) {
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.filter.query)
+                    .hint_text("Search presets, e.g. 4k 60")
+                    .desired_width(240.0),
+            );
+            let active = self.filter.is_active();
+            if ui
+                .add_enabled(active, egui::Button::new("Clear filters"))
+                .clicked()
+            {
+                self.filter = PresetFilter::default();
+            }
+        });
+        let f = &mut self.filter;
+        chips(
+            ui,
+            "Orientation",
+            &mut f.orientation,
+            Orientation::ALL.map(|o| (o, o.label().into())),
+        );
+        chips(
+            ui,
+            "Resolution",
+            &mut f.class,
+            ResolutionClass::ALL.map(|c| (c, c.label().into())),
+        );
+        let mut rates: Vec<u32> = profiles.iter().map(|p| fps(&p.video)).collect();
+        rates.sort_unstable();
+        rates.dedup();
+        chips(
+            ui,
+            "Frame rate",
+            &mut f.fps,
+            rates.into_iter().map(|r| (r, format!("{r} fps"))),
+        );
+    }
+
+    fn section(
+        &mut self,
+        ui: &mut egui::Ui,
+        title: &str,
+        profiles: &[ExportProfile],
+        range: Range<usize>,
+        actions: &mut Vec<BrowserAction>,
+    ) {
+        let custom = title != "Built-in";
+        ui.label(RichText::new(title).strong().size(15.0));
+        let total = range.len();
+        let shown: Vec<usize> = range
+            .filter(|&i| self.filter.matches(&profiles[i]))
+            .collect();
+        if shown.is_empty() {
+            let hint = if total == 0 {
+                "No custom presets yet. Save the current settings below."
+            } else {
+                "No presets match the search and filters."
+            };
+            ui.label(RichText::new(hint).color(theme::TEXT_DIM));
+        }
+        ui.horizontal_wrapped(|ui| {
+            for i in shown {
+                self.tile(ui, i, &profiles[i], custom, actions);
+            }
+        });
+        ui.add_space(10.0);
+    }
+
+    fn tile(
+        &mut self,
+        ui: &mut egui::Ui,
+        index: usize,
+        p: &ExportProfile,
+        custom: bool,
+        actions: &mut Vec<BrowserAction>,
+    ) {
+        let (rect, resp) = ui.allocate_exact_size(TILE, Sense::click());
+        self.tiles.push((index, rect));
+        let painter = ui.painter();
+        let fill = if resp.hovered() {
+            theme::LANE
+        } else {
+            theme::PANEL
+        };
+        painter.rect_filled(rect, 8.0, fill);
+        let stroke = if self.selected == Some(index) {
+            Stroke::new(2.0, theme::ACCENT)
+        } else {
+            Stroke::new(1.0, theme::LANE)
+        };
+        painter.rect_stroke(rect, 8.0, stroke, StrokeKind::Inside);
+
+        // The output frame drawn to scale, so orientation is visible at a glance.
+        let v = &p.video;
+        let area =
+            Rect::from_min_size(rect.min + vec2(12.0, 12.0), vec2(rect.width() - 24.0, 56.0));
+        let ratio = v.width.max(1) as f32 / v.height.max(1) as f32;
+        let size = if ratio > area.aspect_ratio() {
+            vec2(area.width(), area.width() / ratio)
+        } else {
+            vec2(area.height() * ratio, area.height())
+        };
+        let frame = Rect::from_center_size(area.center(), size);
+        painter.rect_filled(frame, 3.0, theme::BG);
+        painter.rect_stroke(
+            frame,
+            3.0,
+            Stroke::new(1.0, theme::TEXT_DIM),
+            StrokeKind::Inside,
+        );
+
+        let x = rect.left() + 12.0;
+        let mut y = area.bottom() + 8.0;
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            p.name.clone(),
+            FontId::proportional(13.0),
+            Color32::WHITE,
+        );
+        job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() - 24.0);
+        painter.galley(pos2(x, y), painter.layout_job(job), Color32::WHITE);
+        y += 19.0;
+        for line in details(p) {
+            painter.text(
+                pos2(x, y),
+                Align2::LEFT_TOP,
+                line,
+                FontId::proportional(11.0),
+                theme::TEXT_DIM,
+            );
+            y += 15.0;
+        }
+
+        if resp.clicked() {
+            self.selected = Some(index);
+        }
+        if resp.double_clicked() {
+            actions.push(BrowserAction::Apply(index));
+        }
+        if custom {
+            resp.context_menu(|ui| {
+                if ui.button("Delete preset").clicked() {
+                    actions.push(BrowserAction::Delete(index));
+                    ui.close();
+                }
+            });
+        }
+        resp.on_hover_text(&p.name);
+    }
+
+    fn footer(&mut self, ui: &mut egui::Ui, actions: &mut Vec<BrowserAction>) {
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.new_name)
+                    .hint_text("New preset name")
+                    .desired_width(180.0),
+            );
+            let name = self.new_name.trim().to_owned();
+            if ui
+                .add_enabled(!name.is_empty(), egui::Button::new("Save current settings"))
+                .clicked()
+            {
+                actions.push(BrowserAction::Save(name));
+                self.new_name.clear();
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let apply = egui::Button::new("Apply").fill(theme::ACCENT);
+                if ui.add_enabled(self.selected.is_some(), apply).clicked()
+                    && let Some(i) = self.selected
+                {
+                    actions.push(BrowserAction::Apply(i));
+                }
+            });
+        });
+    }
+}
+
+/// A row of toggle chips; "All" clears the filter.
+fn chips<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut Option<T>,
+    options: impl IntoIterator<Item = (T, String)>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.add_sized(
+            [80.0, 18.0],
+            egui::Label::new(RichText::new(label).color(theme::TEXT_DIM)),
+        );
+        if ui.selectable_label(value.is_none(), "All").clicked() {
+            *value = None;
+        }
+        for (option, text) in options {
+            if ui.selectable_label(*value == Some(option), text).clicked() {
+                *value = Some(option);
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton, RawInput};
+
+    fn profile(name: &str, width: u32, height: u32, fps: u32, kbps: u32) -> ExportProfile {
+        let mut p = ExportProfile::builtin()[0].clone();
+        p.name = name.into();
+        p.video.width = width;
+        p.video.height = height;
+        p.video.frame_rate = framework_core::Rational::new(fps, 1);
+        p.video.bitrate_kbps = kbps;
+        p
+    }
+
+    #[test]
+    fn classifies_and_describes_presets() {
+        let p = profile("Reel", 1080, 1920, 30, 8500);
+        assert_eq!(Orientation::of(&p.video), Orientation::Portrait);
+        assert_eq!(ResolutionClass::of(&p.video), ResolutionClass::FullHd);
+        assert_eq!(
+            details(&p),
+            [
+                "Full HD · 1080×1920 · 9:16",
+                "30 fps · 8.5 Mbit/s",
+                "H.264 / AAC · MP4"
+            ]
+            .map(String::from)
+        );
+        assert_eq!(
+            Orientation::of(&profile("", 10, 10, 1, 1).video).label(),
+            "Square"
+        );
+        assert_eq!(Orientation::Landscape.label(), "Landscape");
+        let classes = [(640, 480), (1280, 720), (3840, 2160)]
+            .map(|(w, h)| ResolutionClass::of(&profile("", w, h, 1, 1).video).label());
+        assert_eq!(classes, ["SD", "HD", "4K"]);
+        assert_eq!(aspect(2048, 858), "2.39:1");
+        assert_eq!(aspect(0, 0), "0:0");
+        assert_eq!(bitrate(12_000), "12 Mbit/s");
+        assert_eq!(bitrate(192), "192 kbit/s");
+    }
+
+    #[test]
+    fn search_and_filters_combine() {
+        let uhd = profile("Master", 3840, 2160, 60, 68_000);
+        let reel = profile("Reel", 1080, 1920, 30, 8000);
+        let mut f = PresetFilter::default();
+        assert!(!f.is_active() && f.matches(&uhd) && f.matches(&reel));
+        f.query = "4K  60".into();
+        assert!(f.is_active() && f.matches(&uhd) && !f.matches(&reel));
+        f.query = "vertical".into();
+        assert!(f.matches(&reel) && !f.matches(&uhd));
+        f.query.clear();
+        f.orientation = Some(Orientation::Landscape);
+        assert!(f.matches(&uhd) && !f.matches(&reel));
+        f.orientation = None;
+        f.class = Some(ResolutionClass::FullHd);
+        assert!(!f.matches(&uhd) && f.matches(&reel));
+        f.class = None;
+        f.fps = Some(60);
+        assert!(f.matches(&uhd) && !f.matches(&reel));
+    }
+
+    fn press(pos: egui::Pos2, button: PointerButton) -> Vec<Event> {
+        let mut events = vec![Event::PointerMoved(pos)];
+        events.extend([true, false].map(|pressed| Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }));
+        events
+    }
+
+    fn run(
+        ctx: &egui::Context,
+        b: &mut PresetBrowser,
+        profiles: &[ExportProfile],
+        events: Vec<Event>,
+    ) -> Vec<BrowserAction> {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 900.0))),
+            events,
+            time: Some(ctx.input(|i| i.time) + 0.05),
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let mut out = ctx.run_ui(input, |ui| actions = b.show(ui.ctx(), profiles, 2));
+        out.textures_delta.clear();
+        actions
+    }
+
+    #[test]
+    fn tiles_select_apply_and_delete() {
+        let ctx = egui::Context::default();
+        let mut profiles = ExportProfile::builtin()[..2].to_vec();
+        profiles.push(profile("Mine", 1080, 1080, 25, 5000));
+        let mut b = PresetBrowser::default();
+        b.open_at(None);
+        assert!(run(&ctx, &mut b, &profiles, vec![]).is_empty());
+        assert!(run(&ctx, &mut b, &profiles, vec![]).is_empty());
+        let mine = b.tile_rect(2).expect("custom tile").center();
+        run(&ctx, &mut b, &profiles, press(mine, PointerButton::Primary));
+        assert_eq!(b.selected, Some(2));
+        // Right-click opens the context menu; "Delete preset" sits just below the pointer.
+        let mut deleted = Vec::new();
+        for dy in (4..60).step_by(4) {
+            run(
+                &ctx,
+                &mut b,
+                &profiles,
+                press(mine, PointerButton::Secondary),
+            );
+            run(&ctx, &mut b, &profiles, vec![]);
+            let item = mine + vec2(30.0, dy as f32);
+            deleted = run(&ctx, &mut b, &profiles, press(item, PointerButton::Primary));
+            if !deleted.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(deleted, vec![BrowserAction::Delete(2)]);
+        b.deleted(0);
+        assert_eq!(b.selected, Some(1));
+        b.deleted(1);
+        assert_eq!(b.selected, None);
+        b.deleted(0);
+        assert_eq!(b.selected, None);
+        // Double-click applies and closes the window (after the earlier clicks expire).
+        for _ in 0..8 {
+            run(&ctx, &mut b, &profiles, vec![]);
+        }
+        let first = b.tile_rect(0).expect("tile").center();
+        run(
+            &ctx,
+            &mut b,
+            &profiles,
+            press(first, PointerButton::Primary),
+        );
+        let second = run(
+            &ctx,
+            &mut b,
+            &profiles,
+            press(first, PointerButton::Primary),
+        );
+        assert_eq!(second, vec![BrowserAction::Apply(0)]);
+        assert!(!b.open);
+    }
+
+    #[test]
+    fn empty_sections_explain_themselves() {
+        let ctx = egui::Context::default();
+        let profiles = ExportProfile::builtin()[..2].to_vec();
+        let mut b = PresetBrowser::default();
+        b.open_at(Some(0));
+        b.filter.query = "nothing-matches".into();
+        b.new_name = "Name".into();
+        assert!(run(&ctx, &mut b, &profiles, vec![]).is_empty());
+        assert!(b.tile_rect(0).is_none());
+    }
+}

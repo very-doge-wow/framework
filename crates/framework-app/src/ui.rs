@@ -68,8 +68,7 @@ pub struct FrameworkApp {
     project_revision: u64,
     export_job: Option<ExportJob>,
     pub export_window: bool,
-    /// Name typed for "Save preset" in the export dialog.
-    pub preset_name: String,
+    pub preset_browser: crate::presets::PresetBrowser,
     pub browser_tab: BrowserTab,
     pub actions: Vec<UiAction>,
     /// Width of the timeline's time area in the last frame, for zoom steps and fitting.
@@ -123,7 +122,7 @@ impl FrameworkApp {
             project_revision: 0,
             export_job: None,
             export_window: false,
-            preset_name: String::new(),
+            preset_browser: Default::default(),
             browser_tab: BrowserTab::Media,
             actions: Vec::new(),
             timeline_width: 0.0,
@@ -300,6 +299,7 @@ impl FrameworkApp {
         self.timeline(ui);
         self.preview_panel(ui);
         self.export_dialog(&ctx);
+        self.preset_dialog(&ctx);
         self.unsaved_dialog(&ctx);
         self.handle_shortcuts(&ctx);
         let actions = std::mem::take(&mut self.actions);
@@ -1622,6 +1622,31 @@ impl FrameworkApp {
         }
     }
 
+    fn preset_dialog(&mut self, ctx: &egui::Context) {
+        if !self.preset_browser.open {
+            return;
+        }
+        let builtin = self.state.builtin_presets();
+        for action in self.preset_browser.show(ctx, &self.state.profiles, builtin) {
+            self.preset_action(action);
+        }
+    }
+
+    pub fn preset_action(&mut self, action: crate::presets::BrowserAction) {
+        use crate::presets::BrowserAction;
+        match action {
+            BrowserAction::Apply(i) => self.state.choose_profile(i),
+            BrowserAction::Save(name) => {
+                self.preset_browser.selected = self.state.save_preset(&name);
+            }
+            BrowserAction::Delete(i) => {
+                if self.state.delete_preset(i) {
+                    self.preset_browser.deleted(i);
+                }
+            }
+        }
+    }
+
     fn export_dialog(&mut self, ctx: &egui::Context) {
         let mut open = self.export_window;
         egui::Window::new("Export")
@@ -1629,50 +1654,11 @@ impl FrameworkApp {
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
-                let mut chosen = None;
-                egui::ComboBox::from_label("Profile")
-                    .selected_text(self.state.selected_profile().name.clone())
-                    .show_ui(ui, |ui| {
-                        let builtin = self.state.builtin_presets();
-                        for (i, p) in self.state.profiles.iter().enumerate() {
-                            if i == builtin {
-                                ui.separator();
-                            }
-                            let selected = self.state.export_profile == Some(i);
-                            if ui.selectable_label(selected, &p.name).clicked() {
-                                chosen = Some(i);
-                            }
-                        }
-                        ui.add_enabled(
-                            false,
-                            egui::Button::selectable(self.state.export_profile.is_none(), "Custom"),
-                        );
-                    });
-                if let Some(i) = chosen {
-                    self.state.choose_profile(i);
-                }
                 ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.preset_name)
-                            .hint_text("Preset name")
-                            .desired_width(140.0),
-                    );
-                    let name = self.preset_name.trim().to_owned();
-                    if ui
-                        .add_enabled(!name.is_empty(), egui::Button::new("Save preset"))
-                        .clicked()
-                    {
-                        self.state.save_preset(&name);
-                        self.preset_name.clear();
-                    }
-                    let user = self
-                        .state
-                        .export_profile
-                        .filter(|&i| i >= self.state.builtin_presets());
-                    if let Some(i) = user
-                        && ui.button("Delete preset").clicked()
-                    {
-                        self.state.delete_preset(i);
+                    ui.label("Preset");
+                    ui.label(egui::RichText::new(&self.state.selected_profile().name).strong());
+                    if ui.button("Choose preset…").clicked() {
+                        self.preset_browser.open_at(self.state.export_profile);
                     }
                 });
                 export_settings_editor(ui, &mut self.state.export_settings.video);
@@ -2301,9 +2287,18 @@ mod tests {
         app.export_window = true;
         app.state.export_settings.video.bitrate_kbps = 7777;
         let builtin = app.state.builtin_presets();
-        assert_eq!(app.state.save_preset("My preset"), Some(builtin));
-        // The dialog lists the user preset and offers to delete it.
+        use crate::presets::BrowserAction;
+        app.preset_action(BrowserAction::Save("My preset".into()));
+        assert_eq!(app.state.export_profile, Some(builtin));
+        assert_eq!(app.preset_browser.selected, Some(builtin));
+        app.preset_browser.open_at(Some(builtin));
         frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.preset_browser.tile_rect(builtin).is_some());
+        app.preset_action(BrowserAction::Apply(0));
+        assert_eq!(app.state.export_profile, Some(0));
+        app.preset_action(BrowserAction::Delete(0));
+        app.preset_action(BrowserAction::Apply(builtin));
         // New Project keeps the presets.
         app.perform(UiAction::New, &ctx);
         assert_eq!(app.state.user_presets().len(), 1);

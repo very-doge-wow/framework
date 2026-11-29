@@ -3,6 +3,7 @@
 pub mod audio_out;
 pub mod menu;
 pub mod playback;
+pub mod presets;
 pub mod state;
 pub mod theme;
 pub mod ui;
