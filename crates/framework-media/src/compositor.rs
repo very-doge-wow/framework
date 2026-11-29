@@ -122,7 +122,7 @@ impl Compositor {
             let placement = Placement::new((width, height), size, &transform);
             if let Some(region) = placement.region() {
                 let (picture, px, py) = fitter.picture_region(src, orientation, size, region)?;
-                placement.draw(&mut self.canvas, &picture, (px, py), transform.opacity);
+                placement.draw(&mut self.canvas, picture, (px, py), transform.opacity);
             }
         }
         let drawn: Vec<ClipId> = self.boxes.iter().map(|b| b.clip).collect();

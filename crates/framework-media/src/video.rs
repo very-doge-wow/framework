@@ -317,6 +317,8 @@ fn orient(src: &frame::Video, o: Orientation) -> frame::Video {
 
 /// Source format, width, height and scaled width/height a cached scaler was built for.
 type ScalerKey = (format::Pixel, u32, u32, u32, u32);
+/// Identifies a decoded frame and the region requested from it.
+type RegionKey = (Option<i64>, usize, Orientation, (u32, u32), [u32; 4]);
 
 /// Fits frames of arbitrary size and format into a fixed-size canvas,
 /// preserving aspect ratio (letterboxing / pillarboxing).
@@ -325,6 +327,9 @@ pub(crate) struct Fitter {
     width: u32,
     height: u32,
     scaler: Option<(ScalerKey, scaling::Context, frame::Video)>,
+    /// The last region produced, reused while frame, size and region stay the
+    /// same (e.g. while another layer is being dragged).
+    region: Option<(RegionKey, frame::Video, u32, u32)>,
 }
 
 impl Fitter {
@@ -334,6 +339,7 @@ impl Fitter {
             width,
             height,
             scaler: None,
+            region: None,
         }
     }
 
@@ -380,6 +386,28 @@ impl Fitter {
     /// [`Self::picture_size`]). Only that part of the source is scaled, so large
     /// zooms stay cheap. Returns the image and its top-left corner in the picture.
     pub(crate) fn picture_region(
+        &mut self,
+        src: &frame::Video,
+        o: Orientation,
+        (w, h): (u32, u32),
+        [x0, y0, x1, y1]: [u32; 4],
+    ) -> Result<(&frame::Video, u32, u32), MediaError> {
+        let id = (
+            src.pts(),
+            src.data(0).as_ptr() as usize,
+            o,
+            (w, h),
+            [x0, y0, x1, y1],
+        );
+        if self.region.as_ref().is_none_or(|(k, ..)| *k != id) {
+            let (image, px, py) = self.scale_region(src, o, (w, h), [x0, y0, x1, y1])?;
+            self.region = Some((id, image, px, py));
+        }
+        let (_, image, px, py) = self.region.as_ref().expect("region produced above");
+        Ok((image, *px, *py))
+    }
+
+    fn scale_region(
         &mut self,
         src: &frame::Video,
         o: Orientation,
@@ -660,12 +688,18 @@ mod tests {
             .picture_region(&src, turns(0), (4, 2), [2, 0, 4, 2])
             .unwrap();
         assert_eq!((out.width(), out.height(), x, y), (2, 2, 2, 0));
-        assert_eq!(red(&out, 0, 0), red(&src, 2, 0));
+        assert_eq!(red(out, 0, 0), red(&src, 2, 0));
         // A 4× zoom only scales the visible part (crops snap to even source pixels).
         let (out, x, y) = same
             .picture_region(&src, turns(0), (16, 8), [8, 4, 12, 8])
             .unwrap();
         assert_eq!((out.width(), out.height(), x, y), (8, 8, 8, 0));
+        // The same request again reuses the scaled picture.
+        let first = out.data(0).as_ptr();
+        let (again, ..) = same
+            .picture_region(&src, turns(0), (16, 8), [8, 4, 12, 8])
+            .unwrap();
+        assert_eq!(again.data(0).as_ptr(), first);
         // 2×2 stored pixels: square fits 4×4 in an 8×4 canvas, 2:1 pixels fill it.
         let wide = Fitter::new(format::Pixel::RGBA, 8, 4);
         assert_eq!(wide.picture_size(&rgba(2, 2), turns(0), 1.0, 1.0), (4, 4));
