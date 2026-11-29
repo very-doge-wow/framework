@@ -13,6 +13,15 @@ const TRACK_HEIGHT: f32 = 48.0;
 const HEADER_WIDTH: f32 = 72.0;
 const RULER_HEIGHT: f32 = 22.0;
 
+/// A drag on a canvas handle in the preview.
+#[derive(Debug, Clone, Copy)]
+struct CanvasDrag {
+    handle: crate::canvas::Handle,
+    /// The grabbed clip's outline when the drag started.
+    outline: crate::canvas::Outline,
+    start: Pos2,
+}
+
 /// Tabs of the left-hand browser panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrowserTab {
@@ -71,8 +80,13 @@ pub struct FrameworkApp {
     pub preset_browser: crate::presets::PresetBrowser,
     /// An inspector edit is in progress (one undo step until the control is released).
     inspector_gesture: bool,
-    /// Inspector controls drawn in the last frame: X, Y, Scale, Opacity, Reset.
+    /// Inspector controls drawn in the last frame: X, Y, Scale, Rotation, Opacity, Reset.
     inspector_controls: Vec<Rect>,
+    /// Clips drawn in the latest preview frame, for the canvas handles.
+    preview_layers: Vec<framework_media::LayerBox>,
+    /// Where the preview frame was drawn on screen, and the area around it.
+    preview_view: Option<(Rect, Rect)>,
+    canvas_drag: Option<CanvasDrag>,
     pub browser_tab: BrowserTab,
     pub actions: Vec<UiAction>,
     /// Width of the timeline's time area in the last frame, for zoom steps and fitting.
@@ -129,6 +143,9 @@ impl FrameworkApp {
             preset_browser: Default::default(),
             inspector_gesture: false,
             inspector_controls: Vec::new(),
+            preview_layers: Vec::new(),
+            preview_view: None,
+            canvas_drag: None,
             browser_tab: BrowserTab::Media,
             actions: Vec::new(),
             timeline_width: 0.0,
@@ -356,6 +373,7 @@ impl FrameworkApp {
         };
         match result {
             Ok(img) => {
+                self.preview_layers = img.layers;
                 let image = egui::ColorImage::from_rgba_unmultiplied(
                     [img.width as usize, img.height as usize],
                     &img.pixels,
@@ -897,13 +915,19 @@ impl FrameworkApp {
             self.end_inspector_gesture();
             return;
         };
-        // Values are edited in percent.
-        let mut pct = [current.x, current.y, current.scale, current.opacity].map(|v| v * 100.0);
+        // Values are edited in percent, the rotation in degrees.
+        let mut pct = [
+            current.x * 100.0,
+            current.y * 100.0,
+            current.scale * 100.0,
+            current.rotation,
+            current.opacity * 100.0,
+        ];
         let mut active = false;
         let mut reset = false;
         egui::Panel::right("inspector")
             .resizable(false)
-            .default_size(220.0)
+            .exact_size(220.0)
             .show(ui, |ui| {
                 ui.add_space(6.0);
                 ui.label(egui::RichText::new("Transform").strong().size(15.0));
@@ -918,19 +942,20 @@ impl FrameworkApp {
                     .num_columns(2)
                     .spacing([12.0, 8.0])
                     .show(ui, |ui| {
-                        let ranges = [
-                            ("Position X", -200.0..=200.0),
-                            ("Position Y", -200.0..=200.0),
-                            ("Scale", 1.0..=400.0),
+                        let fields = [
+                            ("Position X", -200.0..=200.0, " %"),
+                            ("Position Y", -200.0..=200.0, " %"),
+                            ("Scale", 1.0..=400.0, " %"),
+                            ("Rotation", -3600.0..=3600.0, "°"),
                         ];
-                        for (i, (label, range)) in ranges.into_iter().enumerate() {
+                        for (i, (label, range, suffix)) in fields.into_iter().enumerate() {
                             ui.label(label);
                             let r = ui.add(
                                 egui::DragValue::new(&mut pct[i])
                                     .range(range)
                                     .speed(0.5)
                                     .fixed_decimals(1)
-                                    .suffix(" %"),
+                                    .suffix(suffix),
                             );
                             active |= r.dragged() || r.has_focus();
                             self.inspector_controls.push(r.rect);
@@ -938,7 +963,7 @@ impl FrameworkApp {
                         }
                         ui.label("Opacity");
                         let r = ui.add(
-                            egui::Slider::new(&mut pct[3], 0.0..=100.0)
+                            egui::Slider::new(&mut pct[4], 0.0..=100.0)
                                 .fixed_decimals(0)
                                 .suffix(" %"),
                         );
@@ -951,11 +976,18 @@ impl FrameworkApp {
                 reset = r.clicked();
                 self.inspector_controls.push(r.rect);
             });
-        let [x, y, scale, opacity] = pct.map(|v| v / 100.0);
+        let [x, y, scale, rotation, opacity] = [
+            pct[0] / 100.0,
+            pct[1] / 100.0,
+            pct[2] / 100.0,
+            pct[3],
+            pct[4] / 100.0,
+        ];
         let edited = [
             x != current.x,
             y != current.y,
             scale != current.scale,
+            rotation != current.rotation,
             opacity != current.opacity,
         ];
         if reset || edited.contains(&true) {
@@ -971,7 +1003,8 @@ impl FrameworkApp {
                     (&mut t.x, x, edited[0]),
                     (&mut t.y, y, edited[1]),
                     (&mut t.scale, scale, edited[2]),
-                    (&mut t.opacity, opacity, edited[3]),
+                    (&mut t.rotation, rotation, edited[3]),
+                    (&mut t.opacity, opacity, edited[4]),
                 ] {
                     if on {
                         *field = value;
@@ -993,6 +1026,113 @@ impl FrameworkApp {
         }
     }
 
+    /// The outline of each clip drawn in the preview, bottom first.
+    fn outlines(&self, view: Rect, area: Rect) -> Vec<(ClipId, crate::canvas::Outline)> {
+        self.preview_layers
+            .iter()
+            .filter_map(|b| {
+                let t = self.state.project.clip(b.clip)?.transform.clamped();
+                let o = crate::canvas::Outline::new(view, (b.width, b.height), &t);
+                Some((b.clip, o.keep_handle_in(area)))
+            })
+            .collect()
+    }
+
+    /// Move, scale and rotate handles for the selected clips, drawn over the preview.
+    fn canvas_handles(&mut self, ui: &mut egui::Ui, view: Rect, area: Rect) {
+        use crate::canvas::{self, Handle};
+        let selected = self.state.selected_visuals();
+        let outlines = self.outlines(view, area);
+        let handles: Vec<_> = outlines
+            .iter()
+            .filter(|(id, _)| selected.contains(id))
+            .copied()
+            .collect();
+        let resp = ui.interact(area, ui.scope_id().with("canvas"), Sense::click_and_drag());
+        let hit = |p: Pos2| {
+            handles
+                .iter()
+                .rev()
+                .find_map(|(_, o)| o.hit(p).map(|h| (h, *o)))
+        };
+        if resp.drag_started()
+            && let Some(start) = ui.input(|i| i.pointer.press_origin())
+            && let Some((handle, outline)) = hit(start)
+        {
+            self.end_inspector_gesture();
+            self.state.begin_gesture();
+            self.canvas_drag = Some(CanvasDrag {
+                handle,
+                outline,
+                start,
+            });
+        }
+        if let Some(d) = self.canvas_drag
+            && let Some(now) = resp.interact_pointer_pos()
+        {
+            let snap = ui.input(|i| i.modifiers.shift);
+            let values: Vec<_> = self
+                .state
+                .gesture_start()
+                .map(|start| {
+                    selected
+                        .iter()
+                        .filter_map(|&id| {
+                            let orig = start.clip(id)?.transform;
+                            let next = canvas::drag(
+                                d.handle,
+                                &d.outline,
+                                view,
+                                orig,
+                                (d.start, now),
+                                snap,
+                            );
+                            Some((id, next))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut changed = false;
+            for (id, next) in values {
+                changed |= self.state.update_transforms(&[id], |t| *t = next);
+            }
+            if changed {
+                self.touch();
+            }
+        }
+        if resp.drag_stopped() && self.canvas_drag.take().is_some() {
+            self.state.end_gesture("Transformed clip");
+        }
+        if resp.clicked()
+            && let Some(p) = resp.interact_pointer_pos()
+        {
+            // Clicking a picture selects its clip; clicking empty space clears the selection.
+            let additive = ui.input(|i| i.modifiers.shift || i.modifiers.command);
+            match outlines.iter().rev().find(|(_, o)| o.contains(p)) {
+                Some((id, _)) => self.state.select_clip(*id, additive),
+                None if !additive => self.state.selected_clips.clear(),
+                None => {}
+            }
+        }
+        if let Some(p) = resp.hover_pos() {
+            let icon = match self.canvas_drag.map(|d| d.handle).or(hit(p).map(|h| h.0)) {
+                Some(Handle::Move) => egui::CursorIcon::Move,
+                Some(Handle::Corner(i)) if i % 2 == 0 => egui::CursorIcon::ResizeNwSe,
+                Some(Handle::Corner(_)) => egui::CursorIcon::ResizeNeSw,
+                Some(Handle::Rotate) => egui::CursorIcon::Alias,
+                None => egui::CursorIcon::Default,
+            };
+            ui.ctx().set_cursor_icon(icon);
+        }
+        // Painted from the updated transforms, so the outline follows the drag at once.
+        let painter = ui.painter_at(area);
+        for (id, o) in self.outlines(view, area) {
+            if selected.contains(&id) {
+                o.paint(&painter);
+            }
+        }
+    }
+
     fn preview_panel(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::no_frame()
             .frame(egui::Frame::new().fill(theme::BG))
@@ -1004,6 +1144,8 @@ impl FrameworkApp {
                         let size = fit_aspect(rect.size(), tex.size_vec2());
                         let target = Rect::from_center_size(rect.center(), size);
                         egui::Image::new((tex.id(), size)).paint_at(ui, target);
+                        self.preview_view = Some((target, rect));
+                        self.canvas_handles(ui, target, rect);
                     }
                     None => {
                         ui.centered_and_justified(|ui| {
@@ -2491,6 +2633,65 @@ mod tests {
     }
 
     #[test]
+    fn canvas_handles_select_move_and_rotate() {
+        let (ctx, mut app) = app_with_project();
+        let video = app.state.project.tracks[0].clips[0].id;
+        for _ in 0..300 {
+            frame(&mut app, &ctx, vec![]);
+            if app.preview_layers.iter().any(|b| b.clip == video) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        frame(&mut app, &ctx, vec![]);
+        let (view, _) = app.preview_view.expect("preview drawn");
+        let transform = |app: &FrameworkApp| app.state.project.clip(video).unwrap().transform;
+        // Clicking the picture selects its clip.
+        app.state.selected_clips.clear();
+        frame(&mut app, &ctx, click(view.center()));
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.state.selected_clips, vec![video]);
+        // The inspector opened, so the preview moved.
+        frame(&mut app, &ctx, vec![]);
+        let (view, area) = app.preview_view.expect("preview drawn");
+        // Dragging inside moves it, as one undo step.
+        drag(
+            &mut app,
+            &ctx,
+            view.center(),
+            view.center() + vec2(20.0, 0.0),
+        );
+        let t = transform(&app);
+        assert!(t.x > 0.0 && t.y.abs() < 1e-6, "{t:?}");
+        assert!(app.state.undo());
+        assert!(transform(&app).is_identity());
+        // Dragging the rotation handle 45 degrees around the centre turns it by 45 degrees.
+        let (_, o) = app
+            .outlines(view, area)
+            .into_iter()
+            .find(|(c, _)| *c == video)
+            .unwrap();
+        let (h, c) = (o.rotate_handle(), o.centre);
+        let (s, k) = std::f32::consts::FRAC_PI_4.sin_cos();
+        let v = h - c;
+        let to = c + vec2(v.x * k - v.y * s, v.x * s + v.y * k);
+        drag(&mut app, &ctx, h, to);
+        let r = transform(&app).rotation;
+        assert!((r - 45.0).abs() < 2.0, "{r}");
+        // Clicking next to a small picture clears the selection.
+        app.state.update_transforms(&[video], |t| {
+            *t = framework_core::Transform {
+                scale: 0.1,
+                ..Default::default()
+            }
+        });
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, click(view.min + vec2(4.0, 4.0)));
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.state.selected_clips.is_empty());
+    }
+
+    #[test]
     fn renders_all_panels_and_receives_preview() {
         let (ctx, mut app) = app_with_project();
         app.state.selected_clips = vec![app.state.project.tracks[0].clips[0].id];
@@ -2955,7 +3156,7 @@ mod tests {
         app.state.selected_clips = vec![image];
         frame(&mut app, &ctx, vec![]);
         frame(&mut app, &ctx, vec![]);
-        assert_eq!(app.inspector_controls.len(), 5);
+        assert_eq!(app.inspector_controls.len(), 6);
         let scale = app.inspector_controls[2].center();
         drag(&mut app, &ctx, scale, scale - vec2(40.0, 0.0));
         let t = app.state.project.clip(image).unwrap().transform;
@@ -2973,7 +3174,7 @@ mod tests {
 
         app.state.update_transforms(&[image], |t| t.opacity = 0.25);
         frame(&mut app, &ctx, vec![]);
-        let reset = app.inspector_controls[4].center();
+        let reset = app.inspector_controls[5].center();
         frame(&mut app, &ctx, click(reset));
         frame(&mut app, &ctx, vec![]);
         assert!(

@@ -28,7 +28,8 @@ framework-app    egui/eframe desktop editor (wgpu renderer)
 - `Project` → `MediaAsset`s (probed metadata) and `Track`s (lanes) holding
   non-overlapping `Clip`s (`start`, `source_in`, `duration`, `transform`).
   For video tracks, a higher index is composited on top. `Transform` holds
-  the position (fraction of the frame), scale (1 = fit) and opacity. Clips may share a `GroupId`
+  the position (fraction of the frame), scale (1 = fit), rotation (degrees)
+  and opacity. Clips may share a `GroupId`
   (moved, split and deleted together); `audio_detached` marks a video clip
   whose audio sits on its own audio lane. Tracks have `muted` and `solo`
   (`Project::lane_active`).
@@ -51,7 +52,10 @@ framework-app    egui/eframe desktop editor (wgpu renderer)
   project rate; `mix_into` adds samples at an arbitrary source position.
 - `compositor` – per output frame, every visible video/image clip is decoded,
   scaled with its transform and alpha-blended over the lanes below it into an
-  RGBA frame. Preview and export share it, so both show the same picture.
+  RGBA frame (rotated pictures use bilinear inverse mapping). Only the part of
+  a picture that lands in the frame is cropped and scaled, so large zooms stay
+  cheap. Preview and export share it, so both show the same picture; the
+  preview also reports each clip's box for the on-canvas handles.
 - `export` – renders a project: each composited frame is converted to YUV and
   encoded with libx264; audio
   from all unmuted tracks is mixed and encoded with FFmpeg's AAC encoder into
@@ -77,6 +81,8 @@ by preview and export) and adds rotation, crop and keyframes.
   muda). Only Cmd shortcuts become native key equivalents so plain keys
   keep reaching text fields; Quit is our own item to keep the unsaved-changes
   prompt.
+- `canvas` – the outline, corner, rotation and move handles drawn over the
+  preview for the selected clips, and the transform a handle drag produces.
 - `playback` – transport (play/pause, J/K/L shuttle), preview quality,
   edit points and timecode, independent of egui.
 - `audio_out` – `AudioEngine` mixes the timeline (`framework_media::AudioMixer`,

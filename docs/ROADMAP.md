@@ -59,8 +59,9 @@ publishes a tagged release.
       from the pool onto lanes, vertical lane scrolling. — [#3](https://github.com/very-doge-wow/framework/issues/3)
 - [ ] Compositing: per-clip transform (position, scale, rotation, crop,
       opacity), keyframes, transparency for images (alpha). Done: all visible
-      lanes are layered with alpha, and position, scale and opacity are edited
-      in the inspector. Open: rotation, crop, keyframes, GPU compositor.
+      lanes are layered with alpha; position, scale, rotation and opacity are
+      edited in the inspector or with handles on the preview. Open: crop,
+      keyframes (#41), GPU compositor.
       — [#4](https://github.com/very-doge-wow/framework/issues/4)
 - [ ] Keyframes for practically every adjustable setting (transforms, effect
       parameters and toggles, grading, volume): a keyframe icon per setting
