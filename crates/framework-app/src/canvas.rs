@@ -47,8 +47,9 @@ impl Outline {
     }
 
     /// Puts the rotation handle above the picture, or below it when that would
-    /// leave `area`. Only when neither fits does it go inside, where it competes
-    /// with moving the picture.
+    /// leave `area`. Otherwise it goes inside, where it competes with moving
+    /// the picture: just below the top edge, or for pictures larger than the
+    /// preview where the upward centreline leaves `area`.
     pub fn keep_handle_in(mut self, area: Rect) -> Self {
         for handle in [
             -self.half.y - ROTATE_DISTANCE,
@@ -57,8 +58,29 @@ impl Outline {
         ] {
             self.handle = handle;
             if area.contains(self.rotate_handle()) {
-                break;
+                return self;
             }
+        }
+        let inset = area.shrink(ROTATE_DISTANCE);
+        let up = self.rotate(vec2(0.0, -1.0));
+        let reach = |c: f32, d: f32, lo: f32, hi: f32| {
+            if d > 0.0 {
+                (hi - c) / d
+            } else if d < 0.0 {
+                (lo - c) / d
+            } else {
+                f32::INFINITY
+            }
+        };
+        let c = self.centre;
+        let s = reach(c.x, up.x, inset.min.x, inset.max.x).min(reach(
+            c.y,
+            up.y,
+            inset.min.y,
+            inset.max.y,
+        ));
+        if inset.contains(c) && s >= 2.0 * GRAB {
+            self.handle = -s;
         }
         self
     }
@@ -205,6 +227,20 @@ mod tests {
         let inside = full.keep_handle_in(view());
         assert_eq!(inside.rotate_handle(), pos2(100.0, ROTATE_DISTANCE));
         assert_eq!(o.keep_handle_in(Rect::EVERYTHING), o);
+        // A picture zoomed beyond the preview keeps a reachable handle on its
+        // centreline, also when turned.
+        for rotation in [0.0, 90.0, 30.0] {
+            let zoomed = Transform {
+                scale: 2.0,
+                rotation,
+                ..Transform::IDENTITY
+            };
+            let h = Outline::new(view(), (1.0, 1.0), &zoomed)
+                .keep_handle_in(view())
+                .rotate_handle();
+            assert!(view().contains(h), "{rotation}: {h:?}");
+            assert!(h.distance(view().center()) >= 2.0 * GRAB, "{h:?}");
+        }
     }
 
     #[test]
