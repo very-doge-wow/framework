@@ -692,15 +692,51 @@ impl FrameworkApp {
     /// Installs the native macOS menu bar (call from the app's creation closure).
     #[cfg(target_os = "macos")]
     pub fn install_native_menu(&mut self) {
-        self.native_menu = crate::menu::NativeMenu::install();
+        self.native_menu = crate::menu::NativeMenu::install(self.wake.clone());
+    }
+
+    /// Runs an entry of the native menu bar. Its Cmd shortcuts reach the app
+    /// only through the menu, so text fields get their own undo, redo and
+    /// select-all back, and Quit closes like the window's close button.
+    pub fn native_menu_action(&mut self, ctx: &egui::Context, action: crate::menu::MenuAction) {
+        use crate::menu::MenuAction;
+        let text_key = match action {
+            MenuAction::Timeline(TimelineCommand::Undo) => Some((egui::Key::Z, false)),
+            MenuAction::Timeline(TimelineCommand::Redo) => Some((egui::Key::Z, true)),
+            MenuAction::Timeline(TimelineCommand::SelectAll) => Some((egui::Key::A, false)),
+            _ => None,
+        };
+        match (action, text_key) {
+            (_, Some((key, shift))) if ctx.text_edit_focused() => {
+                let modifiers = egui::Modifiers {
+                    shift,
+                    mac_cmd: cfg!(target_os = "macos"),
+                    ..egui::Modifiers::COMMAND
+                };
+                ctx.input_mut(|i| {
+                    i.events.push(egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    });
+                });
+            }
+            (MenuAction::Ui(UiAction::Quit), _) => {
+                // Works while minimised; the unsaved-changes prompt needs the window.
+                if self.state.dirty {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            _ => self.menu_action(action),
+        }
     }
 
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
         let mut chosen = Vec::new();
-        #[cfg(target_os = "macos")]
-        if let Some(native) = &self.native_menu {
-            chosen.extend(native.poll());
-        }
         egui::Panel::top("menu").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 // macOS shows the same menus in the system menu bar.
@@ -1769,6 +1805,15 @@ pub fn project_save_target(chosen: &std::path::Path) -> Result<PathBuf, String> 
 impl eframe::App for FrameworkApp {
     // `logic` also runs while the window is minimised, unlike `ui`.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(target_os = "macos")]
+        for action in self
+            .native_menu
+            .as_ref()
+            .map(|m| m.poll())
+            .unwrap_or_default()
+        {
+            self.native_menu_action(ctx, action);
+        }
         self.handle_close_request(ctx);
     }
 
@@ -3104,6 +3149,29 @@ mod tests {
         for y in (20..400).step_by(4) {
             frame(&mut app, &ctx, click(pos2(40.0, y as f32)));
         }
+    }
+
+    #[test]
+    fn native_menu_actions_respect_text_fields() {
+        use crate::menu::MenuAction;
+        let (ctx, mut app) = app_with_project();
+        frame(&mut app, &ctx, vec![]);
+        app.state.select_all();
+        assert!(app.state.split_at_playhead() || app.state.delete_selection(false));
+        let edited = app.state.project.tracks.clone();
+        // A focused text field gets Cmd+Z itself; the timeline is untouched.
+        let id = egui::Id::unique("export-path-test");
+        egui::text_edit::TextEditState::default().store(&ctx, id);
+        ctx.memory_mut(|m| m.request_focus(id));
+        app.native_menu_action(&ctx, MenuAction::Timeline(TimelineCommand::Undo));
+        assert_eq!(app.state.project.tracks, edited);
+        ctx.memory_mut(|m| m.surrender_focus(id));
+        app.native_menu_action(&ctx, MenuAction::Timeline(TimelineCommand::Undo));
+        assert_ne!(app.state.project.tracks, edited);
+        app.native_menu_action(&ctx, MenuAction::Export);
+        assert!(app.export_window);
+        app.state.dirty = true;
+        app.native_menu_action(&ctx, MenuAction::Ui(UiAction::Quit));
     }
 
     #[test]

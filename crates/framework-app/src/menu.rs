@@ -161,12 +161,14 @@ pub fn menus() -> Vec<Menu> {
 pub struct NativeMenu {
     _menu: muda::Menu,
     ids: Vec<(muda::MenuId, MenuAction)>,
+    events: std::sync::mpsc::Receiver<muda::MenuId>,
 }
 
 #[cfg(target_os = "macos")]
 impl NativeMenu {
     /// Installs the menu bar; call on the main thread once the app runs.
-    pub fn install() -> Option<Self> {
+    /// Menu clicks wake `ctx`, so they are handled even while the app idles.
+    pub fn install(ctx: egui::Context) -> Option<Self> {
         use muda::{PredefinedMenuItem, Submenu};
         let menu = muda::Menu::new();
         let mut ids = Vec::new();
@@ -206,14 +208,23 @@ impl NativeMenu {
             menu.append(&sub).ok()?;
         }
         menu.init_for_nsapp();
-        Some(Self { _menu: menu, ids })
+        let (tx, events) = std::sync::mpsc::channel();
+        muda::MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: muda::MenuEvent| {
+            let _ = tx.send(e.id);
+            ctx.request_repaint();
+        })));
+        Some(Self {
+            _menu: menu,
+            ids,
+            events,
+        })
     }
 
     /// Menu actions chosen since the last call.
     pub fn poll(&self) -> Vec<MenuAction> {
         let mut out = Vec::new();
-        while let Ok(event) = muda::MenuEvent::receiver().try_recv() {
-            if let Some((_, action)) = self.ids.iter().find(|(id, _)| *id == event.id) {
+        while let Ok(event) = self.events.try_recv() {
+            if let Some((_, action)) = self.ids.iter().find(|(id, _)| *id == event) {
                 out.push(*action);
             }
         }
