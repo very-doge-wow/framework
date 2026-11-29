@@ -67,6 +67,10 @@ impl Compositor {
             .filter_map(|tr| tr.clip_at(t));
         for clip in clips {
             let transform = clip.transform.clamped();
+            // Invisible clips are not decoded at all, so their media need not exist.
+            if transform.opacity <= 0.0 {
+                continue;
+            }
             let Some(asset) = project.media(clip.media) else {
                 continue;
             };
@@ -92,9 +96,6 @@ impl Compositor {
                 width: f64::from(unit.0) / f64::from(width),
                 height: f64::from(unit.1) / f64::from(height),
             });
-            if transform.opacity <= 0.0 {
-                continue;
-            }
             let size = fitter.picture_size(src, orientation, pixel_aspect, transform.scale);
             let placement = Placement::new((width, height), size, &transform);
             if let Some(region) = placement.region() {

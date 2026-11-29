@@ -350,6 +350,11 @@ fn preview_renders_layers_and_gaps() {
     broken.media[0].path = PathBuf::from("/nope.mp4");
     let mut r2 = PreviewRenderer::new(16, 16);
     assert!(r2.render(&broken, Time::from_seconds(0.1)).is_err());
+    // An invisible clip is skipped without opening its media.
+    let id = broken.tracks[0].clips[0].id;
+    let (ti, ci) = broken.locate(id).unwrap();
+    broken.tracks[ti].clips[ci].transform.opacity = 0.0;
+    assert!(r2.render(&broken, Time::from_seconds(0.1)).is_ok());
 }
 
 #[test]
