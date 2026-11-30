@@ -882,16 +882,27 @@ impl FrameworkApp {
         ui.add_space(4.0);
         let mut add = None;
         for (i, kind) in BROWSER_TRANSITIONS.iter().enumerate() {
-            let id = ui.scope_id().with(("transition-item", i));
-            let response = ui
-                .dnd_drag_source(id, TransitionPayload(i), |ui| {
-                    ui.add(
-                        egui::Button::selectable(false, kind.label())
-                            .min_size(Vec2::new(ui.available_width(), 0.0))
-                            .sense(Sense::click_and_drag()),
-                    )
-                })
-                .inner;
+            let response = ui.add(
+                egui::Button::selectable(false, kind.label())
+                    .min_size(Vec2::new(ui.available_width(), 0.0))
+                    .sense(Sense::click_and_drag()),
+            );
+            response.dnd_set_drag_payload(TransitionPayload(i));
+            if response.dragged()
+                && let Some(pos) = ui.ctx().pointer_latest_pos()
+            {
+                let painter = ui.ctx().layer_painter(egui::LayerId::new(
+                    egui::Order::Tooltip,
+                    ui.scope_id().with("transition-drag"),
+                ));
+                painter.text(
+                    pos + Vec2::new(12.0, 4.0),
+                    Align2::LEFT_TOP,
+                    kind.label(),
+                    FontId::proportional(12.0),
+                    theme::ACCENT,
+                );
+            }
             if response.double_clicked() {
                 add = Some(i);
             }
