@@ -217,13 +217,24 @@ impl Project {
             return Err(ProjectError::InvalidEdit("no clip selected"));
         }
         for m in members {
-            let clip = self.clip_mut(m)?;
-            if let Some(t) = fade_in {
-                clip.fade_in = t.max(Time::ZERO);
-            }
-            if let Some(t) = fade_out {
-                clip.fade_out = t.max(Time::ZERO);
-            }
+            self.set_clip_fades(m, fade_in, fade_out)?;
+        }
+        Ok(())
+    }
+
+    /// Like [`Project::set_fades`], for one clip without its group.
+    pub fn set_clip_fades(
+        &mut self,
+        id: ClipId,
+        fade_in: Option<Time>,
+        fade_out: Option<Time>,
+    ) -> Result<(), ProjectError> {
+        let clip = self.clip_mut(id)?;
+        if let Some(t) = fade_in {
+            clip.fade_in = t.max(Time::ZERO);
+        }
+        if let Some(t) = fade_out {
+            clip.fade_out = t.max(Time::ZERO);
         }
         Ok(())
     }
@@ -572,6 +583,7 @@ mod tests {
             .unwrap();
         p.group_clips(&[a, d]).unwrap();
         assert!(p.set_fades(&[], Some(s(1.0)), None).is_err());
+        assert!(p.set_clip_fades(ClipId::new(), None, None).is_err());
         p.set_fades(&[a], Some(s(1.0)), Some(s(-2.0))).unwrap();
         assert_eq!(
             (p.clip(d).unwrap().fade_in, p.clip(d).unwrap().fade_out),

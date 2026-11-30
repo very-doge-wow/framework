@@ -1,6 +1,6 @@
 use framework_core::{Clip, ExportProfile, MediaAsset, MediaKind, Project, Time, TrackKind};
 use framework_media::{
-    AudioReader, ExportProgress, MediaError, PreviewRenderer, VideoReader, export,
+    AudioMixer, AudioReader, ExportProgress, MediaError, PreviewRenderer, VideoReader, export,
     ffmpeg_version_info, probe, synthetic,
 };
 use std::path::{Path, PathBuf};
@@ -230,6 +230,29 @@ fn layered_project() -> Project {
     p.append_media(muted, wav).unwrap();
     p.tracks.iter_mut().find(|t| t.id == muted).unwrap().muted = true;
     p
+}
+
+#[test]
+fn fades_scale_mixed_audio() {
+    let mut p = layered_project();
+    let peak = |p: &Project| {
+        let mut buf = vec![0.0f32; 960 * 2];
+        AudioMixer::new(48_000).mix(p, 24_000, &mut buf).unwrap();
+        buf.iter().fold(0.0f32, |m, s| m.max(s.abs()))
+    };
+    let full = peak(&p);
+    assert!(full > 0.1, "{full}");
+    let ids: Vec<_> = p
+        .tracks
+        .iter()
+        .flat_map(|t| &t.clips)
+        .map(|c| c.id)
+        .collect();
+    p.set_fades(&ids, Some(Time::from_seconds(1.0)), None)
+        .unwrap();
+    // 0.5 s into a 1 s fade in: about half as loud.
+    let faded = peak(&p);
+    assert!((0.4..0.6).contains(&(faded / full)), "{faded} / {full}");
 }
 
 #[test]

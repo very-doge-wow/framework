@@ -328,6 +328,39 @@ impl EditorState {
     }
 
     /// Trims the start (`start`) or end of the clips under the playhead to it.
+    /// Fades the clips under the playhead in (`true`) up to the playhead, or
+    /// out from it, as one undo step.
+    pub fn fade_to_playhead(&mut self, fade_in: bool) -> bool {
+        let ids = self.clips_at_playhead();
+        let t = self.playhead;
+        let label = if fade_in { "Faded in" } else { "Faded out" };
+        self.edit(label, |p| {
+            if ids.is_empty() {
+                return Err(ProjectError::InvalidEdit("no clip under the playhead"));
+            }
+            for id in &ids {
+                let clip = p.clip(*id).ok_or(ProjectError::UnknownClip(*id))?;
+                let (to_start, to_end) = (t - clip.start, clip.end() - t);
+                p.set_clip_fades(
+                    *id,
+                    fade_in.then_some(to_start),
+                    (!fade_in).then_some(to_end),
+                )?;
+            }
+            Ok(())
+        })
+        .is_some()
+    }
+
+    /// Removes the fades of the selected clips and their groups.
+    pub fn remove_fades(&mut self) -> bool {
+        let ids = self.selected_clips.clone();
+        self.edit("Removed fades", |p| {
+            p.set_fades(&ids, Some(Time::ZERO), Some(Time::ZERO))
+        })
+        .is_some()
+    }
+
     pub fn trim_to_playhead(&mut self, start: bool) -> bool {
         let ids = self.clips_at_playhead();
         let (t, min) = (self.playhead, self.min_clip_length());
@@ -984,6 +1017,28 @@ mod tests {
         assert_eq!(st.selected_clips, vec![a]);
         assert!(st.delete_selection(false));
         assert!(st.selected_clips.is_empty());
+    }
+
+    #[test]
+    fn fades_to_playhead_and_removal() {
+        let (mut st, a, b) = editable();
+        assert!(!st.remove_fades());
+        st.set_playhead(Time::from_seconds(0.5));
+        assert!(st.fade_to_playhead(true));
+        assert_eq!(st.status, "Faded in");
+        st.set_playhead(Time::from_seconds(1.5));
+        assert!(st.fade_to_playhead(false));
+        let clip = st.project.clip(a).unwrap();
+        assert_eq!(clip.fade_in, Time::from_seconds(0.5));
+        assert_eq!(clip.fade_out, Time::from_seconds(0.5));
+        assert!(!st.project.clip(b).unwrap().has_fades());
+        st.set_playhead(Time::from_seconds(100.0));
+        assert!(!st.fade_to_playhead(true));
+        st.selected_clips = vec![a];
+        assert!(st.remove_fades());
+        assert!(!st.project.clip(a).unwrap().has_fades());
+        assert!(st.undo());
+        assert!(st.project.clip(a).unwrap().has_fades());
     }
 
     #[test]

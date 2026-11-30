@@ -101,6 +101,10 @@ pub fn menus() -> Vec<Menu> {
         item("Trim start to playhead", T(C::TrimStart), plain("Q")),
         item("Trim end to playhead", T(C::TrimEnd), plain("W")),
         Entry::Separator,
+        item("Fade in to playhead", T(C::FadeIn), None),
+        item("Fade out from playhead", T(C::FadeOut), None),
+        item("Remove fades", T(C::RemoveFades), None),
+        Entry::Separator,
         item("Delete", T(C::Delete), plain("Del")),
         item(
             "Delete, keep linked clips",
