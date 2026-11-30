@@ -862,9 +862,13 @@ impl FrameworkApp {
                 match self.browser_tab {
                     BrowserTab::Media => self.media_pool(ui),
                     BrowserTab::Effects => {
-                        self.transitions_browser(ui);
-                        ui.separator();
-                        planned_list(ui, PLANNED_EFFECTS);
+                        egui::ScrollArea::vertical()
+                            .id_salt("effects-scroll")
+                            .show(ui, |ui| {
+                                self.transitions_browser(ui);
+                                ui.separator();
+                                planned_list(ui, PLANNED_EFFECTS);
+                            });
                     }
                     BrowserTab::Generators => planned_list(ui, PLANNED_GENERATORS),
                 }
