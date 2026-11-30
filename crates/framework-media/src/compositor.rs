@@ -1,7 +1,9 @@
 use crate::MediaError;
 use crate::video::{Fitter, VideoReader};
 use ffmpeg_next::{format, frame};
-use framework_core::{Clip, ClipId, MediaKind, Project, Time, TrackKind, Transform};
+use framework_core::{
+    Clip, ClipId, Cut, MediaKind, Project, Time, TrackKind, Transform, TransitionKind,
+};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -24,6 +26,9 @@ pub(crate) struct Compositor {
     layers: HashMap<ClipId, (PathBuf, VideoReader, Fitter)>,
     /// Tightly packed RGBA, `width * height * 4` bytes.
     canvas: Vec<u8>,
+    /// Transparent scratch layers for the two clips of a transition.
+    outgoing: Vec<u8>,
+    incoming: Vec<u8>,
     boxes: Vec<LayerBox>,
     /// Whether invisible clips are still decoded for their [`LayerBox`].
     handles: bool,
@@ -36,6 +41,8 @@ impl Compositor {
             height,
             layers: HashMap::new(),
             canvas: vec![0; width as usize * height as usize * 4],
+            outgoing: Vec::new(),
+            incoming: Vec::new(),
             boxes: Vec::new(),
             handles: true,
         }
@@ -68,65 +75,19 @@ impl Compositor {
             *px = [0, 0, 0, 255];
         }
         self.boxes.clear();
-        let (width, height) = (self.width, self.height);
-        let clips = project
+        let tracks = project
             .tracks
             .iter()
-            .filter(|tr| tr.kind == TrackKind::Video && !tr.hidden && project.lane_active(tr))
-            .filter_map(|tr| tr.clip_at(t));
-        for clip in clips {
-            let transform = clip.transform.clamped();
-            // Invisible clips still get a box for the preview handles, but their
-            // media may be missing without failing the frame.
-            let opacity = transform.opacity * clip.fade_gain(t);
-            let invisible = opacity <= 0.0;
-            if invisible && !self.handles {
-                continue;
-            }
-            let Some(asset) = project.media(clip.media) else {
-                continue;
-            };
-            let source = asset.source();
-            let (_, reader, fitter) = match self.layers.entry(clip.id) {
-                std::collections::hash_map::Entry::Occupied(e) if e.get().0 == source => {
-                    e.into_mut()
-                }
-                e => {
-                    let reader = match VideoReader::open(&source, asset.kind() == MediaKind::Image)
-                    {
-                        Ok(reader) => reader,
-                        Err(_) if invisible => continue,
-                        Err(e) => return Err(e),
-                    };
-                    let fitter = Fitter::new(format::Pixel::RGBA, width, height);
-                    e.insert_entry((source, reader, fitter)).into_mut()
-                }
-            };
-            let orientation = reader.orientation();
-            let pixel_aspect = reader.pixel_aspect();
-            let (frame, src) = match reader.frame_with_id(clip.source_time(t)) {
-                Ok(Some(found)) => found,
-                Ok(None) => continue,
-                Err(_) if invisible => continue,
-                Err(e) => return Err(e),
-            };
-            let unit = fitter.picture_size(src, orientation, pixel_aspect, 1.0);
-            self.boxes.push(LayerBox {
-                clip: clip.id,
-                width: f64::from(unit.0) / f64::from(width),
-                height: f64::from(unit.1) / f64::from(height),
-            });
-            if invisible {
-                continue;
-            }
-            let size = fitter.picture_size(src, orientation, pixel_aspect, transform.scale);
-            let placement = Placement::new((width, height), size, &transform);
-            if let Some(region) = placement.region() {
-                let (picture, px, py) =
-                    fitter.picture_region((frame, src), orientation, size, region)?;
-                placement.draw(&mut self.canvas, picture, (px, py), opacity);
+            .filter(|tr| tr.kind == TrackKind::Video && !tr.hidden && project.lane_active(tr));
+        for track in tracks {
+            if let Some(cut) = track.cut_at(t) {
+                self.draw_cut(project, &cut, t)?;
+            } else if let Some(clip) = track.clip_at(t) {
+                let transform = clip.transform.clamped();
+                self.draw_clip(project, clip, t, Target::Canvas, transform)?;
             }
         }
+        let (width, height) = (self.width, self.height);
         let drawn: Vec<ClipId> = self.boxes.iter().map(|b| b.clip).collect();
         self.layers.retain(|id, (_, _, fitter)| {
             let exists = project
@@ -141,6 +102,284 @@ impl Compositor {
         });
         Ok(&self.canvas)
     }
+
+    /// Draws both clips of a transition at `t`.
+    fn draw_cut(&mut self, project: &Project, cut: &Cut, t: Time) -> Result<(), MediaError> {
+        let p = cut.progress(t);
+        let (from, to) = (cut.outgoing, cut.incoming);
+        let (mut a, mut b) = (from.transform.clamped(), to.transform.clamped());
+        let mix = |canvas: &mut [u8], outgoing: &[u8], incoming: &[u8], size| {
+            mix_layers(canvas, outgoing, incoming, size, |_, _| p);
+        };
+        match cut.transition.kind {
+            TransitionKind::Dissolve => {
+                self.draw_pair(project, cut, t, a, b)?;
+                let size = self.size();
+                mix(&mut self.canvas, &self.outgoing, &self.incoming, size);
+            }
+            TransitionKind::Zoom => {
+                a.scale *= 1.0 + p;
+                b.scale *= 2.0 - p;
+                self.draw_pair(project, cut, t, a, b)?;
+                let size = self.size();
+                mix(&mut self.canvas, &self.outgoing, &self.incoming, size);
+            }
+            TransitionKind::Wipe {
+                direction,
+                softness,
+            } => {
+                self.draw_pair(project, cut, t, a, b)?;
+                let (w, h) = (f64::from(self.width), f64::from(self.height));
+                let soft = softness.clamp(0.0, 1.0);
+                let reveal = move |x: f64, y: f64| {
+                    let (vx, vy) = direction.vector();
+                    // 0 on the side the incoming picture enters from, 1 opposite.
+                    let u = if vx != 0.0 {
+                        if vx < 0.0 { 1.0 - x / w } else { x / w }
+                    } else if vy < 0.0 {
+                        1.0 - y / h
+                    } else {
+                        y / h
+                    };
+                    if soft > 0.0 {
+                        ((p * (1.0 + soft) - u) / soft).clamp(0.0, 1.0)
+                    } else {
+                        f64::from(u8::from(u < p))
+                    }
+                };
+                let size = self.size();
+                mix_layers(
+                    &mut self.canvas,
+                    &self.outgoing,
+                    &self.incoming,
+                    size,
+                    reveal,
+                );
+            }
+            TransitionKind::Shape { shape, softness } => {
+                self.draw_pair(project, cut, t, a, b)?;
+                let (w, h) = (f64::from(self.width), f64::from(self.height));
+                let aspect = w / h;
+                let reach = |x: f64, y: f64| {
+                    shape.reach((x - w / 2.0) / (h / 2.0), (y - h / 2.0) / (h / 2.0), aspect)
+                };
+                // The size at which the shape covers the whole frame.
+                let full = (0..=64)
+                    .flat_map(|i| {
+                        let f = f64::from(i) / 64.0;
+                        [(f * w, 0.0), (f * w, h), (0.0, f * h), (w, f * h)]
+                    })
+                    .map(|(x, y)| reach(x, y))
+                    .fold(0.0, f64::max);
+                let soft = softness.clamp(0.0, 1.0) * full;
+                let size = p * (full + soft);
+                let reveal = |x: f64, y: f64| {
+                    let r = reach(x, y);
+                    if soft > 0.0 {
+                        ((size - r) / soft).clamp(0.0, 1.0)
+                    } else {
+                        f64::from(u8::from(r < size))
+                    }
+                };
+                let dims = self.size();
+                mix_layers(
+                    &mut self.canvas,
+                    &self.outgoing,
+                    &self.incoming,
+                    dims,
+                    reveal,
+                );
+            }
+            TransitionKind::Dip { colour } => {
+                let (clip, transform, amount) = if p < 0.5 {
+                    (from, a, p * 2.0)
+                } else {
+                    (to, b, (1.0 - p) * 2.0)
+                };
+                self.draw_clip(project, clip, t, Target::Canvas, transform)?;
+                fill(&mut self.canvas, colour, amount);
+            }
+            TransitionKind::Push { direction }
+            | TransitionKind::Slide { direction }
+            | TransitionKind::SlideOut { direction } => {
+                let (vx, vy) = direction.vector();
+                let kind = cut.transition.kind;
+                let slide_out = matches!(kind, TransitionKind::SlideOut { .. });
+                if !matches!(kind, TransitionKind::Slide { .. }) {
+                    a.x += vx * p;
+                    a.y += vy * p;
+                }
+                if !slide_out {
+                    b.x -= vx * (1.0 - p);
+                    b.y -= vy * (1.0 - p);
+                }
+                // The moving picture is drawn on top.
+                if slide_out {
+                    self.draw_clip(project, to, t, Target::Canvas, b)?;
+                    self.draw_clip(project, from, t, Target::Canvas, a)?;
+                } else {
+                    self.draw_clip(project, from, t, Target::Canvas, a)?;
+                    self.draw_clip(project, to, t, Target::Canvas, b)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Draws the outgoing and incoming clips into their cleared scratch layers.
+    fn draw_pair(
+        &mut self,
+        project: &Project,
+        cut: &Cut,
+        t: Time,
+        a: Transform,
+        b: Transform,
+    ) -> Result<(), MediaError> {
+        let len = self.canvas.len();
+        for layer in [&mut self.outgoing, &mut self.incoming] {
+            layer.clear();
+            layer.resize(len, 0);
+        }
+        self.draw_clip(project, cut.outgoing, t, Target::Outgoing, a)?;
+        self.draw_clip(project, cut.incoming, t, Target::Incoming, b)
+    }
+
+    /// Draws `clip` at `t` with `transform` onto `target`. During a transition
+    /// `t` may lie just outside the clip; its media then plays on.
+    fn draw_clip(
+        &mut self,
+        project: &Project,
+        clip: &Clip,
+        t: Time,
+        target: Target,
+        transform: Transform,
+    ) -> Result<(), MediaError> {
+        let (width, height) = (self.width, self.height);
+        let inside = t.max(clip.start).min(clip.end());
+        // Invisible clips still get a box for the preview handles, but their
+        // media may be missing without failing the frame.
+        let opacity = transform.opacity * clip.fade_gain(inside);
+        let invisible = opacity <= 0.0;
+        if invisible && !self.handles {
+            return Ok(());
+        }
+        let Some(asset) = project.media(clip.media) else {
+            return Ok(());
+        };
+        let source = asset.source();
+        let (_, reader, fitter) = match self.layers.entry(clip.id) {
+            std::collections::hash_map::Entry::Occupied(e) if e.get().0 == source => e.into_mut(),
+            e => {
+                let reader = match VideoReader::open(&source, asset.kind() == MediaKind::Image) {
+                    Ok(reader) => reader,
+                    Err(_) if invisible => return Ok(()),
+                    Err(e) => return Err(e),
+                };
+                let fitter = Fitter::new(format::Pixel::RGBA, width, height);
+                e.insert_entry((source, reader, fitter)).into_mut()
+            }
+        };
+        let orientation = reader.orientation();
+        let pixel_aspect = reader.pixel_aspect();
+        let (frame, src) = match reader.frame_with_id(clip.source_time(t).max(Time::ZERO)) {
+            Ok(Some(found)) => found,
+            Ok(None) => return Ok(()),
+            Err(_) if invisible => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let unit = fitter.picture_size(src, orientation, pixel_aspect, 1.0);
+        self.boxes.push(LayerBox {
+            clip: clip.id,
+            width: f64::from(unit.0) / f64::from(width),
+            height: f64::from(unit.1) / f64::from(height),
+        });
+        if invisible {
+            return Ok(());
+        }
+        let size = fitter.picture_size(src, orientation, pixel_aspect, transform.scale);
+        let placement = Placement::new((width, height), size, &transform);
+        if let Some(region) = placement.region() {
+            let (picture, px, py) =
+                fitter.picture_region((frame, src), orientation, size, region)?;
+            let canvas = match target {
+                Target::Canvas => &mut self.canvas,
+                Target::Outgoing => &mut self.outgoing,
+                Target::Incoming => &mut self.incoming,
+            };
+            placement.draw(canvas, picture, (px, py), opacity);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Target {
+    Canvas,
+    Outgoing,
+    Incoming,
+}
+
+/// Mixes two transparent layers, `reveal(x, y)` of the incoming one, and
+/// draws the result over the opaque `canvas`.
+fn mix_layers(
+    canvas: &mut [u8],
+    outgoing: &[u8],
+    incoming: &[u8],
+    (w, _): (u32, u32),
+    reveal: impl Fn(f64, f64) -> f64,
+) {
+    let w = w as usize;
+    let pixels = canvas.as_chunks_mut::<4>().0.iter_mut();
+    let layers = outgoing
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(incoming.as_chunks::<4>().0);
+    for (i, (dst, (a, b))) in pixels.zip(layers).enumerate() {
+        if a[3] == 0 && b[3] == 0 {
+            continue;
+        }
+        let m = reveal((i % w) as f64 + 0.5, (i / w) as f64 + 0.5);
+        let pa = f64::from(a[3]) / 255.0 * (1.0 - m);
+        let pb = f64::from(b[3]) / 255.0 * m;
+        let alpha = pa + pb;
+        if alpha <= 0.0 {
+            continue;
+        }
+        for c in 0..3 {
+            let s = (f64::from(a[c]) * pa + f64::from(b[c]) * pb) / alpha;
+            dst[c] = (s * alpha + f64::from(dst[c]) * (1.0 - alpha)).round() as u8;
+        }
+    }
+}
+
+/// Covers the opaque `canvas` with `colour` at `amount` opacity.
+fn fill(canvas: &mut [u8], colour: [u8; 3], amount: f64) {
+    let a = amount.clamp(0.0, 1.0);
+    for px in canvas.as_chunks_mut::<4>().0 {
+        for c in 0..3 {
+            px[c] = (f64::from(colour[c]) * a + f64::from(px[c]) * (1.0 - a)).round() as u8;
+        }
+    }
+}
+
+/// Draws a straight-alpha colour at `alpha` over a pixel; the pixel may be transparent.
+fn over(dst: &mut [u8; 4], src: [f64; 3], alpha: f64) {
+    if dst[3] == 255 {
+        for c in 0..3 {
+            dst[c] = (src[c] * alpha + f64::from(dst[c]) * (1.0 - alpha)).round() as u8;
+        }
+        return;
+    }
+    let da = f64::from(dst[3]) / 255.0;
+    let out = alpha + da * (1.0 - alpha);
+    if out <= 0.0 {
+        return;
+    }
+    for c in 0..3 {
+        dst[c] = ((src[c] * alpha + f64::from(dst[c]) * da * (1.0 - alpha)) / out).round() as u8;
+    }
+    dst[3] = (out * 255.0).round() as u8;
 }
 
 /// A picture of `size` placed on the canvas by a transform.
@@ -259,13 +498,9 @@ impl Placement {
                 if acc[3] <= 0.0 {
                     continue;
                 }
-                let alpha = acc[3] * opacity;
                 let d = (y as usize * cw + x as usize) * 4;
-                for c in 0..3 {
-                    let s = acc[c] / acc[3];
-                    canvas[d + c] =
-                        (s * alpha + f64::from(canvas[d + c]) * (1.0 - alpha)).round() as u8;
-                }
+                let px = (&mut canvas[d..d + 4]).try_into().expect("4 bytes");
+                over(px, [0, 1, 2].map(|c| acc[c] / acc[3]), acc[3] * opacity);
             }
         }
     }
@@ -278,7 +513,7 @@ struct Image<'a> {
     size: (u32, u32),
 }
 
-/// Draws `src` over the opaque `canvas` with its top-left corner at `(left, top)`.
+/// Draws `src` over `canvas` with its top-left corner at `(left, top)`.
 /// Parts outside the canvas are clipped.
 fn blend(
     canvas: &mut [u8],
@@ -305,7 +540,9 @@ fn blend(
         for (o, i) in dst.iter_mut().zip(from) {
             let a = (u32::from(i[3]) * opacity + 127) / 255;
             if a == 255 {
-                o[..3].copy_from_slice(&i[..3]);
+                o.copy_from_slice(&[i[0], i[1], i[2], 255]);
+            } else if a > 0 && o[3] != 255 {
+                over(o, [0, 1, 2].map(|c| f64::from(i[c])), f64::from(a) / 255.0);
             } else if a > 0 {
                 for c in 0..3 {
                     o[c] = ((u32::from(i[c]) * a + u32::from(o[c]) * (255 - a) + 127) / 255) as u8;
@@ -357,6 +594,24 @@ mod tests {
         assert_eq!(c, canvas(4, 4));
         blend(&mut c, (4, 4), &image(&src, (2, 2)), (9, 0), 1.0);
         assert_eq!(c, canvas(4, 4));
+    }
+
+    #[test]
+    fn transparent_layers_accumulate_alpha() {
+        let src = [200u8, 100, 50, 255].repeat(4);
+        let mut layer = vec![0u8; 4 * 4 * 4];
+        blend(&mut layer, (4, 4), &image(&src, (2, 2)), (0, 0), 0.5);
+        assert_eq!(at(&layer, 4, 0, 0), [200, 100, 50, 128]);
+        assert_eq!(at(&layer, 4, 3, 3), [0, 0, 0, 0]);
+        let mut px = [0, 0, 200, 128];
+        over(&mut px, [200.0, 0.0, 0.0], 0.5);
+        assert_eq!(px, [133, 0, 67, 192]);
+        let mut empty = [0, 0, 0, 0];
+        over(&mut empty, [9.0, 9.0, 9.0], 0.0);
+        assert_eq!(empty, [0, 0, 0, 0]);
+        let mut c = canvas(1, 1);
+        fill(&mut c, [255, 255, 255], 0.5);
+        assert_eq!(at(&c, 1, 0, 0), [128, 128, 128, 255]);
     }
 
     #[test]

@@ -5,7 +5,7 @@ use ffmpeg_next::{
     ChannelLayout, Dictionary, Packet, codec, color, encoder, format, frame, software::scaling,
     util::format::sample::Type,
 };
-use framework_core::{ClipId, ExportProfile, MediaKind, Project, Time};
+use framework_core::{ClipId, ExportProfile, MediaKind, Project, Time, crossfade_gains};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -247,6 +247,7 @@ impl AudioMixer {
         let n = (out.len() / OUTPUT_CHANNELS) as i64;
         let s1 = s0 + n;
         for track in project.tracks.iter().filter(|t| project.lane_active(t)) {
+            let cuts: Vec<_> = track.cuts().collect();
             for clip in &track.clips {
                 let Some(asset) = project.media(clip.media) else {
                     continue;
@@ -257,8 +258,16 @@ impl AudioMixer {
                 {
                     continue;
                 }
-                let cs = clip.start.to_samples(self.rate);
-                let ce = clip.end().to_samples(self.rate);
+                // Transitions extend a clip into the neighbouring one's time.
+                let into = cuts.iter().find(|c| c.incoming.id == clip.id);
+                let out_of = cuts.iter().find(|c| c.outgoing.id == clip.id);
+                let base = clip.start.to_samples(self.rate);
+                let source_in = clip.source_in.to_samples(self.rate);
+                let cs = into
+                    .map_or(clip.start, |c| c.start)
+                    .to_samples(self.rate)
+                    .max(base - source_in);
+                let ce = out_of.map_or(clip.end(), |c| c.end).to_samples(self.rate);
                 let (a, b) = (cs.max(s0), ce.min(s1));
                 if a >= b {
                     continue;
@@ -269,22 +278,43 @@ impl AudioMixer {
                         e.insert(AudioReader::open(&asset.source(), self.rate)?)
                     }
                 };
-                let src = clip.source_in.to_samples(self.rate) + (a - cs);
+                let src = source_in + (a - base);
                 let range =
                     (a - s0) as usize * OUTPUT_CHANNELS..(b - s0) as usize * OUTPUT_CHANNELS;
                 let rate = self.rate;
-                let gain = |i: usize| clip.fade_gain(Time::from_samples(a + i as i64, rate)) as f32;
+                let gain = |i: usize| {
+                    let t = Time::from_samples(a + i as i64, rate);
+                    // Outside the clip it only plays as part of a transition.
+                    // A transition plays the clip outside its edges only within
+                    // the transition; plain cuts keep the edge samples.
+                    let outside =
+                        |c: Option<&framework_core::Cut>| c.is_some_and(|c| !c.contains(t));
+                    if (t < clip.start && outside(into)) || (t >= clip.end() && outside(out_of)) {
+                        return 0.0;
+                    }
+                    let mut gain = clip.fade_gain(t.max(clip.start).min(clip.end()));
+                    if let Some(cut) = into.filter(|c| c.contains(t)) {
+                        gain *= crossfade_gains(cut.progress(t)).1;
+                    }
+                    if let Some(cut) = out_of.filter(|c| c.contains(t)) {
+                        gain *= crossfade_gains(cut.progress(t)).0;
+                    }
+                    gain as f32
+                };
                 reader.mix_into(src, &mut out[range], gain)?;
             }
         }
         let rate = self.rate;
-        self.readers.retain(|id, _| {
-            project
-                .tracks
-                .iter()
-                .flat_map(|t| &t.clips)
-                .any(|c| c.id == *id && c.end().to_samples(rate) > s1)
-        });
+        let ends: HashMap<ClipId, Time> = project
+            .tracks
+            .iter()
+            .flat_map(|t| {
+                let ends = t.clips.iter().map(|c| (c.id, c.end()));
+                ends.chain(t.cuts().map(|c| (c.outgoing.id, c.end)))
+            })
+            .collect();
+        self.readers
+            .retain(|id, _| ends.get(id).is_some_and(|end| end.to_samples(rate) > s1));
         Ok(())
     }
 }
@@ -354,7 +384,14 @@ fn render(
             return Err(MediaError::Cancelled);
         }
         let t = Time::from_frames(index, fps);
-        let pixels = compositor.render(project, t, |c| c.end() > t)?;
+        // A clip leaving through a transition is still drawn until the transition ends.
+        let pixels = compositor.render(project, t, |c| {
+            c.end() > t
+                || project
+                    .tracks
+                    .iter()
+                    .any(|tr| tr.cuts().any(|cut| cut.outgoing.id == c.id && cut.end > t))
+        })?;
         let stride = rgba.stride(0);
         let row = width as usize * 4;
         for (y, src) in pixels.chunks_exact(row).enumerate() {

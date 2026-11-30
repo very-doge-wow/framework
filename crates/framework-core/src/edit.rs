@@ -141,6 +141,7 @@ impl Project {
             right.duration = clip.end() - at;
             right.group = clip.group.map(|g| *groups.entry(g).or_default());
             right.fade_in = Time::ZERO;
+            right.transition_in = None;
             clip.duration = at - clip.start;
             clip.fade_out = Time::ZERO;
             created.push(right.id);
@@ -201,6 +202,37 @@ impl Project {
             clip.duration -= delta;
         }
         Ok(start + delta)
+    }
+
+    /// Sets or removes (`None`) the transition at the start of each clip.
+    /// Clips that don't start where another clip on their lane ends are skipped;
+    /// fails if none of them does.
+    pub fn set_transitions(
+        &mut self,
+        ids: &[ClipId],
+        transition: Option<crate::transition::Transition>,
+    ) -> Result<(), ProjectError> {
+        let mut changed = false;
+        for track in &mut self.tracks {
+            for i in 0..track.clips.len() {
+                if !ids.contains(&track.clips[i].id) {
+                    continue;
+                }
+                if transition.is_some() && !track.has_cut_before(&track.clips[i]) {
+                    continue;
+                }
+                track.clips[i].transition_in = transition.map(|mut t| {
+                    t.duration = t.duration.max(Time::ZERO);
+                    t
+                });
+                changed = true;
+            }
+        }
+        if changed {
+            Ok(())
+        } else {
+            Err(ProjectError::InvalidEdit("no cut at the selected clips"))
+        }
     }
 
     /// Sets the fade in and/or out of exactly these clips; grouped clips are
