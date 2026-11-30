@@ -203,26 +203,25 @@ impl Project {
         Ok(start + delta)
     }
 
-    /// Sets the fade in and/or out of clips and everything grouped with them,
-    /// so a video and its audio fade together. Lengths are clamped to zero
-    /// and above; [`Clip::fades`] fits them to each clip.
+    /// Sets the fade in and/or out of exactly these clips; grouped clips are
+    /// left alone, so a video can fade without its audio. Lengths are clamped
+    /// to zero and above; [`Clip::fades`] fits them to each clip.
     pub fn set_fades(
         &mut self,
         ids: &[ClipId],
         fade_in: Option<Time>,
         fade_out: Option<Time>,
     ) -> Result<(), ProjectError> {
-        let members = self.with_groups(ids);
-        if members.is_empty() {
+        if ids.is_empty() {
             return Err(ProjectError::InvalidEdit("no clip selected"));
         }
-        for m in members {
-            self.set_clip_fades(m, fade_in, fade_out)?;
+        for id in ids {
+            self.set_clip_fades(*id, fade_in, fade_out)?;
         }
         Ok(())
     }
 
-    /// Like [`Project::set_fades`], for one clip without its group. Setting
+    /// Like [`Project::set_fades`], for one clip. Setting
     /// only one fade stops it where the other begins. The other keeps its
     /// stored length unless the two would overlap, then its fitted one.
     pub fn set_clip_fades(
@@ -593,7 +592,7 @@ mod tests {
     }
 
     #[test]
-    fn fades_follow_groups_and_splits() {
+    fn fades_skip_groups_and_follow_splits() {
         let (mut p, a, b) = project();
         let video = p.clip(a).unwrap().media;
         let a1 = p.tracks[1].id;
@@ -602,36 +601,30 @@ mod tests {
             .unwrap();
         p.group_clips(&[a, d]).unwrap();
         assert!(p.set_fades(&[], Some(s(1.0)), None).is_err());
-        assert!(p.set_clip_fades(ClipId::new(), None, None).is_err());
-        // Each member keeps its own other fade; a new fade stops at it.
-        p.set_clip_fades(d, Some(s(3.0)), Some(s(3.0))).unwrap();
-        p.set_fades(&[a], Some(s(1.0)), None).unwrap();
-        assert_eq!(p.clip(a).unwrap().fade_out, Time::ZERO);
+        assert!(p.set_fades(&[ClipId::new()], None, None).is_err());
+        // Grouped clips keep their own fades.
+        p.set_fades(&[a], Some(s(1.0)), Some(s(-2.0))).unwrap();
+        assert_eq!(
+            (p.clip(a).unwrap().fade_in, p.clip(a).unwrap().fade_out),
+            (s(1.0), s(0.0))
+        );
+        assert!(!p.clip(d).unwrap().has_fades());
+        // A new fade stops at the other one, which otherwise keeps its stored length.
+        p.set_fades(&[d], Some(s(3.0)), Some(s(3.0))).unwrap();
+        p.set_fades(&[d], Some(s(1.0)), None).unwrap();
         assert_eq!(
             (p.clip(d).unwrap().fade_in, p.clip(d).unwrap().fade_out),
             (s(1.0), s(3.0))
         );
-        p.set_fades(&[a], None, Some(s(9.0))).unwrap();
+        p.set_fades(&[d], None, Some(s(9.0))).unwrap();
         assert_eq!(p.clip(d).unwrap().fade_out, s(3.0));
-        assert_eq!(p.clip(a).unwrap().fade_out, s(3.0));
-        // A fade that a trim only shortened for now keeps its stored length.
-        p.set_clip_fades(d, Some(s(2.0)), Some(s(1.0))).unwrap();
+        p.set_fades(&[d], Some(s(2.0)), Some(s(1.0))).unwrap();
         let (t, c) = p.locate(d).unwrap();
         p.tracks[t].clips[c].duration = s(2.5);
-        p.set_clip_fades(d, None, Some(s(0.5))).unwrap();
+        p.set_fades(&[d], None, Some(s(0.5))).unwrap();
         assert_eq!(p.clip(d).unwrap().fade_in, s(2.0));
         assert_eq!(p.clip(d).unwrap().fades(), (s(2.0), s(0.5)));
-        p.tracks[t].clips[c].duration = s(4.0);
-        p.set_fades(&[a], Some(s(1.0)), Some(s(-2.0))).unwrap();
-        assert_eq!(
-            (p.clip(d).unwrap().fade_in, p.clip(d).unwrap().fade_out),
-            (s(1.0), s(0.0))
-        );
-        p.set_fades(&[d], None, Some(s(0.5))).unwrap();
-        assert_eq!(
-            (p.clip(a).unwrap().fade_in, p.clip(a).unwrap().fade_out),
-            (s(1.0), s(0.5))
-        );
+        p.set_fades(&[a], None, Some(s(0.5))).unwrap();
         assert_eq!(p.clip(b).unwrap().fade_in, Time::ZERO);
         // A split keeps the fade in on the left piece and the fade out on the right.
         let right = p.split_clips(&[a], s(2.0))[0];

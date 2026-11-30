@@ -328,11 +328,21 @@ impl EditorState {
     }
 
     /// Trims the start (`start`) or end of the clips under the playhead to it.
-    /// Fades the clips under the playhead in (`true`) up to the playhead, or
-    /// out from it, as one undo step.
+    /// Fades the selected clips under the playhead in (`true`) up to the
+    /// playhead, or out from it, as one undo step. Without a selection, every
+    /// clip under the playhead. Grouped clips are not faded along.
     pub fn fade_to_playhead(&mut self, fade_in: bool) -> bool {
-        let ids = self.clips_at_playhead();
         let t = self.playhead;
+        let ids: Vec<ClipId> = if self.selected_clips.is_empty() {
+            let all = self.project.tracks.iter().flat_map(|tr| &tr.clips);
+            all.map(|c| c.id).collect()
+        } else {
+            self.selected_clips.clone()
+        };
+        let ids: Vec<ClipId> = ids
+            .into_iter()
+            .filter(|id| self.project.clip(*id).is_some_and(|c| c.contains(t)))
+            .collect();
         let label = if fade_in { "Faded in" } else { "Faded out" };
         self.edit(label, |p| {
             if ids.is_empty() {
@@ -341,8 +351,8 @@ impl EditorState {
             for id in &ids {
                 let clip = p.clip(*id).ok_or(ProjectError::UnknownClip(*id))?;
                 let (to_start, to_end) = (t - clip.start, clip.end() - t);
-                p.set_clip_fades(
-                    *id,
+                p.set_fades(
+                    &[*id],
                     fade_in.then_some(to_start),
                     (!fade_in).then_some(to_end),
                 )?;
@@ -352,7 +362,7 @@ impl EditorState {
         .is_some()
     }
 
-    /// Removes the fades of the selected clips and their groups.
+    /// Removes the fades of the selected clips.
     pub fn remove_fades(&mut self) -> bool {
         let ids = self.selected_clips.clone();
         self.edit("Removed fades", |p| {
@@ -1034,7 +1044,25 @@ mod tests {
         assert!(!st.project.clip(b).unwrap().has_fades());
         st.set_playhead(Time::from_seconds(100.0));
         assert!(!st.fade_to_playhead(true));
+        // Only the selection fades, not the rest of its group.
+        let media = st.project.clip(a).unwrap().media;
+        let v2 = st.add_lane(TrackKind::Video).unwrap();
+        let c = st
+            .project
+            .add_clip(
+                v2,
+                framework_core::Clip::new(media, Time::ZERO, Time::ZERO, Time::from_seconds(2.0)),
+            )
+            .unwrap();
+        st.project.group_clips(&[a, c]).unwrap();
         st.selected_clips = vec![a];
+        st.set_playhead(Time::from_seconds(0.25));
+        assert!(st.fade_to_playhead(true));
+        assert_eq!(
+            st.project.clip(a).unwrap().fade_in,
+            Time::from_seconds(0.25)
+        );
+        assert!(!st.project.clip(c).unwrap().has_fades());
         assert!(st.remove_fades());
         assert!(!st.project.clip(a).unwrap().has_fades());
         assert!(st.undo());
