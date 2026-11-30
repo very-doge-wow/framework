@@ -1613,6 +1613,13 @@ impl FrameworkApp {
             .flat_map(|c| [c.start, c.end()])
             .collect();
         points.extend([Time::ZERO, self.state.playhead]);
+        // A fade can only snap to points its handle can reach.
+        let (fade_in, fade_out) = clip.fades();
+        match drag.kind {
+            DragKind::FadeIn => points.retain(|p| (clip.start..=clip.end() - fade_out).contains(p)),
+            DragKind::FadeOut => points.retain(|p| (clip.start + fade_in..=clip.end()).contains(p)),
+            _ => {}
+        }
         let threshold = Time::from_seconds(f64::from(SNAP_PX) / zoom);
         // Smallest correction that puts one of `edges` onto a snap point.
         let snap = |edges: &[Time]| -> Time {
