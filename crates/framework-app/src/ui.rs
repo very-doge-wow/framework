@@ -1601,6 +1601,8 @@ impl FrameworkApp {
         };
         let moving = match drag.kind {
             DragKind::Move => before.with_groups(&ids),
+            // Fades change only the dragged clip, so its group members still snap.
+            DragKind::FadeIn | DragKind::FadeOut => vec![clip.id],
             _ => before.with_groups(&[clip.id]),
         };
         let mut points: Vec<Time> = before
