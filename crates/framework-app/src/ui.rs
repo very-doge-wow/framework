@@ -1299,7 +1299,10 @@ impl FrameworkApp {
             let additive = ui.input(|i| i.modifiers.shift || i.modifiers.command);
             match outlines.iter().rev().find(|(_, o)| o.contains(p)) {
                 Some((id, _)) => self.state.select_clip(*id, additive),
-                None if !additive => self.state.selected_clips.clear(),
+                None if !additive => {
+                    self.state.selected_clips.clear();
+                    self.state.selected_transition = None;
+                }
                 None => {}
             }
         }
@@ -1490,6 +1493,7 @@ impl FrameworkApp {
                 }
             }
             self.state.selected_clips = selection;
+            self.state.selected_transition = None;
             if !down {
                 self.marquee = None;
             }
@@ -1511,6 +1515,7 @@ impl FrameworkApp {
             } else if response.clicked() && in_lanes(pos) {
                 self.state.set_playhead(t);
                 self.state.selected_clips.clear();
+                self.state.selected_transition = None;
             }
         }
         if !down {

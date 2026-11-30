@@ -288,6 +288,7 @@ impl EditorState {
     }
 
     pub fn select_all(&mut self) {
+        self.selected_transition = None;
         self.selected_clips = self
             .project
             .tracks
@@ -1230,6 +1231,9 @@ mod tests {
         // Selecting a clip deselects the transition; nothing selected uses
         // the cut nearest the playhead.
         st.select_clip(x, false);
+        assert_eq!(st.selected_transition, None);
+        st.selected_transition = Some(z);
+        st.select_all();
         assert_eq!(st.selected_transition, None);
         st.selected_clips.clear();
         st.set_playhead(s(1.2));
