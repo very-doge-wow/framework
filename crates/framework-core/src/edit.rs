@@ -222,7 +222,9 @@ impl Project {
         Ok(())
     }
 
-    /// Like [`Project::set_fades`], for one clip without its group.
+    /// Like [`Project::set_fades`], for one clip without its group. Setting
+    /// only one fade keeps the other at its fitted length and stops the new
+    /// fade where the other begins, so neither shrinks the other.
     pub fn set_clip_fades(
         &mut self,
         id: ClipId,
@@ -230,11 +232,24 @@ impl Project {
         fade_out: Option<Time>,
     ) -> Result<(), ProjectError> {
         let clip = self.clip_mut(id)?;
-        if let Some(t) = fade_in {
-            clip.fade_in = t.max(Time::ZERO);
-        }
-        if let Some(t) = fade_out {
-            clip.fade_out = t.max(Time::ZERO);
+        let (fitted_in, fitted_out) = clip.fades();
+        match (fade_in, fade_out) {
+            (Some(t), None) => {
+                clip.fade_out = fitted_out;
+                clip.fade_in = t.max(Time::ZERO).min(clip.duration - fitted_out);
+            }
+            (None, Some(t)) => {
+                clip.fade_in = fitted_in;
+                clip.fade_out = t.max(Time::ZERO).min(clip.duration - fitted_in);
+            }
+            (fade_in, fade_out) => {
+                if let Some(t) = fade_in {
+                    clip.fade_in = t.max(Time::ZERO);
+                }
+                if let Some(t) = fade_out {
+                    clip.fade_out = t.max(Time::ZERO);
+                }
+            }
         }
         Ok(())
     }
@@ -584,6 +599,17 @@ mod tests {
         p.group_clips(&[a, d]).unwrap();
         assert!(p.set_fades(&[], Some(s(1.0)), None).is_err());
         assert!(p.set_clip_fades(ClipId::new(), None, None).is_err());
+        // Each member keeps its own other fade; a new fade stops at it.
+        p.set_clip_fades(d, Some(s(3.0)), Some(s(3.0))).unwrap();
+        p.set_fades(&[a], Some(s(1.0)), None).unwrap();
+        assert_eq!(p.clip(a).unwrap().fade_out, Time::ZERO);
+        assert_eq!(
+            (p.clip(d).unwrap().fade_in, p.clip(d).unwrap().fade_out),
+            (s(1.0), s(2.0))
+        );
+        p.set_fades(&[a], None, Some(s(9.0))).unwrap();
+        assert_eq!(p.clip(d).unwrap().fade_out, s(3.0));
+        assert_eq!(p.clip(a).unwrap().fade_out, s(3.0));
         p.set_fades(&[a], Some(s(1.0)), Some(s(-2.0))).unwrap();
         assert_eq!(
             (p.clip(d).unwrap().fade_in, p.clip(d).unwrap().fade_out),

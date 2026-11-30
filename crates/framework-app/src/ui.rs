@@ -1657,18 +1657,14 @@ impl FrameworkApp {
                 let t = clip.end() + dx;
                 project.trim_end(clip.id, t + snap(&[t]), min).map(|_| ())
             }
-            // A fade stops at the other one, which keeps its fitted length.
+            // `set_fades` stops a fade at the other one, per group member.
             DragKind::FadeIn => {
-                let (fade_in, fade_out) = clip.fades();
-                let end = clip.start + fade_in + dx;
-                let t = (end + snap(&[end]) - clip.start).min(clip.duration - fade_out);
-                project.set_fades(&[clip.id], Some(t), Some(fade_out))
+                let end = clip.start + clip.fades().0 + dx;
+                project.set_fades(&[clip.id], Some(end + snap(&[end]) - clip.start), None)
             }
             DragKind::FadeOut => {
-                let (fade_in, fade_out) = clip.fades();
-                let start = clip.end() - fade_out + dx;
-                let t = (clip.end() - start - snap(&[start])).min(clip.duration - fade_in);
-                project.set_fades(&[clip.id], Some(fade_in), Some(t))
+                let start = clip.end() - clip.fades().1 + dx;
+                project.set_fades(&[clip.id], None, Some(clip.end() - start - snap(&[start])))
             }
         };
         if result.is_ok() && project != self.state.project {
