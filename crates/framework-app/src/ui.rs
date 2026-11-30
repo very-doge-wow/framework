@@ -1237,7 +1237,10 @@ impl FrameworkApp {
                         match &mut next.kind {
                             K::Dip { colour } => {
                                 ui.label("Colour");
-                                ui.color_edit_button_srgb(colour);
+                                let r = ui.color_edit_button_srgb(colour);
+                                // The picker's sliders live in a popup; any drag there
+                                // continues the same undo step.
+                                active |= r.has_focus() || ui.ctx().dragged_id().is_some();
                                 ui.end_row();
                             }
                             K::Wipe {
