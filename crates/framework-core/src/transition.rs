@@ -287,9 +287,12 @@ impl Track {
                 i.checked_sub(1).and_then(|p| self.clips.get(p)),
                 self.clips.get(i),
             ) {
+                // Neither half can exceed the clip on its side.
                 (Some(prev), Some(clip)) if prev.end() == clip.start => clip
                     .transition_in
-                    .map_or(0, |t| t.duration.flicks().max(0) / 2),
+                    .map_or(0, |t| t.duration.flicks().max(0) / 2)
+                    .min(prev.duration.flicks().max(0))
+                    .min(clip.duration.flicks().max(0)),
                 _ => 0,
             }
         };
