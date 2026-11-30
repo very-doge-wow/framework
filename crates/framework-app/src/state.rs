@@ -415,6 +415,15 @@ impl EditorState {
     /// existing transition there changes type and keeps its duration.
     pub fn add_transition(&mut self, kind: TransitionKind) -> bool {
         let ids = self.transition_targets();
+        self.put_transition(ids, kind)
+    }
+
+    /// Adds a transition of `kind` at the start of clip `id` (a drop onto its cut).
+    pub fn add_transition_at(&mut self, id: ClipId, kind: TransitionKind) -> bool {
+        self.put_transition(vec![id], kind)
+    }
+
+    fn put_transition(&mut self, ids: Vec<ClipId>, kind: TransitionKind) -> bool {
         let added = self
             .edit("Added transition", |p| {
                 if ids.is_empty() {
@@ -1235,6 +1244,10 @@ mod tests {
         st.selected_transition = Some(z);
         st.select_all();
         assert_eq!(st.selected_transition, None);
+        assert!(st.add_transition_at(y, TransitionKind::Zoom));
+        assert_eq!(st.selected_transition, Some(y));
+        assert!(!st.add_transition_at(x, TransitionKind::Zoom));
+        assert!(st.undo());
         st.selected_clips.clear();
         st.set_playhead(s(1.2));
         assert!(st.add_transition(TransitionKind::Dissolve));

@@ -36,7 +36,6 @@ pub const PLANNED_EFFECTS: &[(&str, &str)] = &[
     ("Colour correction", "Phase 4 · #9"),
     ("Transform / crop", "Phase 2 · #4"),
     ("Opacity & blend", "Phase 2 · #4"),
-    ("Cross dissolve", "Phase 2 · #4"),
     ("Emphasis zoom", "Phase 5 · #12"),
 ];
 pub const PLANNED_GENERATORS: &[(&str, &str)] = &[
@@ -862,10 +861,65 @@ impl FrameworkApp {
                 ui.separator();
                 match self.browser_tab {
                     BrowserTab::Media => self.media_pool(ui),
-                    BrowserTab::Effects => planned_list(ui, PLANNED_EFFECTS),
+                    BrowserTab::Effects => {
+                        self.transitions_browser(ui);
+                        ui.separator();
+                        planned_list(ui, PLANNED_EFFECTS);
+                    }
                     BrowserTab::Generators => planned_list(ui, PLANNED_GENERATORS),
                 }
             });
+    }
+
+    /// Transitions to drag onto a cut, or double-click to add at the playhead.
+    fn transitions_browser(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("Transitions").strong());
+        ui.label(
+            egui::RichText::new("Drag onto a cut, or double-click to add at the playhead.")
+                .small()
+                .color(theme::TEXT_DIM),
+        );
+        ui.add_space(4.0);
+        let mut add = None;
+        for (i, kind) in BROWSER_TRANSITIONS.iter().enumerate() {
+            let id = ui.scope_id().with(("transition-item", i));
+            let response = ui
+                .dnd_drag_source(id, TransitionPayload(i), |ui| {
+                    ui.add(
+                        egui::Button::selectable(false, kind.label())
+                            .min_size(Vec2::new(ui.available_width(), 0.0))
+                            .sense(Sense::click_and_drag()),
+                    )
+                })
+                .inner;
+            if response.double_clicked() {
+                add = Some(i);
+            }
+        }
+        if let Some(i) = add {
+            self.timeline_command(TimelineCommand::AddTransition(i));
+        }
+    }
+
+    /// The cut on the lane under `pos` nearest to it, if close enough to drop
+    /// a transition on: its incoming clip, x position and lane.
+    fn cut_near(
+        &self,
+        rect: Rect,
+        lanes: &[(TrackId, Rect)],
+        pos: Pos2,
+    ) -> Option<(ClipId, f32, Rect)> {
+        let (track, lane) = lanes.iter().find(|(_, l)| l.y_range().contains(pos.y))?;
+        let track = self.state.project.tracks.iter().find(|t| t.id == *track)?;
+        let origin = rect.left() + HEADER_WIDTH;
+        track
+            .clips
+            .windows(2)
+            .filter(|w| w[0].end() == w[1].start)
+            .map(|w| (w[1].id, origin + self.state.time_to_x(w[1].start)))
+            .filter(|(_, x)| (x - pos.x).abs() <= CUT_DROP_DISTANCE && *x >= origin)
+            .min_by(|a, b| (a.1 - pos.x).abs().total_cmp(&(b.1 - pos.x).abs()))
+            .map(|(id, x)| (id, x, *lane))
     }
 
     fn media_pool(&mut self, ui: &mut egui::Ui) {
@@ -1646,6 +1700,7 @@ impl FrameworkApp {
         self.lane_rects.clear();
         let mut select = None;
         let mut start_drag = None;
+        let lanes: Vec<(TrackId, Rect)> = rows.iter().map(|r| (r.0, r.2)).collect();
         let mut select_transition = None;
         for (track, kind, lane, clips, transitions) in rows {
             let header =
@@ -1792,6 +1847,32 @@ impl FrameworkApp {
         if let Some(id) = select_transition {
             self.state.selected_clips.clear();
             self.state.selected_transition = Some(id);
+        }
+        if let Some(payload) = egui::DragAndDrop::payload::<TransitionPayload>(ui.ctx())
+            && let Some(pos) = ui.ctx().pointer_latest_pos()
+            && let Some((id, x, lane)) = self.cut_near(rect, &lanes, pos)
+        {
+            let painter = ui.ctx().layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                ui.scope_id().with("transition-drop"),
+            ));
+            painter.rect_filled(
+                Rect::from_center_size(
+                    Pos2::new(x, lane.center().y),
+                    Vec2::new(4.0, lane.height()),
+                ),
+                2.0,
+                theme::ACCENT,
+            );
+            if ui.input(|i| i.pointer.any_released()) {
+                egui::DragAndDrop::clear_payload(ui.ctx());
+                if let Some(kind) = BROWSER_TRANSITIONS.get(payload.0)
+                    && self.state.add_transition_at(id, *kind)
+                {
+                    self.state.selected_clips.clear();
+                    self.touch();
+                }
+            }
         }
         if self.transition_drag.is_some() && !ui.input(|i| i.pointer.primary_down()) {
             self.transition_drag = None;
@@ -2000,7 +2081,7 @@ impl FrameworkApp {
                 st.remove_fades();
             }
             TimelineCommand::AddTransition(i) => {
-                if let Some(kind) = framework_core::TransitionKind::PRESETS.get(i) {
+                if let Some(kind) = BROWSER_TRANSITIONS.get(i) {
                     st.add_transition(*kind);
                 }
             }
@@ -2605,8 +2686,8 @@ pub enum TimelineCommand {
     FadeOut,
     /// Remove the fades of the selected clips.
     RemoveFades,
-    /// Add the transition `TransitionKind::PRESETS[i]` at the nearest cut,
-    /// or change the selected transition to it.
+    /// Add the transition `BROWSER_TRANSITIONS[i]` at the nearest cut, or
+    /// change the selected transition to it.
     AddTransition(usize),
     /// Remove the selected transition, or those at the selected clips.
     RemoveTransitions,
@@ -2672,18 +2753,41 @@ fn transition_type(kind: &framework_core::TransitionKind) -> usize {
     }
 }
 
-/// "Add transition" submenu: every preset.
-fn transition_presets_menu(ui: &mut egui::Ui, commands: &mut Vec<TimelineCommand>) {
-    for (i, kind) in framework_core::TransitionKind::PRESETS.iter().enumerate() {
-        if ui.button(kind.label()).clicked() {
-            commands.push(TimelineCommand::AddTransition(i));
-            ui.close();
+/// Drag-and-drop payload of a transition from the Effects browser.
+struct TransitionPayload(usize);
+
+/// How far from a cut (in points) a dropped transition still lands on it.
+const CUT_DROP_DISTANCE: f32 = 40.0;
+
+/// Transitions listed in the Effects browser, in order.
+const BROWSER_TRANSITIONS: [framework_core::TransitionKind; 14] = {
+    use framework_core::{Shape, TransitionKind as K};
+    const fn shape_wipe(shape: Shape) -> K {
+        K::Shape {
+            shape,
+            softness: 0.05,
         }
     }
-}
+    let p = K::PRESETS;
+    [
+        p[0],
+        p[1],
+        p[2],
+        p[3],
+        shape_wipe(Shape::Circle),
+        shape_wipe(Shape::Rectangle),
+        shape_wipe(Shape::Diamond),
+        shape_wipe(Shape::Triangle),
+        shape_wipe(Shape::Star),
+        shape_wipe(Shape::Heart),
+        p[5],
+        p[6],
+        p[7],
+        p[8],
+    ]
+};
 
 fn transition_menu(ui: &mut egui::Ui, commands: &mut Vec<TimelineCommand>) {
-    ui.menu_button("Change to", |ui| transition_presets_menu(ui, commands));
     if menu_item(ui, "Remove transition", shortcut_label(false, false, "Del")) {
         commands.push(TimelineCommand::RemoveTransitions);
         ui.close();
@@ -2809,7 +2913,6 @@ fn clip_menu(ui: &mut egui::Ui, commands: &mut Vec<TimelineCommand>) {
         }
     }
     ui.separator();
-    ui.menu_button("Add transition", |ui| transition_presets_menu(ui, commands));
     if menu_item(ui, "Remove transitions", String::new()) {
         commands.push(TimelineCommand::RemoveTransitions);
         ui.close();
@@ -3742,6 +3845,37 @@ mod tests {
     }
 
     #[test]
+    fn transitions_drop_onto_cuts_from_the_effects_browser() {
+        let (ctx, mut app) = app_with_project();
+        app.browser_tab = BrowserTab::Effects;
+        frame(&mut app, &ctx, vec![]);
+        let id = image_clip(&app);
+        let r = rect_of(&app, id);
+        let drop = |app: &mut FrameworkApp, at: egui::Pos2, i: usize| {
+            frame(app, &ctx, vec![Event::PointerMoved(at)]);
+            egui::DragAndDrop::set_payload(&ctx, TransitionPayload(i));
+            frame(app, &ctx, vec![Event::PointerMoved(at)]);
+            frame(app, &ctx, vec![pointer(at, PointerButton::Primary, false)]);
+        };
+        // Too far from the cut: nothing happens.
+        drop(&mut app, egui::pos2(r.left() + 60.0, r.center().y), 8);
+        assert!(app.state.project.clip(id).unwrap().transition_in.is_none());
+        drop(&mut app, egui::pos2(r.left() + 10.0, r.center().y), 8);
+        let kind = app
+            .state
+            .project
+            .clip(id)
+            .unwrap()
+            .transition_in
+            .unwrap()
+            .kind;
+        assert_eq!(kind, BROWSER_TRANSITIONS[8]);
+        assert_eq!(kind.label(), "Star wipe");
+        assert_eq!(app.state.selected_transition, Some(id));
+        assert!(egui::DragAndDrop::payload::<TransitionPayload>(&ctx).is_none());
+    }
+
+    #[test]
     fn transition_inspector_types_and_parameters() {
         use framework_core::TransitionKind as K;
         for (i, (_, kind)) in TRANSITION_TYPES.iter().enumerate() {
@@ -3751,7 +3885,7 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         let id = image_clip(&app);
         app.state.selected_clips = vec![id];
-        for (i, kind) in K::PRESETS.iter().enumerate() {
+        for (i, kind) in BROWSER_TRANSITIONS.iter().enumerate() {
             app.timeline_command(TimelineCommand::AddTransition(i));
             assert_eq!(
                 app.state
