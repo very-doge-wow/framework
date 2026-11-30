@@ -1601,8 +1601,8 @@ impl FrameworkApp {
         };
         let moving = match drag.kind {
             DragKind::Move => before.with_groups(&ids),
-            // Fades change only the selected clips, so their groups still snap.
-            DragKind::FadeIn | DragKind::FadeOut => ids.clone(),
+            // Fades leave every clip edge in place, so all of them still snap.
+            DragKind::FadeIn | DragKind::FadeOut => vec![clip.id],
             _ => before.with_groups(&[clip.id]),
         };
         let mut points: Vec<Time> = before
@@ -1659,15 +1659,17 @@ impl FrameworkApp {
                 let t = clip.end() + dx;
                 project.trim_end(clip.id, t + snap(&[t]), min).map(|_| ())
             }
-            // Every selected clip gets the dragged clip's fade length;
-            // `set_fades` stops each at that clip's other fade.
+            // Every selected clip gets the fade length the dragged clip shows;
+            // `set_fades` also stops each at that clip's other fade.
             DragKind::FadeIn => {
                 let end = clip.start + clip.fades().0 + dx;
-                project.set_fades(&ids, Some(end + snap(&[end]) - clip.start), None)
+                let len = (end + snap(&[end]) - clip.start).min(clip.duration - clip.fades().1);
+                project.set_fades(&ids, Some(len), None)
             }
             DragKind::FadeOut => {
                 let start = clip.end() - clip.fades().1 + dx;
-                project.set_fades(&ids, None, Some(clip.end() - start - snap(&[start])))
+                let len = (clip.end() - start - snap(&[start])).min(clip.duration - clip.fades().0);
+                project.set_fades(&ids, None, Some(len))
             }
         };
         if result.is_ok() && project != self.state.project {
@@ -3488,6 +3490,29 @@ mod tests {
         assert!(app.state.undo());
         assert!(app.state.undo());
         assert!(app.state.project.clip(id).unwrap().fade_out.is_zero());
+        // Selected clips get no more fade than the dragged clip has room for.
+        let half = Time::from_seconds(0.5);
+        app.state
+            .project
+            .set_fades(&[id], Some(Time::ZERO), Some(duration - half))
+            .unwrap();
+        app.state.selected_clips = vec![id, other];
+        frame(&mut app, &ctx, vec![]);
+        let r = rect_of(&app, id);
+        let fades = app.state.project.clip(id).unwrap().fades();
+        let [Some(h), _] = fade_handle_rects(r, (r.left(), r.right()), fades, zoom) else {
+            panic!("no fade handle");
+        };
+        drag(&mut app, &ctx, h.center(), h.center() + vec2(400.0, 0.0));
+        let fade_in = app.state.project.clip(id).unwrap().fade_in;
+        assert_eq!(fade_in, half);
+        let o = app.state.project.clip(other).unwrap();
+        assert_eq!(o.fade_in, half.min(o.duration));
+        assert!(app.state.undo());
+        app.state
+            .project
+            .set_fades(&[id], None, Some(Time::ZERO))
+            .unwrap();
         // Commands from the clip menu.
         let start = app.state.project.clip(id).unwrap().start;
         app.state.selected_clips = vec![id];
