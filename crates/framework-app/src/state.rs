@@ -273,6 +273,11 @@ impl EditorState {
         }
     }
 
+    /// Adds every clip grouped with a selected one to the selection.
+    pub fn select_groups(&mut self) {
+        self.selected_clips = self.project.with_groups(&self.selected_clips);
+    }
+
     pub fn select_all(&mut self) {
         self.selected_clips = self
             .project
@@ -1063,6 +1068,8 @@ mod tests {
             Time::from_seconds(0.25)
         );
         assert!(!st.project.clip(c).unwrap().has_fades());
+        st.select_groups();
+        assert_eq!(st.selected_clips, vec![a, c]);
         assert!(st.remove_fades());
         assert!(!st.project.clip(a).unwrap().has_fades());
         assert!(st.undo());

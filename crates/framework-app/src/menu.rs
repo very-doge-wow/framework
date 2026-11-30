@@ -130,6 +130,7 @@ pub fn menus() -> Vec<Menu> {
         ),
         Entry::Separator,
         item("Select all", T(C::SelectAll), cmd("A")),
+        item("Select all clips in group", T(C::SelectGroups), None),
     ];
     let timeline = vec![
         item(
@@ -277,6 +278,7 @@ mod tests {
             MenuAction::Export,
             MenuAction::Timeline(TimelineCommand::Undo),
             MenuAction::Timeline(TimelineCommand::RemoveFromGroup),
+            MenuAction::Timeline(TimelineCommand::SelectGroups),
         ] {
             assert!(all.contains(&action), "{action:?}");
         }

@@ -1601,8 +1601,8 @@ impl FrameworkApp {
         };
         let moving = match drag.kind {
             DragKind::Move => before.with_groups(&ids),
-            // Fades change only the dragged clip, so its group members still snap.
-            DragKind::FadeIn | DragKind::FadeOut => vec![clip.id],
+            // Fades change only the selected clips, so their groups still snap.
+            DragKind::FadeIn | DragKind::FadeOut => ids.clone(),
             _ => before.with_groups(&[clip.id]),
         };
         let mut points: Vec<Time> = before
@@ -1659,14 +1659,15 @@ impl FrameworkApp {
                 let t = clip.end() + dx;
                 project.trim_end(clip.id, t + snap(&[t]), min).map(|_| ())
             }
-            // `set_fades` stops a fade at the other one, per group member.
+            // Every selected clip gets the dragged clip's fade length;
+            // `set_fades` stops each at that clip's other fade.
             DragKind::FadeIn => {
                 let end = clip.start + clip.fades().0 + dx;
-                project.set_fades(&[clip.id], Some(end + snap(&[end]) - clip.start), None)
+                project.set_fades(&ids, Some(end + snap(&[end]) - clip.start), None)
             }
             DragKind::FadeOut => {
                 let start = clip.end() - clip.fades().1 + dx;
-                project.set_fades(&[clip.id], None, Some(clip.end() - start - snap(&[start])))
+                project.set_fades(&ids, None, Some(clip.end() - start - snap(&[start])))
             }
         };
         if result.is_ok() && project != self.state.project {
@@ -1707,6 +1708,7 @@ impl FrameworkApp {
                 st.ungroup_selection();
             }
             TimelineCommand::SelectAll => st.select_all(),
+            TimelineCommand::SelectGroups => st.select_groups(),
             TimelineCommand::Undo => {
                 st.undo();
             }
@@ -2286,6 +2288,8 @@ pub enum TimelineCommand {
     /// Take the selected clips out of their groups.
     RemoveFromGroup,
     SelectAll,
+    /// Add every clip grouped with a selected one to the selection.
+    SelectGroups,
     Undo,
     Redo,
     AddLane(TrackKind),
@@ -2409,6 +2413,7 @@ fn clip_menu(ui: &mut egui::Ui, commands: &mut Vec<TimelineCommand>) {
             format!("{}{} G", shortcut_label(true, false, ""), alt_label()),
             C::RemoveFromGroup,
         ),
+        ("Select all clips in group", String::new(), C::SelectGroups),
     ];
     for (i, (label, shortcut, command)) in items.into_iter().enumerate() {
         if i == 3 || i == 6 || i == 9 {
@@ -3431,6 +3436,17 @@ mod tests {
             panic!("no fade handles");
         };
         // 40 px at 80 px per second is a 0.5 s fade, measured from the press.
+        // Every selected clip gets it.
+        let other = app
+            .state
+            .project
+            .tracks
+            .iter()
+            .flat_map(|t| &t.clips)
+            .map(|c| c.id)
+            .find(|c| *c != id)
+            .unwrap();
+        app.state.selected_clips = vec![id, other];
         drag(
             &mut app,
             &ctx,
@@ -3440,7 +3456,10 @@ mod tests {
         let near = |t: Time, secs: f64| (t.as_seconds() - secs).abs() < 0.05;
         let clip = app.state.project.clip(id).unwrap();
         assert!(near(clip.fade_in, 0.5), "{:?}", clip.fade_in);
+        let fade_in_len = clip.fade_in;
+        assert_eq!(app.state.project.clip(other).unwrap().fade_in, fade_in_len);
         assert_eq!(app.state.status, "Changed fade");
+        app.state.selected_clips = vec![id];
         drag(
             &mut app,
             &ctx,
@@ -3885,7 +3904,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(found.len(), 12 + 5, "{found:?}");
+        assert_eq!(found.len(), 13 + 5, "{found:?}");
         assert_eq!(shortcut_label(true, true, "G").split(' ').count(), 3);
     }
 
