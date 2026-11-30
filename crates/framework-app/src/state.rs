@@ -1,6 +1,6 @@
 use framework_core::{
     ClipId, ExportProfile, MediaAsset, MediaId, Project, ProjectError, SaveMode, Time, TrackId,
-    TrackKind, Transform,
+    TrackKind, Transform, Transition, TransitionKind,
 };
 use std::path::{Path, PathBuf};
 
@@ -43,6 +43,8 @@ pub struct EditorState {
     pub selected_media: Option<MediaId>,
     /// Selected clips (clips grouped with them are edited along).
     pub selected_clips: Vec<ClipId>,
+    /// The transition selected on the timeline, by its incoming clip.
+    pub selected_transition: Option<ClipId>,
     pub status: String,
     pub dirty: bool,
     pub profiles: Vec<ExportProfile>,
@@ -73,6 +75,7 @@ impl EditorState {
             scroll: 0.0,
             selected_media: None,
             selected_clips: Vec::new(),
+            selected_transition: None,
             status: "Ready".into(),
             dirty: false,
             export_settings: ExportProfile::builtin()[0].clone(),
@@ -254,6 +257,11 @@ impl EditorState {
     fn prune_selection(&mut self) {
         let project = &self.project;
         self.selected_clips.retain(|c| project.clip(*c).is_some());
+        if let Some(id) = self.selected_transition
+            && project.clip(id).and_then(|c| c.transition_in).is_none()
+        {
+            self.selected_transition = None;
+        }
     }
 
     fn after_history_step(&mut self, label: &str) {
@@ -264,6 +272,7 @@ impl EditorState {
 
     /// Selects a clip; `additive` toggles it in the current selection.
     pub fn select_clip(&mut self, id: ClipId, additive: bool) {
+        self.selected_transition = None;
         if !additive {
             self.selected_clips = vec![id];
         } else if let Some(i) = self.selected_clips.iter().position(|c| *c == id) {
@@ -365,6 +374,115 @@ impl EditorState {
             Ok(())
         })
         .is_some()
+    }
+
+    /// Cuts a transition command applies to, by incoming clip: the selected
+    /// transition; otherwise per lane the cut nearest the playhead that
+    /// touches a selected clip; with nothing selected, the cuts nearest the
+    /// playhead.
+    fn transition_targets(&self) -> Vec<ClipId> {
+        if let Some(id) = self.selected_transition {
+            return vec![id];
+        }
+        let selected = &self.selected_clips;
+        let mut best: Vec<(f64, ClipId)> = self
+            .project
+            .tracks
+            .iter()
+            .filter_map(|track| {
+                track
+                    .clips
+                    .windows(2)
+                    .filter(|w| w[0].end() == w[1].start)
+                    .filter(|w| {
+                        selected.is_empty()
+                            || selected.contains(&w[0].id)
+                            || selected.contains(&w[1].id)
+                    })
+                    .map(|w| ((w[1].start - self.playhead).as_seconds().abs(), w[1].id))
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+            })
+            .collect();
+        if selected.is_empty() {
+            let nearest = best.iter().map(|b| b.0).fold(f64::INFINITY, f64::min);
+            best.retain(|b| b.0 <= nearest + 1e-9);
+        }
+        best.into_iter().map(|b| b.1).collect()
+    }
+
+    /// Adds a transition of `kind` (see [`Self::transition_targets`]); an
+    /// existing transition there changes type and keeps its duration.
+    pub fn add_transition(&mut self, kind: TransitionKind) -> bool {
+        let ids = self.transition_targets();
+        let added = self
+            .edit("Added transition", |p| {
+                if ids.is_empty() {
+                    return Err(ProjectError::InvalidEdit("no cut between touching clips"));
+                }
+                for id in &ids {
+                    let mut transition = Transition::new(kind);
+                    if let Some(old) = p.clip(*id).and_then(|c| c.transition_in) {
+                        transition.duration = old.duration;
+                    }
+                    p.set_transitions(&[*id], Some(transition))?;
+                }
+                Ok(())
+            })
+            .is_some();
+        if added {
+            self.selected_transition = ids.first().copied();
+        }
+        added
+    }
+
+    /// Removes the selected transition, or those at either end of the selected clips.
+    pub fn remove_transitions(&mut self) -> bool {
+        let ids: Vec<ClipId> = match self.selected_transition {
+            Some(id) => vec![id],
+            None => self
+                .project
+                .tracks
+                .iter()
+                .flat_map(|t| t.clips.windows(2))
+                .filter(|w| w[1].transition_in.is_some())
+                .filter(|w| {
+                    self.selected_clips.contains(&w[0].id) || self.selected_clips.contains(&w[1].id)
+                })
+                .map(|w| w[1].id)
+                .collect(),
+        };
+        let removed = self
+            .edit("Removed transitions", |p| {
+                if ids.is_empty() {
+                    return Err(ProjectError::InvalidEdit("no transition selected"));
+                }
+                p.set_transitions(&ids, None)
+            })
+            .is_some();
+        if removed {
+            self.selected_transition = None;
+        }
+        removed
+    }
+
+    /// Changes the transition at the start of clip `id` in place; undo is up
+    /// to the caller's gesture. Returns whether anything changed.
+    pub fn update_transition(&mut self, id: ClipId, f: impl FnOnce(&mut Transition)) -> bool {
+        let Some((t, c)) = self.project.locate(id) else {
+            return false;
+        };
+        let clip = &mut self.project.tracks[t].clips[c];
+        let Some(mut next) = clip.transition_in else {
+            return false;
+        };
+        f(&mut next);
+        next.duration = next.duration.max(Time::ZERO);
+        let changed = clip.transition_in != Some(next);
+        clip.transition_in = Some(next);
+        if changed {
+            self.dirty = true;
+        }
+        changed
     }
 
     /// Removes the fades of the selected clips.
@@ -1074,6 +1192,63 @@ mod tests {
         assert!(!st.project.clip(a).unwrap().has_fades());
         assert!(st.undo());
         assert!(st.project.clip(a).unwrap().has_fades());
+    }
+
+    #[test]
+    fn transitions_are_added_changed_and_removed() {
+        use framework_core::{Clip, TransitionKind};
+        let s = Time::from_seconds;
+        let (mut st, a, _) = editable();
+        let media = st.project.clip(a).unwrap().media;
+        assert!(!st.add_transition(TransitionKind::Dissolve));
+        let v2 = st.add_lane(TrackKind::Video).unwrap();
+        let add = |st: &mut EditorState, start: f64| {
+            st.project
+                .add_clip(v2, Clip::new(media, s(start), Time::ZERO, s(1.0)))
+                .unwrap()
+        };
+        let (x, y, z) = (add(&mut st, 0.0), add(&mut st, 1.0), add(&mut st, 2.0));
+        // The cut of a selected clip nearest the playhead.
+        st.selected_clips = vec![y];
+        st.set_playhead(s(1.8));
+        assert!(st.add_transition(TransitionKind::Dissolve));
+        assert_eq!(st.status, "Added transition");
+        assert_eq!(st.selected_transition, Some(z));
+        assert!(st.project.clip(y).unwrap().transition_in.is_none());
+        // Changing the selected one keeps its duration.
+        assert!(st.update_transition(z, |t| t.duration = s(0.5)));
+        assert!(!st.update_transition(z, |t| t.duration = s(0.5)));
+        assert!(!st.update_transition(x, |t| t.duration = s(0.5)));
+        assert!(st.add_transition(TransitionKind::Zoom));
+        let t = st.project.clip(z).unwrap().transition_in.unwrap();
+        assert_eq!((t.kind, t.duration), (TransitionKind::Zoom, s(0.5)));
+        assert!(st.update_transition(z, |t| t.duration = s(-1.0)));
+        assert_eq!(
+            st.project.clip(z).unwrap().transition_in.unwrap().duration,
+            Time::ZERO
+        );
+        // Selecting a clip deselects the transition; nothing selected uses
+        // the cut nearest the playhead.
+        st.select_clip(x, false);
+        assert_eq!(st.selected_transition, None);
+        st.selected_clips.clear();
+        st.set_playhead(s(1.2));
+        assert!(st.add_transition(TransitionKind::Dissolve));
+        assert_eq!(st.selected_transition, Some(y));
+        assert!(st.remove_transitions());
+        assert_eq!(st.status, "Removed transitions");
+        assert!(st.project.clip(y).unwrap().transition_in.is_none());
+        assert!(!st.remove_transitions());
+        // Selected clips lose the transitions at both their ends.
+        st.selected_clips = vec![y];
+        assert!(st.remove_transitions());
+        assert!(st.project.clip(z).unwrap().transition_in.is_none());
+        assert!(st.undo());
+        assert!(st.project.clip(z).unwrap().transition_in.is_some());
+        st.selected_transition = Some(z);
+        st.selected_clips = vec![z];
+        st.delete_selection(false);
+        assert_eq!(st.selected_transition, None);
     }
 
     #[test]

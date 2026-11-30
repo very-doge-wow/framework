@@ -92,6 +92,8 @@ pub struct FrameworkApp {
     /// Width of the timeline's time area in the last frame, for zoom steps and fitting.
     timeline_width: f32,
     drag: Option<ClipDrag>,
+    /// Transition being resized: incoming clip, pointer start (seconds), length at start.
+    transition_drag: Option<(ClipId, f64, Time)>,
     /// Vertical lane scroll offset in pixels, for timelines with many lanes.
     lane_scroll: f32,
     marquee: Option<Marquee>,
@@ -150,6 +152,7 @@ impl FrameworkApp {
             actions: Vec::new(),
             timeline_width: 0.0,
             drag: None,
+            transition_drag: None,
             lane_scroll: 0.0,
             marquee: None,
             scrubbing: false,
@@ -614,6 +617,9 @@ impl FrameworkApp {
             if i.consume_key(egui::Modifiers::COMMAND, egui::Key::O) {
                 self.actions.push(UiAction::Open);
             }
+            if i.consume_key(egui::Modifiers::COMMAND, egui::Key::T) {
+                edits.push(TimelineCommand::AddTransition(0));
+            }
             // Cmd/Ctrl + and Cmd/Ctrl − zoom the timeline (egui's UI zoom is disabled).
             for key in [egui::Key::Plus, egui::Key::Equals] {
                 if i.consume_key(egui::Modifiers::COMMAND, key) {
@@ -909,6 +915,10 @@ impl FrameworkApp {
     /// Transform controls for the selected video/image clips.
     fn inspector(&mut self, ui: &mut egui::Ui) {
         self.inspector_controls.clear();
+        if let Some(id) = self.state.selected_transition {
+            self.transition_inspector(ui, id);
+            return;
+        }
         let ids = self.state.selected_visuals();
         let Some(current) = ids
             .first()
@@ -1022,8 +1032,181 @@ impl FrameworkApp {
 
     fn end_inspector_gesture(&mut self) {
         if std::mem::take(&mut self.inspector_gesture) {
-            self.state.end_gesture("Changed transform");
+            let label = if self.state.selected_transition.is_some() {
+                "Changed transition"
+            } else {
+                "Changed transform"
+            };
+            self.state.end_gesture(label);
         }
+    }
+
+    /// Type, duration and parameters of the selected transition.
+    fn transition_inspector(&mut self, ui: &mut egui::Ui, id: ClipId) {
+        use framework_core::{Direction, Shape, TransitionKind as K};
+        let Some(current) = self.state.project.clip(id).and_then(|c| c.transition_in) else {
+            self.end_inspector_gesture();
+            return;
+        };
+        let mut next = current;
+        let mut active = false;
+        let mut remove = false;
+        let controls = &mut self.inspector_controls;
+        egui::Panel::right("inspector")
+            .resizable(false)
+            .exact_size(250.0)
+            .show(ui, |ui| {
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Transition").strong().size(15.0));
+                ui.add_space(4.0);
+                egui::Grid::new("transition")
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        let types = TRANSITION_TYPES;
+                        let index = transition_type(&next.kind);
+                        let mut chosen = index;
+                        ui.label("Type");
+                        egui::ComboBox::from_id_salt("transition-type")
+                            .selected_text(types[index].0)
+                            .show_ui(ui, |ui| {
+                                for (i, (name, _)) in types.iter().enumerate() {
+                                    ui.selectable_value(&mut chosen, i, *name);
+                                }
+                            });
+                        if chosen != index {
+                            let mut kind = types[chosen].1;
+                            if let (
+                                Some(d),
+                                K::Wipe { direction, .. }
+                                | K::Push { direction }
+                                | K::Slide { direction },
+                            ) = (next.kind.direction(), &mut kind)
+                            {
+                                *direction = d;
+                            }
+                            next.kind = kind;
+                        }
+                        ui.end_row();
+                        ui.label("Duration");
+                        let mut secs = next.duration.as_seconds();
+                        let r = ui.add(
+                            egui::DragValue::new(&mut secs)
+                                .range(0.0..=30.0)
+                                .speed(0.02)
+                                .fixed_decimals(2)
+                                .suffix(" s"),
+                        );
+                        active |= r.dragged() || r.has_focus();
+                        controls.push(r.rect);
+                        if r.changed() {
+                            next.duration = Time::from_seconds(secs);
+                        }
+                        ui.end_row();
+                        let direction_row = |ui: &mut egui::Ui, direction: &mut Direction| {
+                            ui.label("Direction");
+                            egui::ComboBox::from_id_salt("transition-direction")
+                                .selected_text(direction.label())
+                                .show_ui(ui, |ui| {
+                                    for d in Direction::ALL {
+                                        ui.selectable_value(direction, d, d.label());
+                                    }
+                                });
+                            ui.end_row();
+                        };
+                        let mut softness_row = |ui: &mut egui::Ui, softness: &mut f64| {
+                            ui.label("Softness");
+                            let mut pct = *softness * 100.0;
+                            let r = ui.add(
+                                egui::Slider::new(&mut pct, 0.0..=100.0)
+                                    .fixed_decimals(0)
+                                    .suffix(" %"),
+                            );
+                            active |= r.dragged() || r.has_focus();
+                            controls.push(r.rect);
+                            if r.changed() {
+                                *softness = pct / 100.0;
+                            }
+                            ui.end_row();
+                        };
+                        match &mut next.kind {
+                            K::Dip { colour } => {
+                                ui.label("Colour");
+                                ui.color_edit_button_srgb(colour);
+                                ui.end_row();
+                            }
+                            K::Wipe {
+                                direction,
+                                softness,
+                            } => {
+                                direction_row(ui, direction);
+                                softness_row(ui, softness);
+                            }
+                            K::Shape { shape, softness } => {
+                                ui.label("Shape");
+                                egui::ComboBox::from_id_salt("transition-shape")
+                                    .selected_text(shape.label())
+                                    .show_ui(ui, |ui| {
+                                        for s in Shape::ALL {
+                                            ui.selectable_value(shape, s, s.label());
+                                        }
+                                    });
+                                ui.end_row();
+                                softness_row(ui, softness);
+                            }
+                            K::Push { direction } | K::Slide { direction } => {
+                                direction_row(ui, direction);
+                            }
+                            K::Dissolve | K::Zoom => {}
+                        }
+                    });
+                ui.add_space(6.0);
+                let r = ui.button("Remove transition");
+                remove = r.clicked();
+                controls.push(r.rect);
+            });
+        if remove {
+            self.end_inspector_gesture();
+            self.state.remove_transitions();
+            self.touch();
+            return;
+        }
+        if next != current {
+            self.state.begin_gesture();
+            self.inspector_gesture = true;
+            if self.state.update_transition(id, |t| *t = next) {
+                self.touch();
+            }
+        } else if !active {
+            self.end_inspector_gesture();
+        }
+    }
+
+    /// Where each active transition of `track` is drawn: across its cut, over
+    /// the lower part of the clips so their own handles stay reachable.
+    fn transition_rects(
+        &self,
+        rect: Rect,
+        lane: Rect,
+        track: &framework_core::Track,
+    ) -> Vec<(ClipId, Rect, Time)> {
+        let origin = rect.left() + HEADER_WIDTH;
+        let top = (lane.top() + 3.0 + (TRACK_HEIGHT - 8.0) * 0.5).max(rect.top() + RULER_HEIGHT);
+        let bottom = (lane.top() + TRACK_HEIGHT - 5.0).min(rect.bottom());
+        track
+            .cuts()
+            .filter_map(|cut| {
+                let x0 = origin + self.state.time_to_x(cut.start);
+                let x1 = origin + self.state.time_to_x(cut.end);
+                (x1 >= origin && x0 <= rect.right() && top < bottom).then(|| {
+                    let r = Rect::from_min_max(
+                        Pos2::new(x0.max(origin), top),
+                        Pos2::new(x1.min(rect.right()), bottom),
+                    );
+                    (cut.incoming.id, r, cut.at)
+                })
+            })
+            .collect()
     }
 
     /// The outline of each clip drawn in the preview, bottom first.
@@ -1446,14 +1629,16 @@ impl FrameworkApp {
                     .iter()
                     .filter_map(|c| Some((c.id, self.clip_rect(rect, lane, c)?)))
                     .collect();
-                (track.id, track.kind, lane, clips)
+                let transitions = self.transition_rects(rect, lane, track);
+                (track.id, track.kind, lane, clips, transitions)
             })
             .collect();
         self.clip_rects.clear();
         self.lane_rects.clear();
         let mut select = None;
         let mut start_drag = None;
-        for (track, kind, lane, clips) in rows {
+        let mut select_transition = None;
+        for (track, kind, lane, clips, transitions) in rows {
             let header =
                 Rect::from_min_size(lane.min, Vec2::new(HEADER_WIDTH - 4.0, lane.height()));
             self.lane_rects.push((track, header));
@@ -1549,6 +1734,59 @@ impl FrameworkApp {
                 }
                 body.context_menu(|ui| clip_menu(ui, commands));
             }
+            for (id, r, at) in transitions {
+                let response = ui.interact(
+                    r,
+                    ui.scope_id().with(("transition", id)),
+                    Sense::click_and_drag(),
+                );
+                if response.hovered() || response.dragged() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                }
+                if response.clicked() || response.secondary_clicked() {
+                    select_transition = Some(id);
+                }
+                if response.drag_started()
+                    && let Some(pos) = ui
+                        .input(|i| i.pointer.press_origin())
+                        .or(response.interact_pointer_pos())
+                {
+                    select_transition = Some(id);
+                    self.end_inspector_gesture();
+                    self.state.begin_gesture();
+                    let length = self
+                        .state
+                        .project
+                        .tracks
+                        .iter()
+                        .flat_map(|t| t.cuts())
+                        .find(|c| c.incoming.id == id)
+                        .map_or(Time::ZERO, |c| c.end - c.start);
+                    self.transition_drag = Some((id, self.x_to_secs(rect, pos.x), length));
+                }
+                if let Some((drag_id, origin, length)) = self.transition_drag
+                    && drag_id == id
+                    && let Some(pos) = response.interact_pointer_pos()
+                {
+                    // Dragging away from the cut lengthens it on both sides.
+                    let at = at.as_seconds();
+                    let side = if origin >= at { 1.0 } else { -1.0 };
+                    let delta = 2.0 * side * (self.x_to_secs(rect, pos.x) - origin);
+                    let duration = Time::from_seconds((length.as_seconds() + delta).max(0.0));
+                    if self.state.update_transition(id, |t| t.duration = duration) {
+                        self.touch();
+                    }
+                }
+                response.context_menu(|ui| transition_menu(ui, commands));
+            }
+        }
+        if let Some(id) = select_transition {
+            self.state.selected_clips.clear();
+            self.state.selected_transition = Some(id);
+        }
+        if self.transition_drag.is_some() && !ui.input(|i| i.pointer.primary_down()) {
+            self.transition_drag = None;
+            self.state.end_gesture("Changed transition");
         }
         if let Some((id, additive)) = select {
             self.state.select_clip(id, additive);
@@ -1701,6 +1939,11 @@ impl FrameworkApp {
             TimelineCommand::TrimEnd => {
                 st.trim_to_playhead(false);
             }
+            TimelineCommand::Delete | TimelineCommand::RippleDelete
+                if st.selected_transition.is_some() =>
+            {
+                st.remove_transitions();
+            }
             TimelineCommand::Delete => {
                 st.delete_selection(false);
             }
@@ -1746,6 +1989,14 @@ impl FrameworkApp {
             }
             TimelineCommand::RemoveFades => {
                 st.remove_fades();
+            }
+            TimelineCommand::AddTransition(i) => {
+                if let Some(kind) = framework_core::TransitionKind::PRESETS.get(i) {
+                    st.add_transition(*kind);
+                }
+            }
+            TimelineCommand::RemoveTransitions => {
+                st.remove_transitions();
             }
         }
         self.touch();
@@ -1889,6 +2140,35 @@ impl FrameworkApp {
                     font.clone(),
                     Color32::WHITE,
                 );
+            }
+            for (id, r, at) in self.transition_rects(rect, lane, track) {
+                let selected = self.state.selected_transition == Some(id);
+                painter.rect_filled(r, 3.0, Color32::from_black_alpha(150));
+                let stroke = if selected {
+                    Stroke::new(2.0, Color32::WHITE)
+                } else {
+                    Stroke::new(1.0, theme::ACCENT)
+                };
+                painter.rect_stroke(r, 3.0, stroke, StrokeKind::Inside);
+                // Two ramps crossing at the cut.
+                let inner = painter.with_clip_rect(r.shrink(2.0));
+                let ramp = Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.8));
+                inner.line_segment([r.left_bottom(), r.right_top()], ramp);
+                inner.line_segment([r.left_top(), r.right_bottom()], ramp);
+                let cut_x = rect.left() + HEADER_WIDTH + self.state.time_to_x(at);
+                let label = project
+                    .clip(id)
+                    .and_then(|c| c.transition_in)
+                    .map_or("", |t| t.kind.label());
+                if r.width() > 70.0 {
+                    inner.text(
+                        Pos2::new(cut_x, r.center().y),
+                        Align2::CENTER_CENTER,
+                        label,
+                        FontId::proportional(10.0),
+                        Color32::WHITE,
+                    );
+                }
             }
         }
 
@@ -2316,6 +2596,79 @@ pub enum TimelineCommand {
     FadeOut,
     /// Remove the fades of the selected clips.
     RemoveFades,
+    /// Add the transition `TransitionKind::PRESETS[i]` at the nearest cut,
+    /// or change the selected transition to it.
+    AddTransition(usize),
+    /// Remove the selected transition, or those at the selected clips.
+    RemoveTransitions,
+}
+
+/// Transition types offered in the inspector, with their default parameters.
+const TRANSITION_TYPES: [(&str, framework_core::TransitionKind); 7] = {
+    use framework_core::{Direction, Shape, TransitionKind as K};
+    [
+        ("Cross dissolve", K::Dissolve),
+        ("Dip to colour", K::Dip { colour: [0, 0, 0] }),
+        (
+            "Wipe",
+            K::Wipe {
+                direction: Direction::Left,
+                softness: 0.1,
+            },
+        ),
+        (
+            "Shape wipe",
+            K::Shape {
+                shape: Shape::Circle,
+                softness: 0.05,
+            },
+        ),
+        (
+            "Push",
+            K::Push {
+                direction: Direction::Left,
+            },
+        ),
+        (
+            "Slide",
+            K::Slide {
+                direction: Direction::Left,
+            },
+        ),
+        ("Zoom", K::Zoom),
+    ]
+};
+
+/// Index of `kind`'s type in [`TRANSITION_TYPES`].
+fn transition_type(kind: &framework_core::TransitionKind) -> usize {
+    use framework_core::TransitionKind as K;
+    match kind {
+        K::Dissolve => 0,
+        K::Dip { .. } => 1,
+        K::Wipe { .. } => 2,
+        K::Shape { .. } => 3,
+        K::Push { .. } => 4,
+        K::Slide { .. } => 5,
+        K::Zoom => 6,
+    }
+}
+
+/// "Add transition" submenu: every preset, plus each shape wipe.
+fn transition_presets_menu(ui: &mut egui::Ui, commands: &mut Vec<TimelineCommand>) {
+    for (i, kind) in framework_core::TransitionKind::PRESETS.iter().enumerate() {
+        if ui.button(kind.label()).clicked() {
+            commands.push(TimelineCommand::AddTransition(i));
+            ui.close();
+        }
+    }
+}
+
+fn transition_menu(ui: &mut egui::Ui, commands: &mut Vec<TimelineCommand>) {
+    ui.menu_button("Change to", |ui| transition_presets_menu(ui, commands));
+    if menu_item(ui, "Remove transition", shortcut_label(false, false, "Del")) {
+        commands.push(TimelineCommand::RemoveTransitions);
+        ui.close();
+    }
 }
 
 fn shortcut_label(cmd: bool, shift: bool, key: &str) -> String {
@@ -2435,6 +2788,12 @@ fn clip_menu(ui: &mut egui::Ui, commands: &mut Vec<TimelineCommand>) {
             commands.push(command);
             ui.close();
         }
+    }
+    ui.separator();
+    ui.menu_button("Add transition", |ui| transition_presets_menu(ui, commands));
+    if menu_item(ui, "Remove transitions", String::new()) {
+        commands.push(TimelineCommand::RemoveTransitions);
+        ui.close();
     }
 }
 
@@ -3295,6 +3654,112 @@ mod tests {
     }
 
     #[test]
+    fn transitions_are_added_resized_edited_and_removed() {
+        use framework_core::TransitionKind;
+        let (ctx, mut app) = app_with_project();
+        frame(&mut app, &ctx, vec![]);
+        let id = image_clip(&app);
+        app.state.selected_clips = vec![id];
+        frame(&mut app, &ctx, vec![key(egui::Key::T, Modifiers::COMMAND)]);
+        let length = |app: &FrameworkApp| {
+            let cut = app.state.project.tracks[0].cuts().next().unwrap();
+            cut.end - cut.start
+        };
+        assert_eq!(app.state.selected_transition, Some(id));
+        assert_eq!(
+            app.state
+                .project
+                .clip(id)
+                .unwrap()
+                .transition_in
+                .unwrap()
+                .kind,
+            TransitionKind::Dissolve
+        );
+        let before = length(&app);
+        frame(&mut app, &ctx, vec![]);
+        let r = rect_of(&app, id);
+        // The box sits across the cut in the lower half of the clips.
+        let grab = egui::pos2(r.left() + 10.0, r.bottom() - 4.0);
+        app.state.selected_transition = None;
+        frame(&mut app, &ctx, click(grab));
+        assert_eq!(app.state.selected_transition, Some(id));
+        assert!(app.state.selected_clips.is_empty());
+        // 20 px towards the cut at 80 px/s takes 0.25 s off each side.
+        drag(&mut app, &ctx, grab, grab - vec2(20.0, 0.0));
+        let shrunk = length(&app);
+        assert!(
+            (before.as_seconds() - shrunk.as_seconds() - 0.5).abs() < 0.05,
+            "{before:?} -> {shrunk:?}"
+        );
+        assert_eq!(app.state.status, "Changed transition");
+        assert!(app.state.undo());
+        assert_eq!(length(&app), before);
+        // The inspector edits the selected transition.
+        app.state.selected_transition = Some(id);
+        frame(&mut app, &ctx, vec![]);
+        app.timeline_command(TimelineCommand::AddTransition(4));
+        assert!(matches!(
+            app.state
+                .project
+                .clip(id)
+                .unwrap()
+                .transition_in
+                .unwrap()
+                .kind,
+            TransitionKind::Shape { .. }
+        ));
+        frame(&mut app, &ctx, vec![]);
+        assert!(!app.inspector_controls.is_empty());
+        app.timeline_command(TimelineCommand::Delete);
+        assert!(app.state.project.clip(id).unwrap().transition_in.is_none());
+        assert!(app.state.project.clip(id).is_some());
+        app.state.selected_clips = vec![id];
+        app.timeline_command(TimelineCommand::AddTransition(99));
+        assert!(app.state.project.clip(id).unwrap().transition_in.is_none());
+        app.timeline_command(TimelineCommand::AddTransition(1));
+        app.timeline_command(TimelineCommand::RemoveTransitions);
+        assert!(app.state.project.clip(id).unwrap().transition_in.is_none());
+    }
+
+    #[test]
+    fn transition_inspector_types_and_parameters() {
+        use framework_core::TransitionKind as K;
+        for (i, (_, kind)) in TRANSITION_TYPES.iter().enumerate() {
+            assert_eq!(transition_type(kind), i);
+        }
+        let (ctx, mut app) = app_with_project();
+        frame(&mut app, &ctx, vec![]);
+        let id = image_clip(&app);
+        app.state.selected_clips = vec![id];
+        for (i, kind) in K::PRESETS.iter().enumerate() {
+            app.timeline_command(TimelineCommand::AddTransition(i));
+            assert_eq!(
+                app.state
+                    .project
+                    .clip(id)
+                    .unwrap()
+                    .transition_in
+                    .unwrap()
+                    .kind,
+                *kind
+            );
+            // Every parameter set renders in the inspector.
+            frame(&mut app, &ctx, vec![]);
+        }
+        // An inspector edit is one undo step labelled as a transition change.
+        app.state.begin_gesture();
+        app.inspector_gesture = true;
+        app.state
+            .update_transition(id, |t| t.duration = Time::from_seconds(0.4));
+        app.end_inspector_gesture();
+        assert_eq!(app.state.status, "Changed transition");
+        // A transition that no longer exists shows no inspector.
+        app.state.project.set_transitions(&[id], None).unwrap();
+        frame(&mut app, &ctx, vec![]);
+    }
+
+    #[test]
     fn inspector_edits_transforms_as_one_undo_step() {
         let (ctx, mut app) = app_with_project();
         frame(&mut app, &ctx, vec![]);
@@ -3942,7 +4407,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(found.len(), 13 + 5, "{found:?}");
+        assert_eq!(found.len(), 14 + 5, "{found:?}");
         assert_eq!(shortcut_label(true, true, "G").split(' ').count(), 3);
     }
 

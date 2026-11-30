@@ -72,6 +72,13 @@ publishes a tagged release.
       relinking missing media, optional proxy generation. — [#5](https://github.com/very-doge-wow/framework/issues/5)
 - [ ] Transitions: cross dissolve, dip to colour, wipes, slide/push, zoom,
       audio crossfade; draggable duration, editable in the inspector. — [#26](https://github.com/very-doge-wow/framework/issues/26)
+  - [x] Transitions on cuts between touching clips: cross dissolve, dip to
+        colour, directional wipe, shape wipes (circle, rectangle, diamond,
+        triangle, star, heart), push, slide, zoom; equal-power audio
+        crossfade. Added from the clip menu or Cmd+T, resized by dragging,
+        edited in the inspector, same in preview and export.
+  - [ ] Transitions section in the Effects browser (drag onto a cut) and a
+        configurable default transition and duration.
   - [x] Clip fade in and fade out: draggable handles on each clip, "Fade
         in/out to playhead" and "Remove fades"; fades video opacity and audio
         volume in preview and export.

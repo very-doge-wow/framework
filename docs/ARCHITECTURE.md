@@ -56,6 +56,10 @@ framework-app    egui/eframe desktop editor (wgpu renderer)
   a picture that lands in the frame is cropped and scaled, so large zooms stay
   cheap. Preview and export share it, so both show the same picture; the
   preview also reports each clip's box for the on-canvas handles.
+  Transitions are stored on the incoming clip and centred on the cut; while
+  one runs, both clips are drawn into transparent scratch layers and mixed
+  (dissolve, wipes, zoom) or moved (push, slide) before blending onto the
+  frame. Audio crossfades with equal-power gains in the mixer.
 - `export` – renders a project: each composited frame is converted to YUV and
   encoded with libx264; audio
   from all unmuted tracks is mixed and encoded with FFmpeg's AAC encoder into
