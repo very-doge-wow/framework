@@ -15,8 +15,9 @@ Framework is developed agentically. Read this file, then follow it.
 
 - **Conventional Commits, Angular preset**, for every commit and PR title
   (`feat(media): …`, `fix(app): …`, `ci: …`, `docs: …`, `build: …`,
-  `test: …`, `refactor: …`, `perf: …`). Allowed types: build, ci, docs,
-  feat, fix, perf, refactor, revert, style, test. semantic-release derives
+  `test: …`, `refactor: …`, `perf: …`). Allowed types: build, chore, ci,
+  docs, feat, fix, perf, refactor, revert, style, test (`chore` is used by
+  Renovate for dependency updates). semantic-release derives
   versions from them; commitlint enforces them in CI.
 - **Pin everything exactly.** Crates use `=x.y.z` in the root `Cargo.toml`
   `[workspace.dependencies]` (crates inherit with `workspace = true`),
