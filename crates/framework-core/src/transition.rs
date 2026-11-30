@@ -281,30 +281,62 @@ impl Track {
     /// exactly where the previous clip ends. Each is shortened to at most
     /// half of either clip, so neighbouring transitions never overlap.
     pub fn cuts(&self) -> impl Iterator<Item = Cut<'_>> {
-        self.clips.windows(2).filter_map(|pair| {
-            let [outgoing, incoming] = pair else {
-                return None;
-            };
-            let transition = incoming.transition_in?;
-            if outgoing.end() != incoming.start {
-                return None;
+        // Requested half length of the transition where clip `i` starts.
+        let requested = |i: usize| -> i64 {
+            match (
+                i.checked_sub(1).and_then(|p| self.clips.get(p)),
+                self.clips.get(i),
+            ) {
+                (Some(prev), Some(clip)) if prev.end() == clip.start => clip
+                    .transition_in
+                    .map_or(0, |t| t.duration.flicks().max(0) / 2),
+                _ => 0,
             }
-            let half = Time::from_flicks(transition.duration.flicks().max(0) / 2)
-                .min(Time::from_flicks(outgoing.duration.flicks() / 2))
-                .min(Time::from_flicks(incoming.duration.flicks() / 2));
-            if half <= Time::ZERO {
-                return None;
+        };
+        // A clip's length is shared between the transitions at its two ends:
+        // each may use all of it that the other leaves. If both don't fit, the
+        // shorter keeps its length (up to half the clip) and the longer gets the rest.
+        let share = |clip: &Clip, this: i64, other: i64| -> i64 {
+            let length = clip.duration.flicks().max(0);
+            if this + other <= length {
+                this
+            } else if this <= other {
+                this.min(length / 2)
+            } else {
+                length - other.min(length / 2)
             }
-            let at = incoming.start;
-            Some(Cut {
-                outgoing,
-                incoming,
-                transition,
-                start: at - half,
-                at,
-                end: at + half,
+        };
+        self.clips
+            .windows(2)
+            .enumerate()
+            .filter_map(move |(i, pair)| {
+                let [outgoing, incoming] = pair else {
+                    return None;
+                };
+                let transition = incoming.transition_in?;
+                if outgoing.end() != incoming.start {
+                    return None;
+                }
+                let this = requested(i + 1);
+                let half =
+                    Time::from_flicks(this.min(share(outgoing, this, requested(i))).min(share(
+                        incoming,
+                        this,
+                        requested(i + 2),
+                    )));
+                if half <= Time::ZERO {
+                    return None;
+                }
+                let at = incoming.start;
+                Some(Cut {
+                    outgoing,
+                    incoming,
+                    transition,
+                    start: at - half,
+                    at,
+                    end: at + half,
+                })
             })
-        })
     }
 
     pub fn cut_at(&self, t: Time) -> Option<Cut<'_>> {
@@ -371,12 +403,24 @@ mod tests {
         assert_eq!(cuts.len(), 1);
         let cut = cuts[0];
         assert_eq!((cut.outgoing.id, cut.incoming.id), (a, b));
-        // Half of the 1 s incoming clip on each side of the cut.
-        assert_eq!((cut.start, cut.at, cut.end), (s(3.5), s(4.0), s(4.5)));
-        assert_eq!(cut.progress(s(3.5)), 0.0);
+        // The whole 1 s incoming clip on each side of the cut.
+        assert_eq!((cut.start, cut.at, cut.end), (s(3.0), s(4.0), s(5.0)));
+        assert_eq!(cut.progress(s(3.0)), 0.0);
         assert!((cut.progress(s(4.0)) - 0.5).abs() < 1e-9);
         assert_eq!(cut.progress(s(9.0)), 1.0);
-        assert!(track.cut_at(s(3.6)).is_some() && track.cut_at(s(4.5)).is_none());
+        assert!(track.cut_at(s(3.1)).is_some() && track.cut_at(s(5.0)).is_none());
+
+        // With a transition at both ends, the clip is split between them.
+        p.tracks[0].clips[2].start = s(5.0);
+        p.tracks[0].clips[2].transition_in = Some(long);
+        let cuts: Vec<_> = p.tracks[0].cuts().collect();
+        assert_eq!(cuts.len(), 2);
+        assert_eq!((cuts[0].end, cuts[1].start), (s(4.5), s(4.5)));
+        let mut short = long;
+        short.duration = s(0.4);
+        p.tracks[0].clips[2].transition_in = Some(short);
+        let cuts: Vec<_> = p.tracks[0].cuts().collect();
+        assert_eq!((cuts[0].end, cuts[1].start), (s(4.8), s(4.8)));
 
         // Moving the incoming clip away keeps but disables the transition.
         p.tracks[0].clips[1].start = s(4.5);
