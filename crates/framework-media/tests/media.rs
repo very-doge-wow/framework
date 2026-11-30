@@ -485,3 +485,23 @@ fn transparent_images_show_the_lanes_below() {
     assert!(centre.iter().all(|&c| c < 200), "white shows: {centre:?}");
     assert!(centre[1] > 10, "video hidden: {centre:?}");
 }
+
+#[test]
+fn fading_video_scales_its_opacity() {
+    let f = fixtures();
+    let mut p = Project::new("fade");
+    let video = asset(&mut p, &f.long_video);
+    let v1 = p.default_track_for(MediaKind::Video);
+    let id = p.append_media(v1, video).unwrap();
+    let plain = p.clone();
+    p.set_fades(&[id], Some(Time::from_seconds(2.0)), None)
+        .unwrap();
+    let (mut faded, mut full) = (PreviewRenderer::new(16, 16), PreviewRenderer::new(16, 16));
+    let i = (8 * 16 + 8) * 4;
+    for (t, gain) in [(0.0, 0.0), (0.5, 0.25), (1.5, 0.75), (2.5, 1.0)] {
+        let t = Time::from_seconds(t);
+        let a = f64::from(faded.render(&p, t).unwrap().pixels[i]);
+        let b = f64::from(full.render(&plain, t).unwrap().pixels[i]);
+        assert!((a - b * gain).abs() <= 2.0, "{a} vs {b} * {gain}");
+    }
+}
