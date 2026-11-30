@@ -1169,25 +1169,44 @@ impl FrameworkApp {
                                 });
                             ui.end_row();
                         };
-                        let mut softness_row = |ui: &mut egui::Ui, softness: &mut f64| {
-                            ui.label("Softness");
-                            let mut pct = *softness * 100.0;
-                            let r = ui.add(
-                                egui::Slider::new(&mut pct, 0.0..=100.0)
-                                    .fixed_decimals(0)
-                                    .suffix(" %"),
-                            );
-                            active |= r.dragged() || r.has_focus();
-                            controls.push(r.rect);
-                            if r.changed() {
-                                *softness = pct / 100.0;
-                            }
-                            ui.end_row();
-                        };
+                        let softness_row =
+                            |ui: &mut egui::Ui,
+                             softness: &mut f64,
+                             active: &mut bool,
+                             controls: &mut Vec<Rect>| {
+                                ui.label("Softness");
+                                let mut pct = *softness * 100.0;
+                                let r = ui.add(
+                                    egui::Slider::new(&mut pct, 0.0..=100.0)
+                                        .fixed_decimals(0)
+                                        .suffix(" %"),
+                                );
+                                *active |= r.dragged() || r.has_focus();
+                                controls.push(r.rect);
+                                if r.changed() {
+                                    *softness = pct / 100.0;
+                                }
+                                ui.end_row();
+                            };
                         match &mut next.kind {
                             K::Dip { colour } => {
+                                // RGB fields instead of egui's colour picker, whose
+                                // copy button needs an emoji font.
                                 ui.label("Colour");
-                                ui.color_edit_button_srgb(colour);
+                                ui.horizontal(|ui| {
+                                    let [r, g, b] = *colour;
+                                    egui::widgets::color_picker::show_color(
+                                        ui,
+                                        Color32::from_rgb(r, g, b),
+                                        Vec2::splat(16.0),
+                                    );
+                                    for (value, prefix) in colour.iter_mut().zip(["R ", "G ", "B "])
+                                    {
+                                        let r = ui.add(egui::DragValue::new(value).prefix(prefix));
+                                        active |= r.dragged() || r.has_focus();
+                                        controls.push(r.rect);
+                                    }
+                                });
                                 ui.end_row();
                             }
                             K::Wipe {
@@ -1195,7 +1214,7 @@ impl FrameworkApp {
                                 softness,
                             } => {
                                 direction_row(ui, direction);
-                                softness_row(ui, softness);
+                                softness_row(ui, softness, &mut active, controls);
                             }
                             K::Shape { shape, softness } => {
                                 ui.label("Shape");
@@ -1207,7 +1226,7 @@ impl FrameworkApp {
                                         }
                                     });
                                 ui.end_row();
-                                softness_row(ui, softness);
+                                softness_row(ui, softness, &mut active, controls);
                             }
                             K::Push { direction }
                             | K::Slide { direction }
