@@ -284,6 +284,11 @@ impl AudioMixer {
                 let rate = self.rate;
                 let gain = |i: usize| {
                     let t = Time::from_samples(a + i as i64, rate);
+                    // Outside the clip it only plays as part of a transition.
+                    let within = |c: Option<&framework_core::Cut>| c.is_some_and(|c| c.contains(t));
+                    if (t < clip.start && !within(into)) || (t >= clip.end() && !within(out_of)) {
+                        return 0.0;
+                    }
                     let mut gain = clip.fade_gain(t.max(clip.start).min(clip.end()));
                     if let Some(cut) = into.filter(|c| c.contains(t)) {
                         gain *= crossfade_gains(cut.progress(t)).1;
