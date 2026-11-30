@@ -223,8 +223,8 @@ impl Project {
     }
 
     /// Like [`Project::set_fades`], for one clip without its group. Setting
-    /// only one fade keeps the other at its fitted length and stops the new
-    /// fade where the other begins, so neither shrinks the other.
+    /// only one fade stops it where the other begins. The other keeps its
+    /// stored length unless the two would overlap, then its fitted one.
     pub fn set_clip_fades(
         &mut self,
         id: ClipId,
@@ -235,12 +235,16 @@ impl Project {
         let (fitted_in, fitted_out) = clip.fades();
         match (fade_in, fade_out) {
             (Some(t), None) => {
-                clip.fade_out = fitted_out;
                 clip.fade_in = t.max(Time::ZERO).min(clip.duration - fitted_out);
+                if clip.fade_in + clip.fade_out > clip.duration {
+                    clip.fade_out = fitted_out;
+                }
             }
             (None, Some(t)) => {
-                clip.fade_in = fitted_in;
                 clip.fade_out = t.max(Time::ZERO).min(clip.duration - fitted_in);
+                if clip.fade_in + clip.fade_out > clip.duration {
+                    clip.fade_in = fitted_in;
+                }
             }
             (fade_in, fade_out) => {
                 if let Some(t) = fade_in {
@@ -605,11 +609,19 @@ mod tests {
         assert_eq!(p.clip(a).unwrap().fade_out, Time::ZERO);
         assert_eq!(
             (p.clip(d).unwrap().fade_in, p.clip(d).unwrap().fade_out),
-            (s(1.0), s(2.0))
+            (s(1.0), s(3.0))
         );
         p.set_fades(&[a], None, Some(s(9.0))).unwrap();
         assert_eq!(p.clip(d).unwrap().fade_out, s(3.0));
         assert_eq!(p.clip(a).unwrap().fade_out, s(3.0));
+        // A fade that a trim only shortened for now keeps its stored length.
+        p.set_clip_fades(d, Some(s(2.0)), Some(s(1.0))).unwrap();
+        let (t, c) = p.locate(d).unwrap();
+        p.tracks[t].clips[c].duration = s(2.5);
+        p.set_clip_fades(d, None, Some(s(0.5))).unwrap();
+        assert_eq!(p.clip(d).unwrap().fade_in, s(2.0));
+        assert_eq!(p.clip(d).unwrap().fades(), (s(2.0), s(0.5)));
+        p.tracks[t].clips[c].duration = s(4.0);
         p.set_fades(&[a], Some(s(1.0)), Some(s(-2.0))).unwrap();
         assert_eq!(
             (p.clip(d).unwrap().fade_in, p.clip(d).unwrap().fade_out),
