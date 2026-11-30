@@ -1396,10 +1396,18 @@ impl FrameworkApp {
 
     /// Visible part of a clip in a lane, `None` when scrolled out of view
     /// (horizontally, or below a timeline too short for all lanes).
+    /// Screen x of a clip's start and end, even when they are scrolled out of view.
+    fn clip_span(&self, rect: Rect, clip: &framework_core::Clip) -> (f32, f32) {
+        let origin = rect.left() + HEADER_WIDTH;
+        (
+            origin + self.state.time_to_x(clip.start),
+            origin + self.state.time_to_x(clip.end()),
+        )
+    }
+
     fn clip_rect(&self, rect: Rect, lane: Rect, clip: &framework_core::Clip) -> Option<Rect> {
         let origin = rect.left() + HEADER_WIDTH;
-        let x0 = origin + self.state.time_to_x(clip.start);
-        let x1 = origin + self.state.time_to_x(clip.end());
+        let (x0, x1) = self.clip_span(rect, clip);
         let (top, bottom) = (
             (lane.top() + 3.0).max(rect.top() + RULER_HEIGHT),
             (lane.top() + TRACK_HEIGHT - 5.0).min(rect.bottom()),
@@ -1488,30 +1496,23 @@ impl FrameworkApp {
                     ui.scope_id().with(("trim-end", id)),
                     Sense::drag(),
                 );
-                let fades = self
-                    .state
-                    .project
-                    .clip(id)
-                    .map_or((Time::ZERO, Time::ZERO), |c| c.fades());
-                let fade_handles: Vec<egui::Response> =
-                    fade_handle_rects(r, fades, self.state.zoom)
-                        .into_iter()
-                        .flatten()
-                        .enumerate()
-                        .map(|(i, h)| {
-                            ui.interact(h, ui.scope_id().with(("fade", id, i)), Sense::drag())
-                        })
-                        .collect();
+                let fade_rects = self.state.project.clip(id).map_or([None, None], |c| {
+                    fade_handle_rects(r, self.clip_span(rect, c), c.fades(), self.state.zoom)
+                });
+                let fade_handles: Vec<(egui::Response, DragKind)> = fade_rects
+                    .into_iter()
+                    .zip([DragKind::FadeIn, DragKind::FadeOut])
+                    .filter_map(|(h, kind)| {
+                        let id = ui.scope_id().with(("fade", id, kind == DragKind::FadeIn));
+                        h.map(|h| (ui.interact(h, id, Sense::drag()), kind))
+                    })
+                    .collect();
                 let mut handles = vec![
                     (&body, DragKind::Move),
                     (&left, DragKind::TrimStart),
                     (&right, DragKind::TrimEnd),
                 ];
-                handles.extend(
-                    fade_handles
-                        .iter()
-                        .zip([DragKind::FadeIn, DragKind::FadeOut]),
-                );
+                handles.extend(fade_handles.iter().map(|(h, kind)| (h, *kind)));
                 for (response, kind) in handles {
                     // Measured from the press, not from where the drag threshold was crossed.
                     if response.drag_started()
@@ -1528,7 +1529,7 @@ impl FrameworkApp {
                         });
                     }
                 }
-                let on_fade = fade_handles.iter().any(|h| h.hovered() || h.dragged());
+                let on_fade = fade_handles.iter().any(|(h, _)| h.hovered() || h.dragged());
                 if on_fade || left.hovered() || right.hovered() || left.dragged() || right.dragged()
                 {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
@@ -1656,15 +1657,18 @@ impl FrameworkApp {
                 let t = clip.end() + dx;
                 project.trim_end(clip.id, t + snap(&[t]), min).map(|_| ())
             }
+            // A fade stops at the other one, which keeps its fitted length.
             DragKind::FadeIn => {
-                let end = clip.start + clip.fades().0 + dx;
-                let t = (end + snap(&[end]) - clip.start).min(clip.duration);
-                project.set_fades(&[clip.id], Some(t), None)
+                let (fade_in, fade_out) = clip.fades();
+                let end = clip.start + fade_in + dx;
+                let t = (end + snap(&[end]) - clip.start).min(clip.duration - fade_out);
+                project.set_fades(&[clip.id], Some(t), Some(fade_out))
             }
             DragKind::FadeOut => {
-                let start = clip.end() - clip.fades().1 + dx;
-                let t = (clip.end() - start - snap(&[start])).min(clip.duration);
-                project.set_fades(&[clip.id], None, Some(t))
+                let (fade_in, fade_out) = clip.fades();
+                let start = clip.end() - fade_out + dx;
+                let t = (clip.end() - start - snap(&[start])).min(clip.duration - fade_in);
+                project.set_fades(&[clip.id], Some(fade_in), Some(t))
             }
         };
         if result.is_ok() && project != self.state.project {
@@ -1825,7 +1829,8 @@ impl FrameworkApp {
                 }
                 painter.rect_filled(r, 4.0, fill);
                 let selected = self.state.selected_clips.contains(&clip.id);
-                paint_fades(&painter, r, clip, self.state.zoom, selected);
+                let span = self.clip_span(rect, clip);
+                paint_fades(&painter, r, span, clip, self.state.zoom, selected);
                 if selected || linked.contains(&clip.id) {
                     let width = if selected { 2.0 } else { 1.0 };
                     painter.rect_stroke(
@@ -2184,25 +2189,31 @@ enum DragKind {
     FadeOut,
 }
 
-/// Hit areas of the fade in and fade out handles at the top of a clip, or
-/// `None` when the clip is too narrow for them. Each sits where its fade ends,
-/// kept clear of the trim edges.
-fn fade_handle_rects(r: Rect, (fade_in, fade_out): (Time, Time), zoom: f32) -> Option<[Rect; 2]> {
-    if r.width() <= 3.0 * EDGE_PX + 2.0 * FADE_HANDLE_PX {
-        return None;
+/// Hit areas of the fade in and fade out handles of a clip drawn at `r`
+/// whose full extent is `span` (screen x of its start and end). Each handle
+/// sits next to where its fade ends, clear of the trim edges: the fade in
+/// handle on the left of that point and the fade out handle on the right, so
+/// they never overlap. A handle is `None` when the clip is too narrow or the
+/// handle is scrolled out of view.
+fn fade_handle_rects(
+    r: Rect,
+    (x0, x1): (f32, f32),
+    (fade_in, fade_out): (Time, Time),
+    zoom: f32,
+) -> [Option<Rect>; 2] {
+    if x1 - x0 <= 3.0 * EDGE_PX + 2.0 * FADE_HANDLE_PX {
+        return [None, None];
     }
-    let (lo, hi) = (
-        r.left() + EDGE_PX + FADE_HANDLE_PX / 2.0,
-        r.right() - EDGE_PX - FADE_HANDLE_PX / 2.0,
-    );
+    let (lo, hi) = (x0 + EDGE_PX + FADE_HANDLE_PX, x1 - EDGE_PX - FADE_HANDLE_PX);
     let px = |t: Time| t.as_seconds() as f32 * zoom;
-    let at = |x: f32| {
-        Rect::from_center_size(
-            Pos2::new(x.clamp(lo, hi), r.top() + FADE_HANDLE_PX / 2.0 + 1.0),
-            Vec2::splat(FADE_HANDLE_PX),
-        )
+    let at = |left: f32| {
+        let h = Rect::from_min_size(Pos2::new(left, r.top() + 1.0), Vec2::splat(FADE_HANDLE_PX));
+        (h.left() >= r.left() && h.right() <= r.right()).then_some(h)
     };
-    Some([at(r.left() + px(fade_in)), at(r.right() - px(fade_out))])
+    [
+        at((x0 + px(fade_in)).clamp(lo, hi) - FADE_HANDLE_PX),
+        at((x1 - px(fade_out)).clamp(lo, hi)),
+    ]
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2326,34 +2337,37 @@ fn menu_item(ui: &mut egui::Ui, label: &str, shortcut: String) -> bool {
 fn paint_fades(
     painter: &egui::Painter,
     r: Rect,
+    span: (f32, f32),
     clip: &framework_core::Clip,
     zoom: f32,
     selected: bool,
 ) {
     let fades = clip.fades();
-    for (t, edge, dir) in [(fades.0, r.left(), 1.0), (fades.1, r.right(), -1.0)] {
+    let ramps = painter.with_clip_rect(r.intersect(painter.clip_rect()));
+    for (t, edge, dir) in [(fades.0, span.0, 1.0), (fades.1, span.1, -1.0)] {
         if t.is_zero() {
             continue;
         }
-        let inner = edge + dir * (t.as_seconds() as f32 * zoom).min(r.width());
+        let inner = edge + dir * t.as_seconds() as f32 * zoom;
         let (top, bottom) = (Pos2::new(inner, r.top()), Pos2::new(edge, r.bottom()));
-        painter.add(egui::Shape::convex_polygon(
+        ramps.add(egui::Shape::convex_polygon(
             vec![Pos2::new(edge, r.top()), top, bottom],
             Color32::from_black_alpha(110),
             Stroke::NONE,
         ));
-        painter.line_segment([bottom, top], Stroke::new(1.0, Color32::WHITE));
+        ramps.line_segment([bottom, top], Stroke::new(1.0, Color32::WHITE));
     }
-    if let Some(handles) = fade_handle_rects(r, fades, zoom) {
-        for (h, t) in handles.iter().zip([fades.0, fades.1]) {
-            if selected || !t.is_zero() {
-                painter.circle(
-                    h.center(),
-                    3.5,
-                    Color32::WHITE,
-                    Stroke::new(1.0, Color32::BLACK),
-                );
-            }
+    let handles = fade_handle_rects(r, span, fades, zoom);
+    for (h, t) in handles.iter().zip([fades.0, fades.1]) {
+        if let Some(h) = h
+            && (selected || !t.is_zero())
+        {
+            painter.circle(
+                h.center(),
+                3.5,
+                Color32::WHITE,
+                Stroke::new(1.0, Color32::BLACK),
+            );
         }
     }
 }
@@ -3411,8 +3425,13 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         let id = image_clip(&app);
         let r = rect_of(&app, id);
-        let [fade_in, fade_out] =
-            fade_handle_rects(r, (Time::ZERO, Time::ZERO), app.state.zoom).unwrap();
+        let span = (r.left(), r.right());
+        let zoom = app.state.zoom;
+        let [Some(fade_in), Some(fade_out)] =
+            fade_handle_rects(r, span, (Time::ZERO, Time::ZERO), zoom)
+        else {
+            panic!("no fade handles");
+        };
         // 40 px at 80 px per second is a 0.5 s fade, measured from the press.
         drag(
             &mut app,
@@ -3433,6 +3452,23 @@ mod tests {
         let clip = app.state.project.clip(id).unwrap();
         assert!(near(clip.fade_out, 1.0), "{:?}", clip.fade_out);
         assert!(near(clip.fade_in, 0.5));
+        // Lengthening one fade stops at the other, even after both were fitted down.
+        let duration = clip.duration;
+        app.state
+            .project
+            .set_fades(&[id], Some(duration), Some(duration))
+            .unwrap();
+        frame(&mut app, &ctx, vec![]);
+        let r = rect_of(&app, id);
+        let fades = app.state.project.clip(id).unwrap().fades();
+        let [Some(h), _] = fade_handle_rects(r, (r.left(), r.right()), fades, zoom) else {
+            panic!("no fade handle");
+        };
+        drag(&mut app, &ctx, h.center(), h.center() + vec2(40.0, 0.0));
+        let clip = app.state.project.clip(id).unwrap();
+        assert_eq!(clip.fade_in + clip.fade_out, duration);
+        assert_eq!((clip.fade_in, clip.fade_out), fades);
+        assert!(app.state.undo());
         assert!(app.state.undo());
         assert!(app.state.project.clip(id).unwrap().fade_out.is_zero());
         // Commands from the clip menu.
@@ -3449,15 +3485,23 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         app.timeline_command(TimelineCommand::RemoveFades);
         assert!(!app.state.project.clip(id).unwrap().has_fades());
-        // Too narrow for handles.
-        assert!(
-            fade_handle_rects(
-                Rect::from_min_size(r.min, vec2(20.0, 40.0)),
-                (Time::ZERO, Time::ZERO),
-                80.0
-            )
-            .is_none()
+        // Too narrow for handles, and none for an edge scrolled out of view.
+        let narrow = Rect::from_min_size(r.min, vec2(20.0, 40.0));
+        let no_fades = (Time::ZERO, Time::ZERO);
+        let narrow_span = (r.left(), r.left() + 20.0);
+        assert_eq!(
+            fade_handle_rects(narrow, narrow_span, no_fades, 80.0),
+            [None, None]
         );
+        let scrolled = (r.left() - 400.0, r.right());
+        let [hidden, shown] = fade_handle_rects(r, scrolled, no_fades, 80.0);
+        assert!(hidden.is_none() && shown.is_some());
+        // Where the fades meet, the handles sit side by side.
+        let half = Time::from_seconds(f64::from(r.width()) / 160.0);
+        let [Some(a), Some(b)] = fade_handle_rects(r, span, (half, half), 80.0) else {
+            panic!("no fade handles");
+        };
+        assert!(a.right() <= b.left() && (a.right() - r.center().x).abs() < 1.0);
     }
 
     #[test]
