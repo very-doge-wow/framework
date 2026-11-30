@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   version:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: write
     outputs:
@@ -46,7 +46,7 @@ jobs:
   sources:
     needs: version
     if: needs.version.outputs.version != ''
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     env:
       VCPKG_ROOT: ${{ github.workspace }}/../vcpkg
       VERSION: ${{ needs.version.outputs.version }}
@@ -63,7 +63,7 @@ jobs:
   release:
     needs: [version, build, sources]
     if: needs.version.outputs.version != ''
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: write
     steps:
