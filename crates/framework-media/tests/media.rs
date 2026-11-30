@@ -148,7 +148,7 @@ fn audio_reader_mixes_and_seeks() {
     let f = fixtures();
     let mut r = AudioReader::open(&f.wav, 48_000).unwrap();
     let mut buf = vec![0.0f32; 2048];
-    r.mix_into(0, &mut buf, 1.0).unwrap();
+    r.mix_into(0, &mut buf, |_| 1.0).unwrap();
     let peak = buf.iter().fold(0.0f32, |m, s| m.max(s.abs()));
     assert!((0.4..0.6).contains(&peak), "{peak}");
     // Mono is duplicated to both channels.
@@ -156,25 +156,25 @@ fn audio_reader_mixes_and_seeks() {
 
     // Gain scales, and mixing adds on top of existing content.
     let mut half = vec![0.0f32; 2048];
-    r.mix_into(1024, &mut half, 0.5).unwrap();
+    r.mix_into(1024, &mut half, |_| 0.5).unwrap();
     let peak_half = half.iter().fold(0.0f32, |m, s| m.max(s.abs()));
     assert!((0.2..0.3).contains(&peak_half), "{peak_half}");
 
     // Far ahead (seek), backwards (seek) and past the end (left untouched).
     let mut buf = vec![0.0f32; 512];
-    r.mix_into(48_000 * 2, &mut buf, 1.0).unwrap();
+    r.mix_into(48_000 * 2, &mut buf, |_| 1.0).unwrap();
     assert!(buf.iter().any(|s| *s != 0.0));
     let mut buf = vec![0.0f32; 512];
-    r.mix_into(100, &mut buf, 1.0).unwrap();
+    r.mix_into(100, &mut buf, |_| 1.0).unwrap();
     assert!(buf.iter().any(|s| *s != 0.0));
     let mut buf = vec![0.25f32; 512];
-    r.mix_into(48_000 * 10, &mut buf, 1.0).unwrap();
+    r.mix_into(48_000 * 10, &mut buf, |_| 1.0).unwrap();
     assert!(buf.iter().all(|s| *s == 0.25));
 
     // First request far into the file.
     let mut r = AudioReader::open(&f.long_video, 48_000).unwrap();
     let mut buf = vec![0.0f32; 512];
-    r.mix_into(48_000 * 4, &mut buf, 1.0).unwrap();
+    r.mix_into(48_000 * 4, &mut buf, |_| 1.0).unwrap();
     assert!(buf.iter().any(|s| *s != 0.0));
 
     assert!(matches!(
@@ -272,7 +272,7 @@ fn export_layered_project() {
     // Audio is present throughout (wav lasts 3 s).
     let mut a = AudioReader::open(&out, 48_000).unwrap();
     let mut buf = vec![0.0f32; 4096];
-    a.mix_into(48_000 * 2, &mut buf, 1.0).unwrap();
+    a.mix_into(48_000 * 2, &mut buf, |_| 1.0).unwrap();
     assert!(buf.iter().any(|s| s.abs() > 0.1));
 }
 

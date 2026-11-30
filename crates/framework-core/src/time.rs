@@ -54,6 +54,10 @@ impl Time {
     pub const FLICKS_PER_SECOND: i64 = 705_600_000;
     pub const ZERO: Time = Time(0);
 
+    pub fn is_zero(&self) -> bool {
+        self.0 == 0
+    }
+
     pub const fn from_flicks(flicks: i64) -> Self {
         Self(flicks)
     }
