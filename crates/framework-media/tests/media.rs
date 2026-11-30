@@ -505,3 +505,122 @@ fn fading_video_scales_its_opacity() {
         assert!((a - b * gain).abs() <= 2.0, "{a} vs {b} * {gain}");
     }
 }
+
+/// Red then blue full-frame pictures on one lane, cut at the returned time.
+fn two_colours(kind: framework_core::TransitionKind) -> (Project, Time) {
+    let f = fixtures();
+    let (red, blue) = (f.dir.join("red.png"), f.dir.join("blue.png"));
+    synthetic::write_test_png(&red, (16, 8), [200, 0, 0]).unwrap();
+    synthetic::write_test_png(&blue, (16, 8), [0, 0, 200]).unwrap();
+    let mut p = Project::new("transition");
+    let (red, blue) = (asset(&mut p, &red), asset(&mut p, &blue));
+    let v1 = p.default_track_for(MediaKind::Video);
+    p.append_media(v1, red).unwrap();
+    let b = p.append_media(v1, blue).unwrap();
+    p.set_transitions(&[b], Some(framework_core::Transition::new(kind)))
+        .unwrap();
+    let cut = p.clip(b).unwrap().start;
+    (p, cut)
+}
+
+fn pixel(p: &Project, t: Time, x: usize) -> [u8; 3] {
+    let frame = PreviewRenderer::new(16, 8).render(p, t).unwrap();
+    let i = (4 * 16 + x) * 4;
+    [frame.pixels[i], frame.pixels[i + 1], frame.pixels[i + 2]]
+}
+
+fn near(a: [u8; 3], b: [u8; 3]) -> bool {
+    a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 3)
+}
+
+#[test]
+fn transitions_blend_the_two_clips() {
+    use framework_core::{Direction, TransitionKind as K};
+    let s = Time::from_seconds;
+    let (p, cut) = two_colours(K::Dissolve);
+    assert!(near(pixel(&p, cut - s(0.6), 8), [200, 0, 0]));
+    assert!(
+        near(pixel(&p, cut, 8), [100, 0, 100]),
+        "{:?}",
+        pixel(&p, cut, 8)
+    );
+    assert!(near(pixel(&p, cut + s(0.25), 8), [50, 0, 150]));
+    assert!(near(pixel(&p, cut + s(0.6), 8), [0, 0, 200]));
+
+    let (p, cut) = two_colours(K::Dip { colour: [0, 0, 0] });
+    assert!(near(pixel(&p, cut - s(0.25), 8), [100, 0, 0]));
+    assert!(near(pixel(&p, cut, 8), [0, 0, 0]));
+    assert!(near(pixel(&p, cut + s(0.25), 8), [0, 0, 100]));
+
+    let wipe = K::Wipe {
+        direction: Direction::Left,
+        softness: 0.0,
+    };
+    let push = K::Push {
+        direction: Direction::Left,
+    };
+    let slide = K::Slide {
+        direction: Direction::Left,
+    };
+    // Halfway, the incoming picture covers the right half.
+    for kind in [wipe, push, slide] {
+        let (p, cut) = two_colours(kind);
+        assert!(near(pixel(&p, cut, 2), [200, 0, 0]), "{kind:?}");
+        assert!(near(pixel(&p, cut, 13), [0, 0, 200]), "{kind:?}");
+    }
+    let (p, cut) = two_colours(K::Wipe {
+        direction: Direction::Down,
+        softness: 0.5,
+    });
+    assert!(near(pixel(&p, cut + s(0.49), 8), [0, 0, 200]));
+
+    // Halfway, every shape covers the centre but not the corners.
+    for shape in framework_core::Shape::ALL {
+        let (p, cut) = two_colours(K::Shape {
+            shape,
+            softness: 0.0,
+        });
+        assert!(near(pixel(&p, cut, 8), [0, 0, 200]), "{shape:?}");
+        let corner = PreviewRenderer::new(16, 8).render(&p, cut).unwrap().pixels[..3].to_vec();
+        assert_eq!(corner, [200, 0, 0], "{shape:?}");
+    }
+    let (p, cut) = two_colours(K::Shape {
+        shape: framework_core::Shape::Circle,
+        softness: 0.3,
+    });
+    assert!(near(pixel(&p, cut + s(0.49), 0), [0, 0, 200]));
+    let (p, cut) = two_colours(K::Zoom);
+    assert!(near(pixel(&p, cut, 8), [100, 0, 100]));
+}
+
+#[test]
+fn audio_transitions_crossfade_with_equal_power() {
+    let f = fixtures();
+    let mut p = Project::new("crossfade");
+    let wav = asset(&mut p, &f.wav);
+    let a1 = p.default_track_for(MediaKind::Audio);
+    let id = p.append_media(a1, wav).unwrap();
+    let cut = Time::from_seconds(1.5);
+    let b = p.split_clips(&[id], cut)[0];
+    let rms = |p: &Project, t: Time| {
+        let mut buf = vec![0.0f32; 480 * 2];
+        AudioMixer::new(48_000)
+            .mix(p, t.to_samples(48_000), &mut buf)
+            .unwrap();
+        (buf.iter().map(|s| s * s).sum::<f32>() / buf.len() as f32).sqrt()
+    };
+    let plain = p.clone();
+    p.set_transitions(
+        &[b],
+        Some(framework_core::Transition::new(
+            framework_core::TransitionKind::Dissolve,
+        )),
+    )
+    .unwrap();
+    // Both halves play the same continuous signal, so at the cut the
+    // equal-power gains add up to √2.
+    let ratio = rms(&p, cut) / rms(&plain, cut);
+    assert!((ratio - std::f32::consts::SQRT_2).abs() < 0.05, "{ratio}");
+    let before = Time::from_seconds(0.8);
+    assert!((rms(&p, before) / rms(&plain, before) - 1.0).abs() < 0.01);
+}

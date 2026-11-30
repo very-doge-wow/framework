@@ -8,6 +8,7 @@ pub mod package;
 pub mod profile;
 pub mod project;
 pub mod time;
+pub mod transition;
 
 pub use package::{PROJECT_EXTENSION, PROJECT_MIME, SaveMode};
 pub use profile::{AudioCodec, AudioSettings, Container, ExportProfile, VideoCodec, VideoSettings};
@@ -17,3 +18,4 @@ pub use project::{
     VideoStreamInfo,
 };
 pub use time::{Rational, Time};
+pub use transition::{Cut, Direction, Shape, Transition, TransitionKind, crossfade_gains};

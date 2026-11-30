@@ -5,11 +5,12 @@ use uuid::Uuid;
 
 /// Current on-disk project format version. Bump when the schema changes in a
 /// way that older readers cannot handle and add a migration in [`Project::from_json`].
-pub const PROJECT_FORMAT_VERSION: u32 = 4;
+pub const PROJECT_FORMAT_VERSION: u32 = 5;
 /// Version 3 added clip transforms; projects without them are still written as 2.
 const TRANSFORM_FORMAT_VERSION: u32 = 3;
 /// First format version with clip fades.
 const FADE_FORMAT_VERSION: u32 = 4;
+const TRANSITION_FORMAT_VERSION: u32 = 5;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProjectError {
@@ -259,6 +260,10 @@ pub struct Clip {
     /// Length of the fade down to transparent and silent at the clip's end.
     #[serde(default, skip_serializing_if = "Time::is_zero")]
     pub fade_out: Time,
+    /// Transition from the previous clip on the lane, centred on the cut where
+    /// this clip starts. Ignored while the clips do not touch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition_in: Option<crate::transition::Transition>,
 }
 
 impl Clip {
@@ -274,6 +279,7 @@ impl Clip {
             transform: Transform::IDENTITY,
             fade_in: Time::ZERO,
             fade_out: Time::ZERO,
+            transition_in: None,
         }
     }
 
@@ -512,7 +518,9 @@ impl Project {
     pub fn to_json(&self) -> Result<String, ProjectError> {
         let clips = || self.tracks.iter().flat_map(|t| &t.clips);
         let mut value = serde_json::to_value(self)?;
-        value["format_version"] = if clips().any(Clip::has_fades) {
+        value["format_version"] = if clips().any(|c| c.transition_in.is_some()) {
+            TRANSITION_FORMAT_VERSION
+        } else if clips().any(Clip::has_fades) {
             FADE_FORMAT_VERSION
         } else if clips().any(|c| !c.transform.is_identity()) {
             TRANSFORM_FORMAT_VERSION
@@ -709,6 +717,33 @@ mod tests {
         assert_eq!(version(&p), 3);
         assert!(Project::from_json(&p.to_json().unwrap()).is_ok());
         p.tracks[t].clips[c].fade_out = Time::from_seconds(0.5);
+        assert_eq!(version(&p), 4);
+        let next = p
+            .add_clip(
+                v1,
+                Clip::new(
+                    m,
+                    Time::from_seconds(1.0),
+                    Time::ZERO,
+                    Time::from_seconds(1.0),
+                ),
+            )
+            .unwrap();
+        p.set_transitions(
+            &[next],
+            Some(crate::Transition::new(crate::TransitionKind::Dissolve)),
+        )
+        .unwrap();
+        assert_eq!(version(&p), 5);
+        assert_eq!(
+            Project::from_json(&p.to_json().unwrap())
+                .unwrap()
+                .clip(next)
+                .unwrap()
+                .transition_in,
+            p.clip(next).unwrap().transition_in
+        );
+        p.set_transitions(&[next], None).unwrap();
         assert_eq!(version(&p), 4);
         assert_eq!(Project::from_json(&p.to_json().unwrap()).unwrap(), p);
     }
