@@ -160,13 +160,15 @@ pub enum TransitionKind {
     Push { direction: Direction },
     /// The incoming picture slides in over the outgoing one.
     Slide { direction: Direction },
+    /// The outgoing picture slides out, revealing the incoming one.
+    SlideOut { direction: Direction },
     /// The outgoing picture zooms in while the incoming one settles from a zoom.
     Zoom,
 }
 
 impl TransitionKind {
     /// Every type with its default parameters, in menu order.
-    pub const PRESETS: [TransitionKind; 8] = [
+    pub const PRESETS: [TransitionKind; 9] = [
         Self::Dissolve,
         Self::Dip { colour: [0, 0, 0] },
         Self::Dip {
@@ -184,6 +186,9 @@ impl TransitionKind {
             direction: Direction::Left,
         },
         Self::Slide {
+            direction: Direction::Left,
+        },
+        Self::SlideOut {
             direction: Direction::Left,
         },
         Self::Zoom,
@@ -209,16 +214,18 @@ impl TransitionKind {
                 Shape::Heart => "Heart wipe",
             },
             Self::Push { .. } => "Push",
-            Self::Slide { .. } => "Slide",
+            Self::Slide { .. } => "Slide in",
+            Self::SlideOut { .. } => "Slide out",
             Self::Zoom => "Zoom",
         }
     }
 
     pub fn direction(&self) -> Option<Direction> {
         match self {
-            Self::Wipe { direction, .. } | Self::Push { direction } | Self::Slide { direction } => {
-                Some(*direction)
-            }
+            Self::Wipe { direction, .. }
+            | Self::Push { direction }
+            | Self::Slide { direction }
+            | Self::SlideOut { direction } => Some(*direction),
             _ => None,
         }
     }
@@ -413,7 +420,8 @@ mod tests {
                 "Wipe",
                 "Circle wipe",
                 "Push",
-                "Slide",
+                "Slide in",
+                "Slide out",
                 "Zoom"
             ]
         );

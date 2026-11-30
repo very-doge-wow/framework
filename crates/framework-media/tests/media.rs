@@ -562,8 +562,11 @@ fn transitions_blend_the_two_clips() {
     let slide = K::Slide {
         direction: Direction::Left,
     };
+    let slide_out = K::SlideOut {
+        direction: Direction::Left,
+    };
     // Halfway, the incoming picture covers the right half.
-    for kind in [wipe, push, slide] {
+    for kind in [wipe, push, slide, slide_out] {
         let (p, cut) = two_colours(kind);
         assert!(near(pixel(&p, cut, 2), [200, 0, 0]), "{kind:?}");
         assert!(near(pixel(&p, cut, 13), [0, 0, 200]), "{kind:?}");

@@ -1080,7 +1080,8 @@ impl FrameworkApp {
                                 Some(d),
                                 K::Wipe { direction, .. }
                                 | K::Push { direction }
-                                | K::Slide { direction },
+                                | K::Slide { direction }
+                                | K::SlideOut { direction },
                             ) = (next.kind.direction(), &mut kind)
                             {
                                 *direction = d;
@@ -1154,7 +1155,9 @@ impl FrameworkApp {
                                 ui.end_row();
                                 softness_row(ui, softness);
                             }
-                            K::Push { direction } | K::Slide { direction } => {
+                            K::Push { direction }
+                            | K::Slide { direction }
+                            | K::SlideOut { direction } => {
                                 direction_row(ui, direction);
                             }
                             K::Dissolve | K::Zoom => {}
@@ -1182,8 +1185,8 @@ impl FrameworkApp {
         }
     }
 
-    /// Where each active transition of `track` is drawn: across its cut, over
-    /// the lower part of the clips so their own handles stay reachable.
+    /// Where each active transition of `track` is drawn: across its cut, as a
+    /// strip along the bottom of the clips so their names and handles stay visible.
     fn transition_rects(
         &self,
         rect: Rect,
@@ -1191,7 +1194,8 @@ impl FrameworkApp {
         track: &framework_core::Track,
     ) -> Vec<(ClipId, Rect, Time)> {
         let origin = rect.left() + HEADER_WIDTH;
-        let top = (lane.top() + 3.0 + (TRACK_HEIGHT - 8.0) * 0.5).max(rect.top() + RULER_HEIGHT);
+        let top =
+            (lane.top() + TRACK_HEIGHT - 5.0 - TRANSITION_STRIP).max(rect.top() + RULER_HEIGHT);
         let bottom = (lane.top() + TRACK_HEIGHT - 5.0).min(rect.bottom());
         track
             .cuts()
@@ -2170,7 +2174,7 @@ impl FrameworkApp {
                         Pos2::new(cut_x, r.center().y),
                         Align2::CENTER_CENTER,
                         label,
-                        FontId::proportional(10.0),
+                        FontId::proportional(9.0),
                         Color32::WHITE,
                     );
                 }
@@ -2608,8 +2612,11 @@ pub enum TimelineCommand {
     RemoveTransitions,
 }
 
+/// Height of a transition's strip at the bottom of a lane.
+const TRANSITION_STRIP: f32 = 13.0;
+
 /// Transition types offered in the inspector, with their default parameters.
-const TRANSITION_TYPES: [(&str, framework_core::TransitionKind); 7] = {
+const TRANSITION_TYPES: [(&str, framework_core::TransitionKind); 8] = {
     use framework_core::{Direction, Shape, TransitionKind as K};
     [
         ("Cross dissolve", K::Dissolve),
@@ -2635,8 +2642,14 @@ const TRANSITION_TYPES: [(&str, framework_core::TransitionKind); 7] = {
             },
         ),
         (
-            "Slide",
+            "Slide in",
             K::Slide {
+                direction: Direction::Left,
+            },
+        ),
+        (
+            "Slide out",
+            K::SlideOut {
                 direction: Direction::Left,
             },
         ),
@@ -2654,11 +2667,12 @@ fn transition_type(kind: &framework_core::TransitionKind) -> usize {
         K::Shape { .. } => 3,
         K::Push { .. } => 4,
         K::Slide { .. } => 5,
-        K::Zoom => 6,
+        K::SlideOut { .. } => 6,
+        K::Zoom => 7,
     }
 }
 
-/// "Add transition" submenu: every preset, plus each shape wipe.
+/// "Add transition" submenu: every preset.
 fn transition_presets_menu(ui: &mut egui::Ui, commands: &mut Vec<TimelineCommand>) {
     for (i, kind) in framework_core::TransitionKind::PRESETS.iter().enumerate() {
         if ui.button(kind.label()).clicked() {

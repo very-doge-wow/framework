@@ -199,16 +199,28 @@ impl Compositor {
                 self.draw_clip(project, clip, t, Target::Canvas, transform)?;
                 fill(&mut self.canvas, colour, amount);
             }
-            TransitionKind::Push { direction } | TransitionKind::Slide { direction } => {
+            TransitionKind::Push { direction }
+            | TransitionKind::Slide { direction }
+            | TransitionKind::SlideOut { direction } => {
                 let (vx, vy) = direction.vector();
-                if matches!(cut.transition.kind, TransitionKind::Push { .. }) {
+                let kind = cut.transition.kind;
+                let slide_out = matches!(kind, TransitionKind::SlideOut { .. });
+                if !matches!(kind, TransitionKind::Slide { .. }) {
                     a.x += vx * p;
                     a.y += vy * p;
                 }
-                b.x -= vx * (1.0 - p);
-                b.y -= vy * (1.0 - p);
-                self.draw_clip(project, from, t, Target::Canvas, a)?;
-                self.draw_clip(project, to, t, Target::Canvas, b)?;
+                if !slide_out {
+                    b.x -= vx * (1.0 - p);
+                    b.y -= vy * (1.0 - p);
+                }
+                // The moving picture is drawn on top.
+                if slide_out {
+                    self.draw_clip(project, to, t, Target::Canvas, b)?;
+                    self.draw_clip(project, from, t, Target::Canvas, a)?;
+                } else {
+                    self.draw_clip(project, from, t, Target::Canvas, a)?;
+                    self.draw_clip(project, to, t, Target::Canvas, b)?;
+                }
             }
         }
         Ok(())
