@@ -10,11 +10,6 @@
   },
   "packageRules": [
     {
-      "description": "config:recommended types updates as chore/fix; commitlint only allows Angular types.",
-      "matchPackageNames": ["*"],
-      "semanticCommitType": "build"
-    },
-    {
       "matchManagers": ["github-actions"],
       "semanticCommitType": "ci"
     },
