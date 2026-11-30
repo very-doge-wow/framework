@@ -376,7 +376,14 @@ fn render(
             return Err(MediaError::Cancelled);
         }
         let t = Time::from_frames(index, fps);
-        let pixels = compositor.render(project, t, |c| c.end() > t)?;
+        // A clip leaving through a transition is still drawn until the transition ends.
+        let pixels = compositor.render(project, t, |c| {
+            c.end() > t
+                || project
+                    .tracks
+                    .iter()
+                    .any(|tr| tr.cuts().any(|cut| cut.outgoing.id == c.id && cut.end > t))
+        })?;
         let stride = rgba.stride(0);
         let row = width as usize * 4;
         for (y, src) in pixels.chunks_exact(row).enumerate() {
