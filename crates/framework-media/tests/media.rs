@@ -1,6 +1,6 @@
 use framework_core::{Clip, ExportProfile, MediaAsset, MediaKind, Project, Time, TrackKind};
 use framework_media::{
-    AudioReader, ExportProgress, MediaError, PreviewRenderer, VideoReader, export,
+    AudioMixer, AudioReader, ExportProgress, MediaError, PreviewRenderer, VideoReader, export,
     ffmpeg_version_info, probe, synthetic,
 };
 use std::path::{Path, PathBuf};
@@ -148,7 +148,7 @@ fn audio_reader_mixes_and_seeks() {
     let f = fixtures();
     let mut r = AudioReader::open(&f.wav, 48_000).unwrap();
     let mut buf = vec![0.0f32; 2048];
-    r.mix_into(0, &mut buf, 1.0).unwrap();
+    r.mix_into(0, &mut buf, |_| 1.0).unwrap();
     let peak = buf.iter().fold(0.0f32, |m, s| m.max(s.abs()));
     assert!((0.4..0.6).contains(&peak), "{peak}");
     // Mono is duplicated to both channels.
@@ -156,25 +156,25 @@ fn audio_reader_mixes_and_seeks() {
 
     // Gain scales, and mixing adds on top of existing content.
     let mut half = vec![0.0f32; 2048];
-    r.mix_into(1024, &mut half, 0.5).unwrap();
+    r.mix_into(1024, &mut half, |_| 0.5).unwrap();
     let peak_half = half.iter().fold(0.0f32, |m, s| m.max(s.abs()));
     assert!((0.2..0.3).contains(&peak_half), "{peak_half}");
 
     // Far ahead (seek), backwards (seek) and past the end (left untouched).
     let mut buf = vec![0.0f32; 512];
-    r.mix_into(48_000 * 2, &mut buf, 1.0).unwrap();
+    r.mix_into(48_000 * 2, &mut buf, |_| 1.0).unwrap();
     assert!(buf.iter().any(|s| *s != 0.0));
     let mut buf = vec![0.0f32; 512];
-    r.mix_into(100, &mut buf, 1.0).unwrap();
+    r.mix_into(100, &mut buf, |_| 1.0).unwrap();
     assert!(buf.iter().any(|s| *s != 0.0));
     let mut buf = vec![0.25f32; 512];
-    r.mix_into(48_000 * 10, &mut buf, 1.0).unwrap();
+    r.mix_into(48_000 * 10, &mut buf, |_| 1.0).unwrap();
     assert!(buf.iter().all(|s| *s == 0.25));
 
     // First request far into the file.
     let mut r = AudioReader::open(&f.long_video, 48_000).unwrap();
     let mut buf = vec![0.0f32; 512];
-    r.mix_into(48_000 * 4, &mut buf, 1.0).unwrap();
+    r.mix_into(48_000 * 4, &mut buf, |_| 1.0).unwrap();
     assert!(buf.iter().any(|s| *s != 0.0));
 
     assert!(matches!(
@@ -233,6 +233,29 @@ fn layered_project() -> Project {
 }
 
 #[test]
+fn fades_scale_mixed_audio() {
+    let mut p = layered_project();
+    let peak = |p: &Project| {
+        let mut buf = vec![0.0f32; 960 * 2];
+        AudioMixer::new(48_000).mix(p, 24_000, &mut buf).unwrap();
+        buf.iter().fold(0.0f32, |m, s| m.max(s.abs()))
+    };
+    let full = peak(&p);
+    assert!(full > 0.1, "{full}");
+    let ids: Vec<_> = p
+        .tracks
+        .iter()
+        .flat_map(|t| &t.clips)
+        .map(|c| c.id)
+        .collect();
+    p.set_fades(&ids, Some(Time::from_seconds(1.0)), None)
+        .unwrap();
+    // 0.5 s into a 1 s fade in: about half as loud.
+    let faded = peak(&p);
+    assert!((0.4..0.6).contains(&(faded / full)), "{faded} / {full}");
+}
+
+#[test]
 fn export_layered_project() {
     let project = layered_project();
     let out = tmp("layered.mp4");
@@ -272,7 +295,7 @@ fn export_layered_project() {
     // Audio is present throughout (wav lasts 3 s).
     let mut a = AudioReader::open(&out, 48_000).unwrap();
     let mut buf = vec![0.0f32; 4096];
-    a.mix_into(48_000 * 2, &mut buf, 1.0).unwrap();
+    a.mix_into(48_000 * 2, &mut buf, |_| 1.0).unwrap();
     assert!(buf.iter().any(|s| s.abs() > 0.1));
 }
 
@@ -461,4 +484,24 @@ fn transparent_images_show_the_lanes_below() {
     let centre = &img.pixels[(8 * 16 + 8) * 4..(8 * 16 + 8) * 4 + 3];
     assert!(centre.iter().all(|&c| c < 200), "white shows: {centre:?}");
     assert!(centre[1] > 10, "video hidden: {centre:?}");
+}
+
+#[test]
+fn fading_video_scales_its_opacity() {
+    let f = fixtures();
+    let mut p = Project::new("fade");
+    let video = asset(&mut p, &f.long_video);
+    let v1 = p.default_track_for(MediaKind::Video);
+    let id = p.append_media(v1, video).unwrap();
+    let plain = p.clone();
+    p.set_fades(&[id], Some(Time::from_seconds(2.0)), None)
+        .unwrap();
+    let (mut faded, mut full) = (PreviewRenderer::new(16, 16), PreviewRenderer::new(16, 16));
+    let i = (8 * 16 + 8) * 4;
+    for (t, gain) in [(0.0, 0.0), (0.5, 0.25), (1.5, 0.75), (2.5, 1.0)] {
+        let t = Time::from_seconds(t);
+        let a = f64::from(faded.render(&p, t).unwrap().pixels[i]);
+        let b = f64::from(full.render(&plain, t).unwrap().pixels[i]);
+        assert!((a - b * gain).abs() <= 2.0, "{a} vs {b} * {gain}");
+    }
 }

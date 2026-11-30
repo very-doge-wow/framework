@@ -5,9 +5,11 @@ use uuid::Uuid;
 
 /// Current on-disk project format version. Bump when the schema changes in a
 /// way that older readers cannot handle and add a migration in [`Project::from_json`].
-pub const PROJECT_FORMAT_VERSION: u32 = 3;
+pub const PROJECT_FORMAT_VERSION: u32 = 4;
 /// Version 3 added clip transforms; projects without them are still written as 2.
 const TRANSFORM_FORMAT_VERSION: u32 = 3;
+/// First format version with clip fades.
+const FADE_FORMAT_VERSION: u32 = 4;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProjectError {
@@ -251,6 +253,12 @@ pub struct Clip {
     pub audio_detached: bool,
     #[serde(default, skip_serializing_if = "Transform::is_identity")]
     pub transform: Transform,
+    /// Length of the fade up from transparent and silent at the clip's start.
+    #[serde(default, skip_serializing_if = "Time::is_zero")]
+    pub fade_in: Time,
+    /// Length of the fade down to transparent and silent at the clip's end.
+    #[serde(default, skip_serializing_if = "Time::is_zero")]
+    pub fade_out: Time,
 }
 
 impl Clip {
@@ -264,7 +272,40 @@ impl Clip {
             group: None,
             audio_detached: false,
             transform: Transform::IDENTITY,
+            fade_in: Time::ZERO,
+            fade_out: Time::ZERO,
         }
+    }
+
+    /// Fade in and out lengths that fit the clip: each at most its duration,
+    /// and shortened proportionally when together they are longer.
+    pub fn fades(&self) -> (Time, Time) {
+        let d = self.duration.flicks().max(0);
+        let fade_in = self.fade_in.flicks().clamp(0, d);
+        let fade_out = self.fade_out.flicks().clamp(0, d);
+        let sum = i128::from(fade_in) + i128::from(fade_out);
+        if sum <= i128::from(d) {
+            return (Time::from_flicks(fade_in), Time::from_flicks(fade_out));
+        }
+        let fit = |v: i64| Time::from_flicks((i128::from(v) * i128::from(d) / sum) as i64);
+        (fit(fade_in), fit(fade_out))
+    }
+
+    /// Opacity and volume factor from the fades at timeline time `t`, 0 to 1.
+    pub fn fade_gain(&self, t: Time) -> f64 {
+        let (fade_in, fade_out) = self.fades();
+        let mut gain: f64 = 1.0;
+        if !fade_in.is_zero() {
+            gain = gain.min((t - self.start).as_seconds() / fade_in.as_seconds());
+        }
+        if !fade_out.is_zero() {
+            gain = gain.min((self.end() - t).as_seconds() / fade_out.as_seconds());
+        }
+        gain.clamp(0.0, 1.0)
+    }
+
+    pub fn has_fades(&self) -> bool {
+        !self.fade_in.is_zero() || !self.fade_out.is_zero()
     }
 
     pub fn end(&self) -> Time {
@@ -469,13 +510,11 @@ impl Project {
     /// Serialises the project with the oldest format version that can read it,
     /// so older editors refuse files whose features they would drop on save.
     pub fn to_json(&self) -> Result<String, ProjectError> {
-        let transforms = self
-            .tracks
-            .iter()
-            .flat_map(|t| &t.clips)
-            .any(|c| !c.transform.is_identity());
+        let clips = || self.tracks.iter().flat_map(|t| &t.clips);
         let mut value = serde_json::to_value(self)?;
-        value["format_version"] = if transforms {
+        value["format_version"] = if clips().any(Clip::has_fades) {
+            FADE_FORMAT_VERSION
+        } else if clips().any(|c| !c.transform.is_identity()) {
             TRANSFORM_FORMAT_VERSION
         } else {
             2
@@ -506,6 +545,35 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fades_fit_the_clip_and_ramp_linearly() {
+        let s = Time::from_seconds;
+        let mut clip = Clip::new(MediaId::new(), s(10.0), Time::ZERO, s(4.0));
+        assert!(!clip.has_fades());
+        assert_eq!(clip.fade_gain(s(10.0)), 1.0);
+        assert!(!serde_json::to_string(&clip).unwrap().contains("fade"));
+        clip.fade_in = s(1.0);
+        clip.fade_out = s(2.0);
+        assert_eq!(clip.fades(), (s(1.0), s(2.0)));
+        for (t, g) in [
+            (9.0, 0.0),
+            (10.0, 0.0),
+            (10.5, 0.5),
+            (11.0, 1.0),
+            (13.0, 0.5),
+            (14.0, 0.0),
+        ] {
+            assert!((clip.fade_gain(s(t)) - g).abs() < 1e-9, "{t}");
+        }
+        // Too long together: shortened in proportion.
+        clip.fade_in = s(3.0);
+        clip.fade_out = s(3.0);
+        assert_eq!(clip.fades(), (s(2.0), s(2.0)));
+        clip.fade_in = Time::from_flicks(-5);
+        clip.fade_out = Time::ZERO;
+        assert_eq!(clip.fades(), (Time::ZERO, Time::ZERO));
+    }
 
     #[test]
     fn transform_defaults_clamps_and_serializes() {
@@ -640,6 +708,9 @@ mod tests {
         p.tracks[t].clips[c].transform.opacity = 0.5;
         assert_eq!(version(&p), 3);
         assert!(Project::from_json(&p.to_json().unwrap()).is_ok());
+        p.tracks[t].clips[c].fade_out = Time::from_seconds(0.5);
+        assert_eq!(version(&p), 4);
+        assert_eq!(Project::from_json(&p.to_json().unwrap()).unwrap(), p);
     }
 
     #[test]

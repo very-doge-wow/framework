@@ -169,9 +169,15 @@ impl AudioReader {
         }
     }
 
-    /// Adds `gain`-scaled samples starting at source sample `start` into
-    /// `out` (interleaved stereo). Missing samples (past the end) are left untouched.
-    pub fn mix_into(&mut self, start: i64, out: &mut [f32], gain: f32) -> Result<(), MediaError> {
+    /// Adds samples starting at source sample `start` into `out` (interleaved
+    /// stereo), scaled by `gain` of the stereo frame's index in `out`. Missing
+    /// samples (past the end) are left untouched.
+    pub fn mix_into(
+        &mut self,
+        start: i64,
+        out: &mut [f32],
+        gain: impl Fn(usize) -> f32,
+    ) -> Result<(), MediaError> {
         let frames = (out.len() / OUTPUT_CHANNELS) as i64;
         let needs_seek = match self.buffer_start {
             Some(bs) => {
@@ -202,8 +208,8 @@ impl AudioReader {
         }
         let bs = self.buffer_start.unwrap_or(start);
         let lead = ((bs - start).max(0) as usize * OUTPUT_CHANNELS).min(out.len());
-        for (o, s) in out[lead..].iter_mut().zip(self.buffer.iter()) {
-            *o += *s * gain;
+        for (i, (o, s)) in out[lead..].iter_mut().zip(self.buffer.iter()).enumerate() {
+            *o += *s * gain((lead + i) / OUTPUT_CHANNELS);
         }
         Ok(())
     }

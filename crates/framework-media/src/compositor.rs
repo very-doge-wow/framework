@@ -78,7 +78,8 @@ impl Compositor {
             let transform = clip.transform.clamped();
             // Invisible clips still get a box for the preview handles, but their
             // media may be missing without failing the frame.
-            let invisible = transform.opacity <= 0.0;
+            let opacity = transform.opacity * clip.fade_gain(t);
+            let invisible = opacity <= 0.0;
             if invisible && !self.handles {
                 continue;
             }
@@ -123,7 +124,7 @@ impl Compositor {
             if let Some(region) = placement.region() {
                 let (picture, px, py) =
                     fitter.picture_region((frame, src), orientation, size, region)?;
-                placement.draw(&mut self.canvas, picture, (px, py), transform.opacity);
+                placement.draw(&mut self.canvas, picture, (px, py), opacity);
             }
         }
         let drawn: Vec<ClipId> = self.boxes.iter().map(|b| b.clip).collect();

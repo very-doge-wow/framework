@@ -72,6 +72,9 @@ publishes a tagged release.
       relinking missing media, optional proxy generation. — [#5](https://github.com/very-doge-wow/framework/issues/5)
 - [ ] Transitions: cross dissolve, dip to colour, wipes, slide/push, zoom,
       audio crossfade; draggable duration, editable in the inspector. — [#26](https://github.com/very-doge-wow/framework/issues/26)
+  - [x] Clip fade in and fade out: draggable handles on each clip, "Fade
+        in/out to playhead" and "Remove fades"; fades video opacity and audio
+        volume in preview and export.
 - [ ] Audio editing: clip gain, fades, per-lane volume (waveforms reflect the
       gain), mute/solo, level meters.
       — [#6](https://github.com/very-doge-wow/framework/issues/6)

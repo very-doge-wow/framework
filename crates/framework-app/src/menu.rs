@@ -101,6 +101,10 @@ pub fn menus() -> Vec<Menu> {
         item("Trim start to playhead", T(C::TrimStart), plain("Q")),
         item("Trim end to playhead", T(C::TrimEnd), plain("W")),
         Entry::Separator,
+        item("Fade in to playhead", T(C::FadeIn), None),
+        item("Fade out from playhead", T(C::FadeOut), None),
+        item("Remove fades", T(C::RemoveFades), None),
+        Entry::Separator,
         item("Delete", T(C::Delete), plain("Del")),
         item(
             "Delete, keep linked clips",
@@ -126,6 +130,7 @@ pub fn menus() -> Vec<Menu> {
         ),
         Entry::Separator,
         item("Select all", T(C::SelectAll), cmd("A")),
+        item("Select all clips in group", T(C::SelectGroups), None),
     ];
     let timeline = vec![
         item(
@@ -273,6 +278,7 @@ mod tests {
             MenuAction::Export,
             MenuAction::Timeline(TimelineCommand::Undo),
             MenuAction::Timeline(TimelineCommand::RemoveFromGroup),
+            MenuAction::Timeline(TimelineCommand::SelectGroups),
         ] {
             assert!(all.contains(&action), "{action:?}");
         }

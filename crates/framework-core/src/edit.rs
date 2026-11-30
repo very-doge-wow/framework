@@ -140,7 +140,9 @@ impl Project {
             right.source_in = clip.source_time(at);
             right.duration = clip.end() - at;
             right.group = clip.group.map(|g| *groups.entry(g).or_default());
+            right.fade_in = Time::ZERO;
             clip.duration = at - clip.start;
+            clip.fade_out = Time::ZERO;
             created.push(right.id);
             self.tracks[t].clips.insert(c + 1, right);
         }
@@ -199,6 +201,60 @@ impl Project {
             clip.duration -= delta;
         }
         Ok(start + delta)
+    }
+
+    /// Sets the fade in and/or out of exactly these clips; grouped clips are
+    /// left alone, so a video can fade without its audio. Lengths are clamped
+    /// to zero and above; [`Clip::fades`] fits them to each clip.
+    pub fn set_fades(
+        &mut self,
+        ids: &[ClipId],
+        fade_in: Option<Time>,
+        fade_out: Option<Time>,
+    ) -> Result<(), ProjectError> {
+        if ids.is_empty() {
+            return Err(ProjectError::InvalidEdit("no clip selected"));
+        }
+        for id in ids {
+            self.set_clip_fades(*id, fade_in, fade_out)?;
+        }
+        Ok(())
+    }
+
+    /// Like [`Project::set_fades`], for one clip. Setting
+    /// only one fade stops it where the other begins. The other keeps its
+    /// stored length unless the two would overlap, then its fitted one.
+    pub fn set_clip_fades(
+        &mut self,
+        id: ClipId,
+        fade_in: Option<Time>,
+        fade_out: Option<Time>,
+    ) -> Result<(), ProjectError> {
+        let clip = self.clip_mut(id)?;
+        let (fitted_in, fitted_out) = clip.fades();
+        match (fade_in, fade_out) {
+            (Some(t), None) => {
+                clip.fade_in = t.max(Time::ZERO).min(clip.duration - fitted_out);
+                if clip.fade_in + clip.fade_out > clip.duration {
+                    clip.fade_out = fitted_out;
+                }
+            }
+            (None, Some(t)) => {
+                clip.fade_out = t.max(Time::ZERO).min(clip.duration - fitted_in);
+                if clip.fade_in + clip.fade_out > clip.duration {
+                    clip.fade_in = fitted_in;
+                }
+            }
+            (fade_in, fade_out) => {
+                if let Some(t) = fade_in {
+                    clip.fade_in = t.max(Time::ZERO);
+                }
+                if let Some(t) = fade_out {
+                    clip.fade_out = t.max(Time::ZERO);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Moves the right edge of a clip (and of its group, by the same amount)
@@ -533,6 +589,49 @@ mod tests {
         assert_eq!(right.transform.rotation, 30.0);
         assert_eq!(left.transform, right.transform);
         assert!(p.split_clips(&[ClipId::new()], s(1.0)).is_empty());
+    }
+
+    #[test]
+    fn fades_skip_groups_and_follow_splits() {
+        let (mut p, a, b) = project();
+        let video = p.clip(a).unwrap().media;
+        let a1 = p.tracks[1].id;
+        let d = p
+            .add_clip(a1, Clip::new(video, s(0.0), s(0.0), s(4.0)))
+            .unwrap();
+        p.group_clips(&[a, d]).unwrap();
+        assert!(p.set_fades(&[], Some(s(1.0)), None).is_err());
+        assert!(p.set_fades(&[ClipId::new()], None, None).is_err());
+        // Grouped clips keep their own fades.
+        p.set_fades(&[a], Some(s(1.0)), Some(s(-2.0))).unwrap();
+        assert_eq!(
+            (p.clip(a).unwrap().fade_in, p.clip(a).unwrap().fade_out),
+            (s(1.0), s(0.0))
+        );
+        assert!(!p.clip(d).unwrap().has_fades());
+        // A new fade stops at the other one, which otherwise keeps its stored length.
+        p.set_fades(&[d], Some(s(3.0)), Some(s(3.0))).unwrap();
+        p.set_fades(&[d], Some(s(1.0)), None).unwrap();
+        assert_eq!(
+            (p.clip(d).unwrap().fade_in, p.clip(d).unwrap().fade_out),
+            (s(1.0), s(3.0))
+        );
+        p.set_fades(&[d], None, Some(s(9.0))).unwrap();
+        assert_eq!(p.clip(d).unwrap().fade_out, s(3.0));
+        p.set_fades(&[d], Some(s(2.0)), Some(s(1.0))).unwrap();
+        let (t, c) = p.locate(d).unwrap();
+        p.tracks[t].clips[c].duration = s(2.5);
+        p.set_fades(&[d], None, Some(s(0.5))).unwrap();
+        assert_eq!(p.clip(d).unwrap().fade_in, s(2.0));
+        assert_eq!(p.clip(d).unwrap().fades(), (s(2.0), s(0.5)));
+        p.set_fades(&[a], None, Some(s(0.5))).unwrap();
+        assert_eq!(p.clip(b).unwrap().fade_in, Time::ZERO);
+        // A split keeps the fade in on the left piece and the fade out on the right.
+        let right = p.split_clips(&[a], s(2.0))[0];
+        let left = p.clip(a).unwrap();
+        assert_eq!((left.fade_in, left.fade_out), (s(1.0), Time::ZERO));
+        let right = p.clip(right).unwrap();
+        assert_eq!((right.fade_in, right.fade_out), (Time::ZERO, s(0.5)));
     }
 
     #[test]

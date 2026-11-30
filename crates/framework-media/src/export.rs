@@ -272,7 +272,9 @@ impl AudioMixer {
                 let src = clip.source_in.to_samples(self.rate) + (a - cs);
                 let range =
                     (a - s0) as usize * OUTPUT_CHANNELS..(b - s0) as usize * OUTPUT_CHANNELS;
-                reader.mix_into(src, &mut out[range], 1.0)?;
+                let rate = self.rate;
+                let gain = |i: usize| clip.fade_gain(Time::from_samples(a + i as i64, rate)) as f32;
+                reader.mix_into(src, &mut out[range], gain)?;
             }
         }
         let rate = self.rate;
