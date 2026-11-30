@@ -3877,7 +3877,6 @@ mod tests {
 
     #[test]
     fn transition_inspector_types_and_parameters() {
-        use framework_core::TransitionKind as K;
         for (i, (_, kind)) in TRANSITION_TYPES.iter().enumerate() {
             assert_eq!(transition_type(kind), i);
         }
