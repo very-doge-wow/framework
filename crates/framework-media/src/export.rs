@@ -285,8 +285,11 @@ impl AudioMixer {
                 let gain = |i: usize| {
                     let t = Time::from_samples(a + i as i64, rate);
                     // Outside the clip it only plays as part of a transition.
-                    let within = |c: Option<&framework_core::Cut>| c.is_some_and(|c| c.contains(t));
-                    if (t < clip.start && !within(into)) || (t >= clip.end() && !within(out_of)) {
+                    // A transition plays the clip outside its edges only within
+                    // the transition; plain cuts keep the edge samples.
+                    let outside =
+                        |c: Option<&framework_core::Cut>| c.is_some_and(|c| !c.contains(t));
+                    if (t < clip.start && outside(into)) || (t >= clip.end() && outside(out_of)) {
                         return 0.0;
                     }
                     let mut gain = clip.fade_gain(t.max(clip.start).min(clip.end()));
