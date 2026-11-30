@@ -1205,15 +1205,22 @@ impl FrameworkApp {
                                 // copy button needs an emoji font.
                                 ui.label("Colour");
                                 ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 3.0;
                                     let [r, g, b] = *colour;
                                     egui::widgets::color_picker::show_color(
                                         ui,
                                         Color32::from_rgb(r, g, b),
                                         Vec2::splat(16.0),
                                     );
-                                    for (value, prefix) in colour.iter_mut().zip(["R ", "G ", "B "])
+                                    for (value, channel) in
+                                        colour.iter_mut().zip(["Red", "Green", "Blue"])
                                     {
-                                        let r = ui.add(egui::DragValue::new(value).prefix(prefix));
+                                        let r = ui
+                                            .add_sized(
+                                                [34.0, ui.spacing().interact_size.y],
+                                                egui::DragValue::new(value).speed(1.0),
+                                            )
+                                            .on_hover_text(channel);
                                         active |= r.dragged() || r.has_focus();
                                         controls.push(r.rect);
                                     }
