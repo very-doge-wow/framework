@@ -611,6 +611,9 @@ impl FrameworkApp {
             if i.consume_key(egui::Modifiers::COMMAND, egui::Key::I) {
                 self.actions.push(UiAction::Import);
             }
+            if i.consume_key(egui::Modifiers::COMMAND, egui::Key::O) {
+                self.actions.push(UiAction::Open);
+            }
             // Cmd/Ctrl + and Cmd/Ctrl − zoom the timeline (egui's UI zoom is disabled).
             for key in [egui::Key::Plus, egui::Key::Equals] {
                 if i.consume_key(egui::Modifiers::COMMAND, key) {
@@ -2900,6 +2903,9 @@ mod tests {
         );
         frame(&mut app, &ctx, vec![key(egui::Key::I, Modifiers::COMMAND)]);
         assert_eq!(app.state.status, "Imported 0 file(s)");
+        app.state.dirty = true;
+        frame(&mut app, &ctx, vec![key(egui::Key::O, Modifiers::COMMAND)]);
+        assert_eq!(app.pending, Some(UiAction::Open));
     }
 
     #[test]

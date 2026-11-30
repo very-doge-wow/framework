@@ -77,7 +77,7 @@ pub fn menus() -> Vec<Menu> {
     let plain = |key| Some(Shortcut::new(false, false, false, key));
     let mut file = vec![
         item("New project", Ui(UiAction::New), None),
-        item("Open…", Ui(UiAction::Open), None),
+        item("Open…", Ui(UiAction::Open), cmd("O")),
         Entry::Separator,
         item("Save", Ui(UiAction::Save), cmd("S")),
         item("Save as…", Ui(UiAction::SaveAs), None),
@@ -244,6 +244,7 @@ fn accelerator(s: Shortcut) -> Option<muda::accelerator::Accelerator> {
         "A" => Code::KeyA,
         "G" => Code::KeyG,
         "I" => Code::KeyI,
+        "O" => Code::KeyO,
         "Q" => Code::KeyQ,
         "S" => Code::KeyS,
         "Z" => Code::KeyZ,
