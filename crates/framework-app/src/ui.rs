@@ -873,40 +873,71 @@ impl FrameworkApp {
 
     /// Transitions to drag onto a cut, or double-click to add at the playhead.
     fn transitions_browser(&mut self, ui: &mut egui::Ui) {
-        ui.label(egui::RichText::new("Transitions").strong());
-        ui.label(
-            egui::RichText::new("Drag onto a cut, or double-click to add at the playhead.")
-                .small()
-                .color(theme::TEXT_DIM),
-        );
-        ui.add_space(4.0);
         let mut add = None;
-        for (i, kind) in BROWSER_TRANSITIONS.iter().enumerate() {
-            let response = ui.add(
-                egui::Button::selectable(false, kind.label())
-                    .min_size(Vec2::new(ui.available_width(), 0.0))
-                    .sense(Sense::click_and_drag()),
-            );
-            response.dnd_set_drag_payload(TransitionPayload(i));
-            if response.dragged()
-                && let Some(pos) = ui.ctx().pointer_latest_pos()
-            {
-                let painter = ui.ctx().layer_painter(egui::LayerId::new(
-                    egui::Order::Tooltip,
-                    ui.scope_id().with("transition-drag"),
-                ));
-                painter.text(
-                    pos + Vec2::new(12.0, 4.0),
-                    Align2::LEFT_TOP,
-                    kind.label(),
-                    FontId::proportional(12.0),
-                    theme::ACCENT,
+        egui::CollapsingHeader::new(egui::RichText::new("Transitions").strong())
+            .id_salt("transitions-section")
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("Drag onto a cut, or double-click to add at the playhead.")
+                        .small()
+                        .color(theme::TEXT_DIM),
                 );
-            }
-            if response.double_clicked() {
-                add = Some(i);
-            }
-        }
+                ui.add_space(4.0);
+                let gap = ui.spacing().item_spacing.x;
+                let width = ((ui.available_width() - gap) / 2.0).floor().max(60.0);
+                let thumb = Vec2::new(width, (width * 9.0 / 16.0).round());
+                let time = ui.input(|i| i.time) as f32;
+                ui.horizontal_wrapped(|ui| {
+                    for (i, kind) in BROWSER_TRANSITIONS.iter().enumerate() {
+                        let (rect, response) = ui.allocate_exact_size(
+                            thumb + Vec2::new(0.0, 16.0),
+                            Sense::click_and_drag(),
+                        );
+                        let response = response.on_hover_text(kind.label());
+                        let preview = Rect::from_min_size(rect.min, thumb);
+                        // Static halfway frame; plays the transition on hover.
+                        let progress = if response.hovered() {
+                            ui.ctx().request_repaint();
+                            ((time * 0.8) % 1.25).min(1.0)
+                        } else {
+                            0.5
+                        };
+                        let painter = ui.painter_at(preview);
+                        paint_transition_preview(&painter, preview, kind, progress);
+                        let stroke = if response.hovered() {
+                            Stroke::new(1.5, theme::ACCENT)
+                        } else {
+                            Stroke::new(1.0, Color32::from_gray(70))
+                        };
+                        ui.painter()
+                            .rect_stroke(preview, 3.0, stroke, StrokeKind::Inside);
+                        ui.painter_at(rect).text(
+                            Pos2::new(rect.center().x, rect.bottom() - 7.0),
+                            Align2::CENTER_CENTER,
+                            kind.label(),
+                            FontId::proportional(11.0),
+                            ui.visuals().text_color(),
+                        );
+                        response.dnd_set_drag_payload(TransitionPayload(i));
+                        if response.dragged()
+                            && let Some(pos) = ui.ctx().pointer_latest_pos()
+                        {
+                            let layer = egui::LayerId::new(
+                                egui::Order::Tooltip,
+                                ui.scope_id().with("transition-drag"),
+                            );
+                            let ghost =
+                                Rect::from_min_size(pos + Vec2::new(12.0, 8.0), thumb * 0.6);
+                            let painter = ui.ctx().layer_painter(layer).with_clip_rect(ghost);
+                            paint_transition_preview(&painter, ghost, kind, 0.5);
+                        }
+                        if response.double_clicked() {
+                            add = Some(i);
+                        }
+                    }
+                });
+            });
         if let Some(i) = add {
             self.timeline_command(TimelineCommand::AddTransition(i));
         }
@@ -2768,6 +2799,130 @@ fn transition_type(kind: &framework_core::TransitionKind) -> usize {
     }
 }
 
+/// Draws a thumbnail of `kind` at `progress` (0–1) from an orange "outgoing"
+/// picture to a blue "incoming" one, clipped by `painter`.
+fn paint_transition_preview(
+    painter: &egui::Painter,
+    r: Rect,
+    kind: &framework_core::TransitionKind,
+    progress: f32,
+) {
+    use framework_core::{Shape as S, TransitionKind as K};
+    let a = Color32::from_rgb(222, 128, 58);
+    let b = Color32::from_rgb(58, 128, 222);
+    let p = progress.clamp(0.0, 1.0);
+    let size = r.size();
+    let offset = |d: framework_core::Direction, amount: f32| {
+        let (x, y) = d.vector();
+        Vec2::new(x as f32 * size.x, y as f32 * size.y) * amount
+    };
+    // A picture with a bright bar so movement is visible.
+    let picture = |rect: Rect, colour: Color32| {
+        painter.rect_filled(rect, 0.0, colour);
+        let bar = Rect::from_min_size(
+            rect.min + rect.size() * Vec2::new(0.2, 0.62),
+            rect.size() * Vec2::new(0.6, 0.12),
+        );
+        painter.rect_filled(bar, 1.0, Color32::from_white_alpha(140));
+    };
+    match *kind {
+        K::Dissolve => {
+            picture(r, a);
+            painter.rect_filled(r, 0.0, b.gamma_multiply(p));
+        }
+        K::Dip {
+            colour: [cr, cg, cb],
+        } => {
+            let dip = Color32::from_rgb(cr, cg, cb);
+            let (base, amount) = if p < 0.5 {
+                (a, p * 2.0)
+            } else {
+                (b, (1.0 - p) * 2.0)
+            };
+            picture(r, base);
+            painter.rect_filled(r, 0.0, dip.gamma_multiply(amount));
+        }
+        K::Wipe { direction, .. } => {
+            picture(r, a);
+            let revealed = r.translate(-offset(direction, 1.0 - p)).intersect(r);
+            painter.with_clip_rect(revealed).rect_filled(r, 0.0, b);
+        }
+        K::Push { direction } => {
+            picture(r.translate(offset(direction, p)), a);
+            picture(r.translate(-offset(direction, 1.0 - p)), b);
+        }
+        K::Slide { direction } => {
+            picture(r, a);
+            picture(r.translate(-offset(direction, 1.0 - p)), b);
+        }
+        K::SlideOut { direction } => {
+            picture(r, b);
+            picture(r.translate(offset(direction, p)), a);
+        }
+        K::Zoom => {
+            picture(r.expand2(size * p * 0.5), a);
+            painter.rect_filled(r, 0.0, b.gamma_multiply(p));
+        }
+        K::Shape { shape, .. } => {
+            picture(r, a);
+            let c = r.center();
+            let reach = size.length() * 0.5 * p;
+            // Star-shaped outline around the centre, drawn as a triangle fan.
+            let fan = |points: Vec<Pos2>| {
+                for k in 0..points.len() {
+                    let next = points[(k + 1) % points.len()];
+                    painter.add(egui::Shape::convex_polygon(
+                        vec![c, points[k], next],
+                        b,
+                        Stroke::NONE,
+                    ));
+                }
+            };
+            let polar = |n: usize, radius: &dyn Fn(f32) -> f32| {
+                (0..n)
+                    .map(|k| {
+                        let t = k as f32 / n as f32 * std::f32::consts::TAU;
+                        c + Vec2::angled(t - std::f32::consts::FRAC_PI_2) * radius(t)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            match shape {
+                S::Circle => {
+                    painter.circle_filled(c, reach, b);
+                }
+                S::Rectangle => {
+                    painter.rect_filled(Rect::from_center_size(c, size * p), 0.0, b);
+                }
+                S::Diamond => fan(vec![
+                    c - Vec2::new(0.0, size.y * p),
+                    c + Vec2::new(size.x * p, 0.0),
+                    c + Vec2::new(0.0, size.y * p),
+                    c - Vec2::new(size.x * p, 0.0),
+                ]),
+                S::Triangle => fan(polar(3, &|_| reach * 2.0)),
+                S::Star => fan(polar(10, &|t| {
+                    let outer = (t / std::f32::consts::TAU * 10.0).round() as i32 % 2 == 0;
+                    if outer { reach * 1.6 } else { reach * 0.7 }
+                })),
+                S::Heart => {
+                    let points = (0..48)
+                        .map(|k| {
+                            let t = k as f32 / 48.0 * std::f32::consts::TAU;
+                            let x = 16.0 * t.sin().powi(3);
+                            let y = 13.0 * t.cos()
+                                - 5.0 * (2.0 * t).cos()
+                                - 2.0 * (3.0 * t).cos()
+                                - (4.0 * t).cos();
+                            c + Vec2::new(x, -y - 2.0) * (reach / 12.0)
+                        })
+                        .collect();
+                    fan(points);
+                }
+            }
+        }
+    }
+}
+
 /// Drag-and-drop payload of a transition from the Effects browser.
 struct TransitionPayload(usize);
 
@@ -3888,6 +4043,25 @@ mod tests {
         assert_eq!(kind.label(), "Star wipe");
         assert_eq!(app.state.selected_transition, Some(id));
         assert!(egui::DragAndDrop::payload::<TransitionPayload>(&ctx).is_none());
+    }
+
+    #[test]
+    fn transition_previews_paint_every_kind() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(input(vec![]), |ui| {
+            let r = Rect::from_min_size(pos2(10.0, 10.0), vec2(96.0, 54.0));
+            let painter = ui.painter_at(r);
+            for kind in BROWSER_TRANSITIONS
+                .iter()
+                .chain(&[framework_core::TransitionKind::Dip { colour: [9, 9, 9] }])
+            {
+                for p in [0.0, 0.3, 0.7, 1.0] {
+                    paint_transition_preview(&painter, r, kind, p);
+                }
+            }
+        });
+        out.textures_delta.clear();
+        assert!(!out.shapes.is_empty());
     }
 
     #[test]
