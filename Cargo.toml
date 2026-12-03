@@ -17,7 +17,7 @@ cpal = "=0.18.2"
 muda = { version = "=0.22.1", default-features = false }
 clap = { version = "=4.6.10", features = ["derive"] }
 eframe = { version = "=0.37.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "persistence", "system_fonts", "wayland", "wgpu", "x11"] }
-egui = "=0.37.0"
+egui = "=0.38.0"
 ffmpeg-next = { version = "=9.1.0", default-features = false, features = ["codec", "format", "filter", "software-resampling", "software-scaling"] }
 rfd = "=0.18.0"
 serde = { version = "=1.0.229", features = ["derive"] }
