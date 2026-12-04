@@ -1,0 +1,4 @@
+.git
+target
+vcpkg_installed
+node_modules
