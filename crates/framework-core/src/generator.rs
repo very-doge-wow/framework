@@ -39,8 +39,33 @@ pub enum GeneratorType {
     Radial,
 }
 
+/// How the Generators browser groups generator types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GeneratorCategory {
+    Colours,
+    Gradients,
+}
+
+impl GeneratorCategory {
+    pub const ALL: [Self; 2] = [Self::Colours, Self::Gradients];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Colours => "Colours",
+            Self::Gradients => "Gradients",
+        }
+    }
+}
+
 impl GeneratorType {
     pub const ALL: [Self; 3] = [Self::Solid, Self::Linear, Self::Radial];
+
+    pub fn category(self) -> GeneratorCategory {
+        match self {
+            Self::Solid => GeneratorCategory::Colours,
+            Self::Linear | Self::Radial => GeneratorCategory::Gradients,
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -333,6 +358,25 @@ mod tests {
             to: BLUE,
             angle,
         }
+    }
+
+    #[test]
+    fn every_type_is_in_a_category() {
+        for t in GeneratorType::ALL {
+            assert!(GeneratorCategory::ALL.contains(&t.category()), "{t:?}");
+        }
+        for c in GeneratorCategory::ALL {
+            assert!(
+                GeneratorType::ALL.iter().any(|t| t.category() == c),
+                "{c:?}"
+            );
+            assert!(!c.label().is_empty());
+        }
+        assert_eq!(GeneratorType::Solid.category().label(), "Colours");
+        assert_eq!(
+            GeneratorType::Radial.category(),
+            GeneratorType::Linear.category()
+        );
     }
 
     #[test]

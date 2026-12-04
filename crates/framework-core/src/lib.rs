@@ -11,7 +11,7 @@ pub mod project;
 pub mod time;
 pub mod transition;
 
-pub use generator::{Generator, GeneratorType, GradientKind, Rgba};
+pub use generator::{Generator, GeneratorCategory, GeneratorType, GradientKind, Rgba};
 pub use package::{PROJECT_EXTENSION, PROJECT_MIME, SaveMode};
 pub use profile::{AudioCodec, AudioSettings, Container, ExportProfile, VideoCodec, VideoSettings};
 pub use project::{

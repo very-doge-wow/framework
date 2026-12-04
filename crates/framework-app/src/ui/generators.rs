@@ -3,7 +3,7 @@
 
 use super::{FrameworkApp, HEADER_WIDTH, PLANNED_GENERATORS, TimelineCommand, planned_list, theme};
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
-use framework_core::{Generator, GeneratorType, Rgba, Time, TrackId};
+use framework_core::{Generator, GeneratorCategory, GeneratorType, Rgba, Time, TrackId};
 
 /// Drag-and-drop payload of a generator from the Generators browser.
 pub(super) struct GeneratorPayload(pub GeneratorType);
@@ -167,9 +167,14 @@ pub(super) fn controls(
 }
 
 impl FrameworkApp {
-    /// Generators to drag onto the timeline, or double-click to add at the playhead.
+    /// Generators to drag onto the timeline, or double-click to add at the
+    /// playhead, in a collapsible section per category. Kinds that are still
+    /// planned have a section of their own, so the list does not move when
+    /// they arrive.
     pub(super) fn generators_browser(&mut self, ui: &mut egui::Ui) {
         let mut add = None;
+        self.generator_sections.clear();
+        self.generator_cards.clear();
         egui::ScrollArea::vertical()
             .id_salt("generators-scroll")
             .show(ui, |ui| {
@@ -181,54 +186,26 @@ impl FrameworkApp {
                     .color(theme::TEXT_DIM),
                 );
                 ui.add_space(4.0);
-                let gap = ui.spacing().item_spacing.x;
-                let width = ((ui.available_width() - gap) / 2.0).floor().max(60.0);
-                let thumb = Vec2::new(width, (width * 9.0 / 16.0).round());
-                ui.horizontal_wrapped(|ui| {
-                    for (i, kind) in GeneratorType::ALL.into_iter().enumerate() {
-                        let (rect, response) = ui.allocate_exact_size(
-                            thumb + Vec2::new(0.0, 16.0),
-                            Sense::click_and_drag(),
-                        );
-                        let response = response.on_hover_text(kind.label());
-                        let preview = Rect::from_min_size(rect.min, thumb);
-                        let generator = kind.default_generator();
-                        let painter = ui.painter_at(preview);
-                        paint_swatch(&painter, preview, &generator);
-                        let stroke = if response.hovered() {
-                            Stroke::new(1.5, theme::ACCENT)
-                        } else {
-                            Stroke::new(1.0, Color32::from_gray(70))
-                        };
-                        ui.painter()
-                            .rect_stroke(preview, 3.0, stroke, StrokeKind::Inside);
-                        ui.painter_at(rect).text(
-                            Pos2::new(rect.center().x, rect.bottom() - 7.0),
-                            Align2::CENTER_CENTER,
-                            kind.label(),
-                            FontId::proportional(11.0),
-                            ui.visuals().text_color(),
-                        );
-                        response.dnd_set_drag_payload(GeneratorPayload(kind));
-                        if response.dragged()
-                            && let Some(pos) = ui.ctx().pointer_latest_pos()
-                        {
-                            let layer = egui::LayerId::new(
-                                egui::Order::Tooltip,
-                                ui.scope_id().with("generator-drag"),
-                            );
-                            let ghost =
-                                Rect::from_min_size(pos + Vec2::new(12.0, 8.0), thumb * 0.6);
-                            let painter = ui.ctx().layer_painter(layer).with_clip_rect(ghost);
-                            paint_swatch(&painter, ghost, &generator);
-                        }
-                        if response.double_clicked() {
-                            add = Some(i);
-                        }
-                    }
-                });
-                ui.separator();
-                planned_list(ui, PLANNED_GENERATORS);
+                for category in GeneratorCategory::ALL {
+                    let section = egui::CollapsingHeader::new(category.label())
+                        .id_salt(("generator-section", category.label()))
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            add = add.or(generator_thumbnails(
+                                ui,
+                                category,
+                                &mut self.generator_cards,
+                            ));
+                        });
+                    self.generator_sections
+                        .push((category.label(), section.header_response.rect));
+                }
+                let planned = egui::CollapsingHeader::new("Titles")
+                    .id_salt(("generator-section", "Titles"))
+                    .default_open(false)
+                    .show(ui, |ui| planned_list(ui, PLANNED_GENERATORS));
+                self.generator_sections
+                    .push(("Titles", planned.header_response.rect));
             });
         if let Some(i) = add {
             self.timeline_command(TimelineCommand::AddGenerator(i));
@@ -279,4 +256,60 @@ impl FrameworkApp {
             }
         }
     }
+}
+
+/// The thumbnails of one category. Returns the index in
+/// [`GeneratorType::ALL`] of a generator that was double-clicked.
+fn generator_thumbnails(
+    ui: &mut egui::Ui,
+    category: GeneratorCategory,
+    cards: &mut Vec<(GeneratorType, Rect)>,
+) -> Option<usize> {
+    let mut add = None;
+    let gap = ui.spacing().item_spacing.x;
+    let width = ((ui.available_width() - gap) / 2.0).floor().max(60.0);
+    let thumb = Vec2::new(width, (width * 9.0 / 16.0).round());
+    ui.horizontal_wrapped(|ui| {
+        for (i, kind) in GeneratorType::ALL.into_iter().enumerate() {
+            if kind.category() != category {
+                continue;
+            }
+            let (rect, response) =
+                ui.allocate_exact_size(thumb + Vec2::new(0.0, 16.0), Sense::click_and_drag());
+            cards.push((kind, rect));
+            let response = response.on_hover_text(kind.label());
+            let preview = Rect::from_min_size(rect.min, thumb);
+            let generator = kind.default_generator();
+            let painter = ui.painter_at(preview);
+            paint_swatch(&painter, preview, &generator);
+            let stroke = if response.hovered() {
+                Stroke::new(1.5, theme::ACCENT)
+            } else {
+                Stroke::new(1.0, Color32::from_gray(70))
+            };
+            ui.painter()
+                .rect_stroke(preview, 3.0, stroke, StrokeKind::Inside);
+            ui.painter_at(rect).text(
+                Pos2::new(rect.center().x, rect.bottom() - 7.0),
+                Align2::CENTER_CENTER,
+                kind.label(),
+                FontId::proportional(11.0),
+                ui.visuals().text_color(),
+            );
+            response.dnd_set_drag_payload(GeneratorPayload(kind));
+            if response.dragged()
+                && let Some(pos) = ui.ctx().pointer_latest_pos()
+            {
+                let layer =
+                    egui::LayerId::new(egui::Order::Tooltip, ui.scope_id().with("generator-drag"));
+                let ghost = Rect::from_min_size(pos + Vec2::new(12.0, 8.0), thumb * 0.6);
+                let painter = ui.ctx().layer_painter(layer).with_clip_rect(ghost);
+                paint_swatch(&painter, ghost, &generator);
+            }
+            if response.double_clicked() {
+                add = Some(i);
+            }
+        }
+    });
+    add
 }

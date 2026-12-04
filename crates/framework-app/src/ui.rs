@@ -90,6 +90,10 @@ pub struct FrameworkApp {
     /// Where the preview frame was drawn on screen, and the area around it.
     preview_view: Option<(Rect, Rect)>,
     canvas_drag: Option<CanvasDrag>,
+    /// Headers of the sections in the Generators tab drawn in the last frame.
+    generator_sections: Vec<(&'static str, Rect)>,
+    /// Generator thumbnails shown in the last frame.
+    generator_cards: Vec<(GeneratorType, Rect)>,
     pub browser_tab: BrowserTab,
     pub actions: Vec<UiAction>,
     /// Width of the timeline's time area in the last frame, for zoom steps and fitting.
@@ -152,6 +156,8 @@ impl FrameworkApp {
             preview_layers: Vec::new(),
             preview_view: None,
             canvas_drag: None,
+            generator_sections: Vec::new(),
+            generator_cards: Vec::new(),
             browser_tab: BrowserTab::Media,
             actions: Vec::new(),
             timeline_width: 0.0,
@@ -5044,5 +5050,68 @@ mod tests {
         let (t, c) = app.state.project.locate(id).unwrap();
         app.state.project.tracks[t].clips[c].generator = None;
         frame(&mut app, &ctx, vec![]);
+    }
+
+    #[test]
+    fn generator_sections_collapse_and_expand() {
+        let (ctx, mut app) = app_with_project();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        app.browser_tab = BrowserTab::Generators;
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        let names: Vec<_> = app.generator_sections.iter().map(|(n, _)| *n).collect();
+        assert_eq!(names, ["Colours", "Gradients", "Titles"]);
+        let shown = |app: &FrameworkApp| {
+            app.generator_cards
+                .iter()
+                .map(|(k, _)| *k)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shown(&app), GeneratorType::ALL);
+        // Collapsing a section hides its thumbnails and nothing else.
+        let gradients = app.generator_sections[1].1;
+        frame(&mut app, &ctx, click(gradients.center()));
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(shown(&app), [GeneratorType::Solid]);
+        // Titles is planned and starts collapsed; opening it lists the items.
+        let titles = app.generator_sections[2].1;
+        frame(&mut app, &ctx, click(titles.center()));
+        frame(&mut app, &ctx, vec![]);
+        // Expanding again brings the thumbnails back.
+        let gradients = app.generator_sections[1].1;
+        frame(&mut app, &ctx, click(gradients.center()));
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(shown(&app), GeneratorType::ALL);
+        // A thumbnail in a section can still be double-clicked to add it.
+        let (kind, card) = app.generator_cards[1];
+        let before = app
+            .state
+            .project
+            .tracks
+            .iter()
+            .map(|t| t.clips.len())
+            .sum::<usize>();
+        let at = card.center();
+        let press = |pressed| pointer(at, PointerButton::Primary, pressed);
+        // egui's clock starts at -inf, so double clicks need explicit times.
+        for (time, events) in [
+            (1.0, vec![Event::PointerMoved(at), press(true)]),
+            (1.05, vec![press(false)]),
+            (1.1, vec![press(true)]),
+            (1.15, vec![press(false)]),
+        ] {
+            let mut raw = input(events);
+            raw.time = Some(time);
+            ctx.run_ui(raw, |ui| app.ui(ui)).textures_delta.clear();
+        }
+        frame(&mut app, &ctx, vec![]);
+        let after = app
+            .state
+            .project
+            .tracks
+            .iter()
+            .map(|t| t.clips.len())
+            .sum::<usize>();
+        assert_eq!(after, before + 1, "{kind:?}");
     }
 }
