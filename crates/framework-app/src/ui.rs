@@ -1,10 +1,14 @@
 use crate::audio_out::{AudioEngine, AudioOutput};
 use crate::playback::{self, PREVIEW_FPS, PreviewQuality, PreviewScale, Transport};
+mod generators;
+
 use crate::state::{EditorState, MAX_ZOOM, MIN_ZOOM};
 use crate::theme;
 use crate::worker::{ExportJob, ExportState, PreviewWorker};
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, Vec2};
-use framework_core::{ClipId, MediaKind, PROJECT_EXTENSION, SaveMode, Time, TrackId, TrackKind};
+use framework_core::{
+    ClipId, GeneratorType, MediaKind, PROJECT_EXTENSION, SaveMode, Time, TrackId, TrackKind,
+};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -41,8 +45,6 @@ pub const PLANNED_EFFECTS: &[(&str, &str)] = &[
 pub const PLANNED_GENERATORS: &[(&str, &str)] = &[
     ("Text / title", "Phase 3 · #8"),
     ("Lower third", "Phase 3 · #8"),
-    ("Solid colour", "Phase 2 · #20"),
-    ("Gradient", "Phase 2 · #20"),
 ];
 
 /// Actions requested by the UI that need platform services (file dialogs).
@@ -79,6 +81,8 @@ pub struct FrameworkApp {
     pub preset_browser: crate::presets::PresetBrowser,
     /// An inspector edit is in progress (one undo step until the control is released).
     inspector_gesture: bool,
+    /// The ongoing inspector gesture changes a generator.
+    generator_gesture: bool,
     /// Inspector controls drawn in the last frame: X, Y, Scale, Rotation, Opacity, Reset.
     inspector_controls: Vec<Rect>,
     /// Clips drawn in the latest preview frame, for the canvas handles.
@@ -143,6 +147,7 @@ impl FrameworkApp {
             export_window: false,
             preset_browser: Default::default(),
             inspector_gesture: false,
+            generator_gesture: false,
             inspector_controls: Vec::new(),
             preview_layers: Vec::new(),
             preview_view: None,
@@ -870,7 +875,7 @@ impl FrameworkApp {
                                 planned_list(ui, PLANNED_EFFECTS);
                             });
                     }
-                    BrowserTab::Generators => planned_list(ui, PLANNED_GENERATORS),
+                    BrowserTab::Generators => self.generators_browser(ui),
                 }
             });
     }
@@ -1028,6 +1033,13 @@ impl FrameworkApp {
             self.end_inspector_gesture();
             return;
         };
+        let generator_ids = self.state.selected_generators();
+        let current_generator = generator_ids
+            .first()
+            .and_then(|&id| self.state.project.clip(id))
+            .and_then(|c| c.generator);
+        let mut generator_edit = None;
+        let mut generator_active = false;
         // Values are edited in percent, the rotation in degrees.
         let shown = [
             current.x * 100.0,
@@ -1089,6 +1101,10 @@ impl FrameworkApp {
                 let r = ui.button("Reset transform");
                 reset = r.clicked();
                 self.inspector_controls.push(r.rect);
+                if let Some(generator) = &current_generator {
+                    (generator_edit, generator_active) =
+                        generators::controls(ui, generator, &mut self.inspector_controls);
+                }
             });
         let [x, y, scale, rotation, opacity] = [
             pct[0] / 100.0,
@@ -1125,7 +1141,20 @@ impl FrameworkApp {
                 self.touch();
             }
         }
-        if !active {
+        if let Some(edit) = generator_edit
+            && self.canvas_drag.is_none()
+        {
+            self.state.begin_gesture();
+            self.inspector_gesture = true;
+            self.generator_gesture = true;
+            if self
+                .state
+                .update_generators(&generator_ids, |g| edit.apply(g))
+            {
+                self.touch();
+            }
+        }
+        if !active && !generator_active {
             self.end_inspector_gesture();
         }
     }
@@ -1134,6 +1163,8 @@ impl FrameworkApp {
         if std::mem::take(&mut self.inspector_gesture) {
             let label = if self.state.selected_transition.is_some() {
                 "Changed transition"
+            } else if std::mem::take(&mut self.generator_gesture) {
+                "Changed generator"
             } else {
                 "Changed transform"
             };
@@ -1927,6 +1958,7 @@ impl FrameworkApp {
                 }
             }
         }
+        self.generator_drop(ui, rect, &lanes);
         if self.transition_drag.is_some() && !ui.input(|i| i.pointer.primary_down()) {
             self.transition_drag = None;
             self.state.end_gesture("Changed transition");
@@ -2138,6 +2170,11 @@ impl FrameworkApp {
                     st.add_transition(*kind);
                 }
             }
+            TimelineCommand::AddGenerator(i) => {
+                if let Some(kind) = GeneratorType::ALL.get(i) {
+                    st.add_generator(kind.default_generator());
+                }
+            }
             TimelineCommand::RemoveTransitions => {
                 st.remove_transitions();
             }
@@ -2219,21 +2256,32 @@ impl FrameworkApp {
                 );
             }
             for clip in &track.clips {
-                let (Some(asset), Some(r)) =
-                    (project.media(clip.media), self.clip_rect(rect, lane, clip))
-                else {
+                let asset = clip.media.and_then(|id| project.media(id));
+                let Some(r) = self.clip_rect(rect, lane, clip) else {
                     continue;
                 };
-                let mut fill = match asset.kind() {
-                    _ if track.kind == TrackKind::Audio => theme::AUDIO_CLIP,
-                    MediaKind::Video => theme::VIDEO_CLIP,
-                    MediaKind::Image => theme::IMAGE_CLIP,
-                    MediaKind::Audio => theme::AUDIO_CLIP,
+                let (name, mut fill) = match (asset, &clip.generator) {
+                    (Some(asset), _) => (
+                        asset.display_name(),
+                        match asset.kind() {
+                            _ if track.kind == TrackKind::Audio => theme::AUDIO_CLIP,
+                            MediaKind::Video => theme::VIDEO_CLIP,
+                            MediaKind::Image => theme::IMAGE_CLIP,
+                            MediaKind::Audio => theme::AUDIO_CLIP,
+                        },
+                    ),
+                    (None, Some(generator)) => {
+                        (generator.label().to_owned(), theme::GENERATOR_CLIP)
+                    }
+                    (None, None) => continue,
                 };
                 if !active {
                     fill = fill.gamma_multiply(0.4);
                 }
                 painter.rect_filled(r, 4.0, fill);
+                if let Some(generator) = &clip.generator {
+                    generators::paint_clip_band(&painter, r, generator, active);
+                }
                 let selected = self.state.selected_clips.contains(&clip.id);
                 let span = self.clip_span(rect, clip);
                 paint_fades(&painter, r, span, clip, self.state.zoom, selected);
@@ -2279,7 +2327,7 @@ impl FrameworkApp {
                 clipped.text(
                     r.left_center() + Vec2::new(text_x, 0.0),
                     Align2::LEFT_CENTER,
-                    asset.display_name(),
+                    name,
                     font.clone(),
                     Color32::WHITE,
                 );
@@ -2742,6 +2790,8 @@ pub enum TimelineCommand {
     /// Add the transition `BROWSER_TRANSITIONS[i]` at the nearest cut, or
     /// change the selected transition to it.
     AddTransition(usize),
+    /// Adds the generator at this index of [`GeneratorType::ALL`] at the playhead.
+    AddGenerator(usize),
     /// Remove the selected transition, or those at the selected clips.
     RemoveTransitions,
 }
@@ -3185,7 +3235,8 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
 mod tests {
     use super::*;
     use egui::{Event, Modifiers, PointerButton, RawInput, Rect, pos2, vec2};
-    use framework_core::{MediaAsset, Project};
+    use framework_core::{Generator, MediaAsset, Project};
+    use generators::{GeneratorEdit, GeneratorPayload};
 
     fn input(events: Vec<Event>) -> RawInput {
         RawInput {
@@ -4841,6 +4892,157 @@ mod tests {
         app.timeline_command(TimelineCommand::AddLane(TrackKind::Audio));
         app.timeline_command(TimelineCommand::SelectAll);
         app.timeline_command(TimelineCommand::Group);
+        frame(&mut app, &ctx, vec![]);
+    }
+
+    #[test]
+    fn generators_drop_onto_the_timeline_from_the_browser() {
+        let (ctx, mut app) = app_with_project();
+        app.browser_tab = BrowserTab::Generators;
+        frame(&mut app, &ctx, vec![]);
+        let before = app
+            .state
+            .project
+            .tracks
+            .iter()
+            .map(|t| t.clips.len())
+            .sum::<usize>();
+        let (_, header) = app.lane_rects[0];
+        let at = header.center() + vec2(HEADER_WIDTH + 400.0, 0.0);
+        let drop = |app: &mut FrameworkApp, at: egui::Pos2, i: usize| {
+            frame(app, &ctx, vec![Event::PointerMoved(at)]);
+            egui::DragAndDrop::set_payload(&ctx, GeneratorPayload(GeneratorType::ALL[i]));
+            frame(app, &ctx, vec![Event::PointerMoved(at)]);
+            frame(app, &ctx, vec![pointer(at, PointerButton::Primary, false)]);
+        };
+        // Dropped on the header: nothing happens (and the payload is kept).
+        drop(&mut app, header.center(), 0);
+        let count = |app: &FrameworkApp| {
+            app.state
+                .project
+                .tracks
+                .iter()
+                .map(|t| t.clips.len())
+                .sum::<usize>()
+        };
+        assert_eq!(count(&app), before);
+        egui::DragAndDrop::clear_payload(&ctx);
+        // Dropped on a lane: the clip lands there, at the pointer's time.
+        drop(&mut app, at, 1);
+        assert_eq!(count(&app), before + 1);
+        let id = app.state.selected_clips[0];
+        let clip = app.state.project.clip(id).unwrap();
+        assert_eq!(
+            clip.generator.unwrap().generator_type(),
+            GeneratorType::Linear
+        );
+        assert!(clip.start > Time::ZERO && app.state.project.clip(id).is_some());
+        assert!(egui::DragAndDrop::payload::<GeneratorPayload>(&ctx).is_none());
+        // Dropped on the audio lane: generators only go on video, so an empty video lane is used.
+        let audio = *app.lane_rects.last().unwrap();
+        assert_eq!(
+            app.state.project.track(audio.0).unwrap().kind,
+            TrackKind::Audio
+        );
+        drop(&mut app, egui::pos2(at.x, audio.1.center().y), 2);
+        assert_eq!(count(&app), before + 2);
+        let id = app.state.selected_clips[0];
+        let (t, _) = app.state.project.locate(id).unwrap();
+        assert_eq!(app.state.project.tracks[t].kind, TrackKind::Video);
+    }
+
+    #[test]
+    fn generator_clips_are_listed_shown_and_edited_in_the_inspector() {
+        let (ctx, mut app) = app_with_project();
+        app.browser_tab = BrowserTab::Generators;
+        frame(&mut app, &ctx, vec![]);
+        app.timeline_command(TimelineCommand::AddGenerator(99));
+        app.timeline_command(TimelineCommand::AddGenerator(1));
+        let id = app.state.selected_clips[0];
+        assert!(app.state.project.clip(id).unwrap().generator.is_some());
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        // Transform controls plus type, two colours and the angle.
+        assert_eq!(app.inspector_controls.len(), 6 + 4);
+        let angle = *app.inspector_controls.last().unwrap();
+        drag(
+            &mut app,
+            &ctx,
+            angle.center(),
+            angle.center() + vec2(30.0, 0.0),
+        );
+        let g = app.state.project.clip(id).unwrap().generator.unwrap();
+        assert!(g.angle() > 90.0, "{g:?}");
+        assert_eq!(app.state.status, "Changed generator");
+        assert!(app.state.undo());
+        assert_eq!(
+            app.state.project.clip(id).unwrap().generator,
+            Some(GeneratorType::Linear.default_generator())
+        );
+
+        // Edits of every kind, as the inspector reports them.
+        let mut g = Generator::SOLID;
+        GeneratorEdit::Type(GeneratorType::Radial).apply(&mut g);
+        GeneratorEdit::From([1, 1, 1, 255]).apply(&mut g);
+        GeneratorEdit::To([2, 2, 2, 255]).apply(&mut g);
+        GeneratorEdit::Angle(15.0).apply(&mut g);
+        assert_eq!(g.generator_type(), GeneratorType::Radial);
+        assert_eq!(
+            (g.primary_colour(), g.end_colour()),
+            ([1, 1, 1, 255], Some([2, 2, 2, 255]))
+        );
+
+        // A solid colour has one colour and no angle.
+        app.state
+            .update_generators(&[id], |g| *g = g.converted(GeneratorType::Solid));
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.inspector_controls.len(), 6 + 2);
+        // Selecting something else removes the generator section again.
+        app.state.selected_clips = vec![image_clip(&app)];
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.inspector_controls.len(), 6);
+    }
+
+    #[test]
+    fn generator_swatches_and_clip_bands_paint() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(input(vec![]), |ui| {
+            let r = Rect::from_min_size(pos2(10.0, 10.0), vec2(96.0, 54.0));
+            let painter = ui.painter_at(r);
+            for kind in GeneratorType::ALL {
+                let generator = kind.default_generator();
+                generators::paint_swatch(&painter, r, &generator);
+                for active in [true, false] {
+                    generators::paint_clip_band(&painter, r, &generator, active);
+                }
+            }
+        });
+        out.textures_delta.clear();
+        assert!(!out.shapes.is_empty());
+    }
+
+    #[test]
+    fn generator_clips_appear_on_the_timeline_with_their_name() {
+        let (ctx, mut app) = app_with_project();
+        app.timeline_command(TimelineCommand::AddGenerator(0));
+        let id = app.state.selected_clips[0];
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.clip_rects.iter().any(|(c, _)| *c == id));
+        // Muting its lane dims it, and its media-less clip never breaks painting.
+        let (track, _) = app.lane_rects[0];
+        app.state
+            .project
+            .tracks
+            .iter_mut()
+            .find(|t| t.id == track)
+            .unwrap()
+            .muted = true;
+        frame(&mut app, &ctx, vec![]);
+        // A clip with neither media nor generator is skipped.
+        let (t, c) = app.state.project.locate(id).unwrap();
+        app.state.project.tracks[t].clips[c].generator = None;
         frame(&mut app, &ctx, vec![]);
     }
 }

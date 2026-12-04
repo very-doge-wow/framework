@@ -33,6 +33,13 @@ framework-app    egui/eframe desktop editor (wgpu renderer)
   (moved, split and deleted together); `audio_detached` marks a video clip
   whose audio sits on its own audio lane. Tracks have `muted` and `solo`
   (`Project::lane_active`).
+- `Generator` (`generator`) – a clip's picture computed from parameters
+  (solid colour, linear and radial gradient) instead of read from media. A
+  `Clip` has either `media` or a `generator`; generator clips live on video
+  lanes only, have no source length (they can be trimmed to any duration) and
+  no audio. `Generator::fill` evaluates any region of the picture, so the
+  compositor, the inspector swatches and the tests share one implementation.
+  New generator kinds (text, #8) are new variants.
 - `edit` – all timeline edits (`split_clips`, `trim_start`/`trim_end`,
   `move_clips`, `remove_clips` with ripple, groups, lanes, `place_media`).
   Each either succeeds completely or leaves the project unchanged; the app
@@ -50,7 +57,9 @@ framework-app    egui/eframe desktop editor (wgpu renderer)
   return their single frame for any time.
 - `AudioReader` – decodes and resamples to interleaved stereo `f32` at the
   project rate; `mix_into` adds samples at an arbitrary source position.
-- `compositor` – per output frame, every visible video/image clip is decoded,
+- `compositor` – per output frame, every visible video/image clip is decoded
+  (generator clips are computed, only for the part that lands in the frame,
+  and cached until their parameters or size change),
   scaled with its transform and alpha-blended over the lanes below it into an
   RGBA frame (rotated pictures use bilinear inverse mapping). Only the part of
   a picture that lands in the frame is cropped and scaled, so large zooms stay
@@ -78,6 +87,8 @@ by preview and export) and adds rotation, crop and keyframes.
   selection, export settings) with unit tests.
 - `ui::FrameworkApp` – egui UI: media bin, preview, timeline, export dialog.
   UI code is exercised headlessly in tests through `egui::Context::run`.
+  `ui::generators` holds the Generators tab, dropping generators on the
+  timeline and their inspector section.
 - `worker` – `PreviewWorker` (latest-request-wins background rendering) and
   `ExportJob` (background export with progress and cancel).
 - `menu` – the menu definition (`menus()`), drawn in the window on

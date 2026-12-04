@@ -88,8 +88,17 @@ publishes a tagged release.
 - [ ] Effects system: per-clip and per-lane effect stacks (keyframable
       parameters, GPU rendered), one effect inspector next to the preview for
       every effect, and the **Effects** browser tab. — [#19](https://github.com/very-doge-wow/framework/issues/19)
-- [ ] Generators: solid colour and gradient clips (text via phase 3) and the
-      **Generators** browser tab. — [#20](https://github.com/very-doge-wow/framework/issues/20)
+- [ ] Generators: clips whose picture is computed from parameters instead of
+      read from a media file, and the **Generators** browser tab. — [#20](https://github.com/very-doge-wow/framework/issues/20)
+  - [x] Solid colour, linear gradient (any angle) and radial gradient clips:
+        dragged from the Generators tab onto a video lane (or double-clicked to
+        add at the playhead), trimmed, split, moved, layered, faded,
+        transformed and used in transitions like any video clip; colours and
+        angle are edited in the inspector; stored in the project file (format
+        version 6); identical in preview and export.
+  - [ ] Text generator (phase 3, [#8](https://github.com/very-doge-wow/framework/issues/8)):
+        reuses the same mechanism, a new `Generator` variant plus its
+        inspector section.
 - [x] Export UX: profile picker, custom profile editor (resolution, fps,
       bitrate), saved user presets, background rendering with progress and
       cancel. — [#7](https://github.com/very-doge-wow/framework/issues/7)

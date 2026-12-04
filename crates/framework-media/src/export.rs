@@ -249,7 +249,7 @@ impl AudioMixer {
         for track in project.tracks.iter().filter(|t| project.lane_active(t)) {
             let cuts: Vec<_> = track.cuts().collect();
             for clip in &track.clips {
-                let Some(asset) = project.media(clip.media) else {
+                let Some(asset) = clip.media.and_then(|id| project.media(id)) else {
                     continue;
                 };
                 if asset.kind() == MediaKind::Image

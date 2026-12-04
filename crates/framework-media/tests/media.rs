@@ -335,7 +335,7 @@ fn export_errors_and_cancellation() {
     for track in &mut p.tracks {
         track
             .clips
-            .retain(|c| c.media == id && track.kind == TrackKind::Video);
+            .retain(|c| c.media == Some(id) && track.kind == TrackKind::Video);
         for clip in &mut track.clips {
             clip.transform.opacity = 0.0;
             clip.audio_detached = true;
@@ -626,4 +626,193 @@ fn audio_transitions_crossfade_with_equal_power() {
     assert!((ratio - std::f32::consts::SQRT_2).abs() < 0.05, "{ratio}");
     let before = Time::from_seconds(0.8);
     assert!((rms(&p, before) / rms(&plain, before) - 1.0).abs() < 0.01);
+}
+
+fn rgb(img: &framework_media::RgbaImage, x: u32, y: u32) -> [u8; 3] {
+    let i = ((y * img.width + x) * 4) as usize;
+    [img.pixels[i], img.pixels[i + 1], img.pixels[i + 2]]
+}
+
+fn generator_project(generator: framework_core::Generator) -> (Project, framework_core::ClipId) {
+    let mut p = Project::new("generated");
+    let clip = p
+        .place_generator_at(generator, Time::ZERO)
+        .expect("placed on a lane");
+    (p, clip)
+}
+
+#[test]
+fn generators_fill_the_frame_and_need_no_media() {
+    use framework_core::{Generator, GradientKind};
+    let (mut p, id) = generator_project(Generator::Solid {
+        colour: [200, 100, 50, 255],
+    });
+    assert!(p.media.is_empty());
+    let mut r = PreviewRenderer::new(32, 16);
+    let img = r.render(&p, Time::from_seconds(1.0)).unwrap();
+    assert_eq!(rgb(&img, 0, 0), [200, 100, 50]);
+    assert_eq!(rgb(&img, 31, 15), [200, 100, 50]);
+    assert_eq!(img.layers.len(), 1);
+    assert_eq!((img.layers[0].width, img.layers[0].height), (1.0, 1.0));
+    // Past the clip there is nothing.
+    let after = r.render(&p, Time::from_seconds(6.0)).unwrap();
+    assert_eq!(rgb(&after, 5, 5), [0, 0, 0]);
+    assert!(after.layers.is_empty());
+
+    p.update_generators(&[id], |g| {
+        *g = Generator::Gradient {
+            kind: GradientKind::Linear,
+            from: [255, 0, 0, 255],
+            to: [0, 0, 255, 255],
+            angle: 0.0,
+        }
+    })
+    .unwrap();
+    let img = r.render(&p, Time::from_seconds(1.0)).unwrap();
+    assert!(rgb(&img, 0, 8)[0] > 240 && rgb(&img, 0, 8)[2] < 15);
+    assert!(rgb(&img, 31, 8)[2] > 240 && rgb(&img, 31, 8)[0] < 15);
+    assert_eq!(rgb(&img, 10, 0), rgb(&img, 10, 15));
+}
+
+#[test]
+fn generators_honour_transform_opacity_and_stacking() {
+    use framework_core::{Generator, Transform};
+    let (mut p, base) = generator_project(Generator::Solid {
+        colour: [0, 0, 200, 255],
+    });
+    let top = p
+        .place_generator_at(
+            Generator::Solid {
+                colour: [200, 0, 0, 255],
+            },
+            Time::ZERO,
+        )
+        .unwrap();
+    let mut r = PreviewRenderer::new(32, 32);
+    // The higher lane covers the lower one.
+    let img = r.render(&p, Time::from_seconds(1.0)).unwrap();
+    assert_eq!(rgb(&img, 16, 16), [200, 0, 0]);
+    assert_eq!(img.layers.len(), 2);
+    assert_eq!(img.layers[0].clip, base);
+
+    // Half size, moved right, half transparent: red over blue on the right, blue elsewhere.
+    let (t, c) = p.locate(top).unwrap();
+    p.tracks[t].clips[c].transform = Transform {
+        x: 0.25,
+        scale: 0.5,
+        opacity: 0.5,
+        ..Default::default()
+    };
+    let img = r.render(&p, Time::from_seconds(1.0)).unwrap();
+    assert_eq!(rgb(&img, 4, 16), [0, 0, 200]);
+    let [rr, _, bb] = rgb(&img, 24, 16);
+    assert!(
+        (95..=105).contains(&rr) && (95..=105).contains(&bb),
+        "{rr} {bb}"
+    );
+    // Fully transparent: only the box remains for the handles.
+    p.tracks[t].clips[c].transform.opacity = 0.0;
+    let img = r.render(&p, Time::from_seconds(1.0)).unwrap();
+    assert_eq!(rgb(&img, 24, 16), [0, 0, 200]);
+    assert_eq!(img.layers.len(), 2);
+    // Rotated and zoomed generators still render, and the same request twice agrees.
+    p.tracks[t].clips[c].transform = Transform {
+        rotation: 45.0,
+        scale: 0.5,
+        ..Default::default()
+    };
+    let a = r.render(&p, Time::from_seconds(1.0)).unwrap();
+    assert_eq!(rgb(&a, 16, 16), [200, 0, 0]);
+    assert_eq!(rgb(&a, 1, 1), [0, 0, 200]);
+    p.tracks[t].clips[c].transform = Transform {
+        scale: 4.0,
+        ..Default::default()
+    };
+    let zoomed = r.render(&p, Time::from_seconds(1.0)).unwrap();
+    assert_eq!(rgb(&zoomed, 2, 2), [200, 0, 0]);
+    assert_eq!(zoomed, r.render(&p, Time::from_seconds(1.0)).unwrap());
+    // Removing the clip frees its cached picture.
+    p.remove_clips(&[top], false).unwrap();
+    let img = r.render(&p, Time::from_seconds(1.0)).unwrap();
+    assert_eq!(rgb(&img, 16, 16), [0, 0, 200]);
+}
+
+#[test]
+fn generators_fade_and_transition_like_media() {
+    use framework_core::{Clip, Generator, Transition, TransitionKind};
+    let s = Time::from_seconds;
+    let mut p = Project::new("generated");
+    let lane = p.tracks[0].id;
+    let red = Generator::Solid {
+        colour: [200, 0, 0, 255],
+    };
+    let blue = Generator::Solid {
+        colour: [0, 0, 200, 255],
+    };
+    let a = p
+        .add_clip(lane, Clip::generated(red, s(0.0), s(2.0)))
+        .unwrap();
+    let b = p
+        .add_clip(lane, Clip::generated(blue, s(2.0), s(2.0)))
+        .unwrap();
+    p.set_fades(&[a], Some(s(1.0)), None).unwrap();
+    let mut r = PreviewRenderer::new(16, 16);
+    let half = rgb(&r.render(&p, s(0.5)).unwrap(), 8, 8);
+    assert!((95..=105).contains(&half[0]), "{half:?}");
+    assert_eq!(rgb(&r.render(&p, s(1.5)).unwrap(), 8, 8), [200, 0, 0]);
+    p.set_transitions(&[b], Some(Transition::new(TransitionKind::Dissolve)))
+        .unwrap();
+    let mid = rgb(&r.render(&p, s(2.0)).unwrap(), 8, 8);
+    assert!(
+        (95..=105).contains(&mid[0]) && (95..=105).contains(&mid[2]),
+        "{mid:?}"
+    );
+    assert_eq!(rgb(&r.render(&p, s(3.5)).unwrap(), 8, 8), [0, 0, 200]);
+}
+
+#[test]
+fn generators_export_identically_to_the_preview() {
+    use framework_core::{Generator, GradientKind};
+    let (mut p, _) = generator_project(Generator::Gradient {
+        kind: GradientKind::Linear,
+        from: [230, 40, 40, 255],
+        to: [40, 40, 230, 255],
+        angle: 0.0,
+    });
+    let green = p
+        .place_generator_at(
+            Generator::Solid {
+                colour: [20, 200, 20, 255],
+            },
+            Time::from_seconds(1.0),
+        )
+        .unwrap();
+    let (t, c) = p.locate(green).unwrap();
+    p.tracks[t].clips[c].duration = Time::from_seconds(1.0);
+    p.tracks[t].clips[c].transform.scale = 0.5;
+    let out = tmp("generated.mp4");
+    let mut profile = tiny_profile();
+    profile.video.width = 64;
+    profile.video.height = 64;
+    export(&p, &profile, &out, &AtomicBool::new(false), |_| {}).unwrap();
+    assert_eq!(probe(&out).unwrap().video.as_ref().unwrap().width, 64);
+
+    let mut preview = PreviewRenderer::new(64, 64);
+    let mut reader = VideoReader::open(&out, false).unwrap();
+    for secs in [0.2, 1.5, 3.0] {
+        let t = Time::from_seconds(secs);
+        let expected = preview.render(&p, t).unwrap();
+        let frame = reader.frame_at(t).unwrap().unwrap();
+        // The exported picture is YUV; compare its luma with the preview's
+        // (swscale converts with its default BT.601 matrix).
+        for (x, y) in [(4u32, 32u32), (32, 32), (60, 32)] {
+            let [r, g, b] = rgb(&expected, x, y).map(f64::from);
+            let want = 16.0 + 219.0 * (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
+            let got = f64::from(frame.data(0)[y as usize * frame.stride(0) + x as usize]);
+            assert!(
+                (got - want).abs() < 14.0,
+                "t={secs} ({x},{y}): {got} vs {want}"
+            );
+        }
+    }
 }
