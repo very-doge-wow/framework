@@ -825,6 +825,22 @@ mod tests {
     }
 
     #[test]
+    fn media_clips_serialise_without_generator_fields() {
+        let clip = Clip::new(
+            MediaId::new(),
+            Time::ZERO,
+            Time::ZERO,
+            Time::from_seconds(1.0),
+        );
+        let value = serde_json::to_value(&clip).unwrap();
+        assert!(value.get("media").is_some_and(|m| m.is_string()));
+        assert!(value.get("generator").is_none());
+        // A clip as written by earlier versions still loads.
+        let back: Clip = serde_json::from_value(value).unwrap();
+        assert_eq!(back, clip);
+    }
+
+    #[test]
     fn generators_raise_the_format_version_and_round_trip() {
         let mut p = Project::new("gen");
         let v1 = p.tracks[0].id;

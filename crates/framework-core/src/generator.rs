@@ -9,7 +9,8 @@ pub type Rgba = [u8; 4];
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GradientKind {
-    /// Runs along an angle, corner to corner of the frame at 45°.
+    /// Runs along an angle; the end colours are reached at the frame's edges
+    /// (at 0°) or corners (at 45°).
     Linear,
     /// Runs from the centre to the corners of the frame.
     Radial,
@@ -290,9 +291,20 @@ impl Gradient {
             0.5 + (dx * self.direction.0 + dy * self.direction.1) / self.length
         }
         .clamp(0.0, 1.0);
-        std::array::from_fn(|c| {
-            (f64::from(self.from[c]) * (1.0 - t) + f64::from(self.to[c]) * t).round() as u8
-        })
+        // Premultiplied, so fading to a transparent colour fades out instead of shifting hue.
+        let alpha = |c: Rgba| f64::from(c[3]) / 255.0;
+        let (a0, a1) = (alpha(self.from) * (1.0 - t), alpha(self.to) * t);
+        let out = a0 + a1;
+        if out <= 0.0 {
+            return [0; 4];
+        }
+        let mut px = [0u8; 4];
+        for c in 0..3 {
+            let sum = f64::from(self.from[c]) * a0 + f64::from(self.to[c]) * a1;
+            px[c] = (sum / out).round() as u8;
+        }
+        px[3] = (out * 255.0).round() as u8;
+        px
     }
 }
 
@@ -302,6 +314,17 @@ mod tests {
 
     const RED: Rgba = [255, 0, 0, 255];
     const BLUE: Rgba = [0, 0, 255, 128];
+
+    const SOLID_BLUE: Rgba = [0, 0, 255, 255];
+
+    fn opaque(kind: GradientKind, angle: f64) -> Generator {
+        Generator::Gradient {
+            kind,
+            from: RED,
+            to: SOLID_BLUE,
+            angle,
+        }
+    }
 
     fn gradient(kind: GradientKind, angle: f64) -> Generator {
         Generator::Gradient {
@@ -366,27 +389,52 @@ mod tests {
 
     #[test]
     fn linear_gradients_follow_their_angle() {
-        let across = gradient(GradientKind::Linear, 0.0);
+        let across = opaque(GradientKind::Linear, 0.0);
         assert!(close(across.pixel(0, 2, 100, 4), RED));
-        assert!(close(across.pixel(99, 2, 100, 4), BLUE));
-        assert!(close(across.pixel(50, 2, 100, 4), [128, 0, 128, 192]));
+        assert!(close(across.pixel(99, 2, 100, 4), SOLID_BLUE));
+        assert!(close(across.pixel(50, 2, 100, 4), [128, 0, 128, 255]));
         assert_eq!(across.pixel(10, 0, 100, 4), across.pixel(10, 3, 100, 4));
-        let down = gradient(GradientKind::Linear, 90.0);
+        let down = opaque(GradientKind::Linear, 90.0);
         assert!(close(down.pixel(0, 0, 4, 100), RED));
-        assert!(close(down.pixel(3, 99, 4, 100), BLUE));
+        assert!(close(down.pixel(3, 99, 4, 100), SOLID_BLUE));
         assert_eq!(down.pixel(0, 50, 4, 100), down.pixel(3, 50, 4, 100));
-        let back = gradient(GradientKind::Linear, 180.0);
+        let back = opaque(GradientKind::Linear, 180.0);
         assert_eq!(back.pixel(0, 2, 100, 4), across.pixel(99, 2, 100, 4));
-        let diagonal = gradient(GradientKind::Linear, 45.0);
+        let diagonal = opaque(GradientKind::Linear, 45.0);
         assert!(close(diagonal.pixel(0, 0, 64, 64), RED));
-        assert!(close(diagonal.pixel(63, 63, 64, 64), BLUE));
+        assert!(close(diagonal.pixel(63, 63, 64, 64), SOLID_BLUE));
+    }
+
+    #[test]
+    fn fading_to_transparent_keeps_the_hue() {
+        let g = Generator::Gradient {
+            kind: GradientKind::Linear,
+            from: RED,
+            to: [0, 0, 255, 0],
+            angle: 0.0,
+        };
+        for x in [0, 25, 50, 75, 99] {
+            let [r, gr, b, _] = g.pixel(x, 0, 100, 1);
+            assert!(r > 250 && gr == 0 && b < 5, "x={x}: {r} {gr} {b}");
+        }
+        assert!(close(g.pixel(50, 0, 100, 1), [255, 0, 0, 128]));
+        // Half-transparent blue: the colour weights follow the alpha, 2:1 at the middle.
+        let mixed = gradient(GradientKind::Linear, 0.0).pixel(50, 0, 100, 1);
+        assert!(close(mixed, [170, 0, 85, 191]), "{mixed:?}");
+        let clear = Generator::Gradient {
+            kind: GradientKind::Radial,
+            from: [1, 2, 3, 0],
+            to: [4, 5, 6, 0],
+            angle: 0.0,
+        };
+        assert_eq!(clear.pixel(5, 5, 10, 10), [0; 4]);
     }
 
     #[test]
     fn radial_gradients_run_from_the_centre_to_the_corners() {
-        let g = gradient(GradientKind::Radial, 0.0);
+        let g = opaque(GradientKind::Radial, 0.0);
         assert!(close(g.pixel(50, 50, 100, 100), RED));
-        assert!(close(g.pixel(0, 0, 100, 100), BLUE));
+        assert!(close(g.pixel(0, 0, 100, 100), SOLID_BLUE));
         assert_eq!(g.pixel(0, 0, 100, 100), g.pixel(99, 99, 100, 100));
         assert_eq!(g.pixel(0, 99, 100, 100), g.pixel(99, 0, 100, 100));
         assert_eq!(g.label(), "Radial gradient");
