@@ -664,7 +664,8 @@ fn generators_fill_the_frame_and_need_no_media() {
             kind: GradientKind::Linear,
             from: [255, 0, 0, 255],
             to: [0, 0, 255, 255],
-            angle: 0.0,
+            start: [0.0, 0.5],
+            end: [1.0, 0.5],
         }
     })
     .unwrap();
@@ -777,7 +778,8 @@ fn generators_export_identically_to_the_preview() {
         kind: GradientKind::Linear,
         from: [230, 40, 40, 255],
         to: [40, 40, 230, 255],
-        angle: 0.0,
+        start: [0.0, 0.5],
+        end: [1.0, 0.5],
     });
     let green = p
         .place_generator_at(

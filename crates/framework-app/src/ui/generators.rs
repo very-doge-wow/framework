@@ -14,16 +14,21 @@ pub(super) enum GeneratorEdit {
     Type(GeneratorType),
     From(Rgba),
     To(Rgba),
+    /// Turns the gradient line to this many degrees.
     Angle(f64),
+    /// Stretches the gradient line over the whole picture.
+    FitLine,
 }
 
 impl GeneratorEdit {
-    pub(super) fn apply(self, generator: &mut Generator) {
+    /// `size` is the project's picture size, which angles are measured on.
+    pub(super) fn apply(self, generator: &mut Generator, size: (u32, u32)) {
         match self {
             Self::Type(t) => *generator = generator.converted(t),
             Self::From(c) => generator.set_from(c),
             Self::To(c) => generator.set_to(c),
-            Self::Angle(a) => generator.set_angle(a),
+            Self::Angle(a) => generator.set_angle(a, size),
+            Self::FitLine => generator.fit_line(size),
         }
     }
 }
@@ -95,6 +100,8 @@ pub(super) fn paint_clip_band(
 pub(super) fn controls(
     ui: &mut egui::Ui,
     current: &Generator,
+    size: (u32, u32),
+    drawing_line: &mut bool,
     rects: &mut Vec<Rect>,
 ) -> (Option<GeneratorEdit>, bool) {
     let mut edit = None;
@@ -147,19 +154,36 @@ pub(super) fn controls(
 
             if kind == GeneratorType::Linear {
                 ui.label("Angle");
-                let mut angle = current.angle();
+                let shown = current.angle(size);
+                let mut angle = shown;
                 let r = ui.add(
                     egui::DragValue::new(&mut angle)
-                        .range(-3600.0..=3600.0)
+                        .range(-360.0..=360.0)
                         .speed(0.5)
                         .fixed_decimals(1)
                         .suffix("°"),
                 );
                 active |= r.dragged() || r.has_focus();
                 rects.push(r.rect);
-                if angle != current.angle() {
+                if angle != shown {
                     edit = Some(GeneratorEdit::Angle(angle));
                 }
+                ui.end_row();
+
+                ui.label("Line");
+                ui.horizontal(|ui| {
+                    let r = ui
+                        .button("Fit")
+                        .on_hover_text("Stretch the line over the whole picture");
+                    rects.push(r.rect);
+                    if r.clicked() {
+                        edit = Some(GeneratorEdit::FitLine);
+                    }
+                    let r = ui
+                        .toggle_value(drawing_line, "Draw")
+                        .on_hover_text("Drag in the preview to draw the line (Esc cancels)");
+                    rects.push(r.rect);
+                });
                 ui.end_row();
             }
         });
