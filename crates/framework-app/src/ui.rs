@@ -1444,7 +1444,7 @@ impl FrameworkApp {
                 let rect = ui.available_rect_before_wrap();
                 match &self.preview_texture {
                     Some(tex) => {
-                        let size = fit_aspect(rect.size(), tex.size_vec2());
+                        let size = fit_aspect(rect.size(), tex.resolution_vec2());
                         let target = Rect::from_center_size(rect.center(), size);
                         egui::Image::new((tex.id(), size)).paint_at(ui, target);
                         self.preview_view = Some((target, rect));
