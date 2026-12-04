@@ -5181,10 +5181,6 @@ mod tests {
         frame(&mut app, &ctx, click(gradients.center()));
         frame(&mut app, &ctx, vec![]);
         assert_eq!(shown(&app), [GeneratorType::Solid]);
-        // Titles is planned and starts collapsed; opening it lists the items.
-        let titles = app.generator_sections[2].1;
-        frame(&mut app, &ctx, click(titles.center()));
-        frame(&mut app, &ctx, vec![]);
         // Expanding again brings the thumbnails back.
         let gradients = app.generator_sections[1].1;
         frame(&mut app, &ctx, click(gradients.center()));
@@ -5299,7 +5295,11 @@ mod tests {
         let before = gradient_line_of(&app, id);
         let o = outline_of(&app, id);
         let (from, to) = (o.to_screen([0.2, 0.3]), o.to_screen([0.8, 0.7]));
-        // Without the tool, a drag on empty picture moves the picture.
+        // Without the tool, a drag on the picture away from the end points moves it.
+        drag(&mut app, &ctx, o.centre, o.centre + vec2(12.0, 0.0));
+        assert!(app.state.project.clip(id).unwrap().transform.x > 0.0);
+        assert_eq!(gradient_line_of(&app, id), before);
+        assert!(app.state.undo());
         app.drawing_line = true;
         // Shift snaps the line to steps of 15 degrees.
         let events = |e| {
@@ -5327,22 +5327,13 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         let line = gradient_line_of(&app, id);
         assert!(line != before);
-        let size = (1920, 1080);
-        let angle = app
-            .state
-            .project
-            .clip(id)
-            .unwrap()
-            .generator
-            .unwrap()
-            .angle(size);
         let screen = {
             let (a, b) = (o.to_screen(line.0), o.to_screen(line.1));
             (b - a).angle().to_degrees()
         };
         assert!(
             (screen.rem_euclid(15.0)).min(15.0 - screen.rem_euclid(15.0)) < 0.1,
-            "{screen} {angle}"
+            "{screen}"
         );
         assert!(!app.drawing_line, "the tool is used up after one line");
         assert!(app.state.undo());
