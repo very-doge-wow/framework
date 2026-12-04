@@ -7,15 +7,24 @@ FROM ghcr.io/openhands/agent-canvas@sha256:7daae99bf1569bf8a859b96eba969f490c48d
 
 USER root
 
+# Pipelining is off and downloads are retried: some networks/proxies corrupt
+# pipelined apt downloads ("Hash Sum mismatch").
 RUN sed -i \
       -e 's|http://snapshot\.debian\.org/archive/debian-security/[^ ]*|http://deb.debian.org/debian-security|g' \
       -e 's|http://snapshot\.debian\.org/archive/debian/[^ ]*|http://deb.debian.org/debian|g' \
       /etc/apt/sources.list.d/*.sources /etc/apt/sources.list 2>/dev/null || true \
- && apt-get update && apt-get install -y --no-install-recommends \
-      build-essential git nasm pkg-config clang libclang-dev patchelf curl ca-certificates \
-      cmake ninja-build zip unzip tar autoconf automake libtool \
-      libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev \
-      libxi-dev libxcursor-dev libgl1-mesa-dev \
+ && printf 'Acquire::http::Pipeline-Depth "0";\nAcquire::Retries "5";\n' > /etc/apt/apt.conf.d/99-robust-downloads \
+ && apt-get update \
+ && for attempt in 1 2 3; do \
+      apt-get install -y --no-install-recommends --fix-missing \
+        build-essential git nasm pkg-config clang libclang-dev patchelf curl ca-certificates \
+        cmake ninja-build zip unzip tar autoconf automake libtool \
+        libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev \
+        libxi-dev libxcursor-dev libgl1-mesa-dev \
+      && break; \
+      [ "$attempt" = 3 ] && exit 1; \
+      rm -rf /var/cache/apt/archives/partial/* && apt-get update; \
+    done \
  && rm -rf /var/lib/apt/lists/*
 
 # vcpkg-install.sh does `cd "$(dirname "$0")/.."` and expects vcpkg.json and
