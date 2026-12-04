@@ -1131,6 +1131,7 @@ impl FrameworkApp {
                         ui,
                         generator,
                         picture_size,
+                        generator_ids.len() == 1 && self.state.selected_clips.len() == 1,
                         &mut self.drawing_line,
                         &mut self.inspector_controls,
                     );
@@ -1516,12 +1517,16 @@ impl FrameworkApp {
         }
     }
 
-    /// The clip, outline and line of the selected linear gradient, if one is selected.
+    /// The clip, outline and line of the selected linear gradient. Only with
+    /// a single clip selected, so a drag never changes one of several clips
+    /// the inspector shows as one.
     fn gradient_line(
         &self,
         outlines: &[(ClipId, crate::canvas::Outline)],
     ) -> Option<(ClipId, crate::canvas::Outline, crate::canvas::Line)> {
-        let id = *self.state.selected_generators().first()?;
+        let [id] = self.state.selected_clips[..] else {
+            return None;
+        };
         let generator = self.state.project.clip(id)?.generator?;
         let (_, outline) = outlines.iter().find(|(c, _)| *c == id)?;
         (generator.generator_type() == GeneratorType::Linear)
@@ -5350,6 +5355,27 @@ mod tests {
         app.drawing_line = true;
         app.state.selected_clips = vec![image_clip(&app)];
         frame(&mut app, &ctx, vec![]);
+        assert!(!app.drawing_line);
+    }
+
+    #[test]
+    fn the_gradient_line_needs_a_single_selected_clip() {
+        let (ctx, mut app, id) = app_with_gradient();
+        let o = outline_of(&app, id);
+        let end = o.to_screen(gradient_line_of(&app, id).1);
+        assert!(app.gradient_line(&[(id, o)]).is_some());
+        app.state.selected_clips = vec![id, image_clip(&app)];
+        assert!(app.gradient_line(&[(id, o)]).is_none());
+        // With several clips selected the end point is just part of the picture.
+        let before = gradient_line_of(&app, id);
+        frame(&mut app, &ctx, vec![]);
+        drag(&mut app, &ctx, end, end + vec2(-30.0, -20.0));
+        assert_eq!(gradient_line_of(&app, id), before);
+        // The draw tool cannot be switched on either: its button is disabled.
+        frame(&mut app, &ctx, vec![]);
+        let n = app.inspector_controls.len();
+        let draw = app.inspector_controls[n - 1];
+        frame(&mut app, &ctx, click(draw.center()));
         assert!(!app.drawing_line);
     }
 

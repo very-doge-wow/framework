@@ -101,6 +101,7 @@ pub(super) fn controls(
     ui: &mut egui::Ui,
     current: &Generator,
     size: (u32, u32),
+    line_editable: bool,
     drawing_line: &mut bool,
     rects: &mut Vec<Rect>,
 ) -> (Option<GeneratorEdit>, bool) {
@@ -180,9 +181,15 @@ pub(super) fn controls(
                         edit = Some(GeneratorEdit::FitLine);
                     }
                     let r = ui
-                        .toggle_value(drawing_line, "Draw")
+                        .add_enabled(
+                            line_editable,
+                            egui::Button::selectable(*drawing_line, "Draw"),
+                        )
                         .on_hover_text("Drag in the preview to draw the line (Esc cancels)");
                     rects.push(r.rect);
+                    if r.clicked() {
+                        *drawing_line = !*drawing_line;
+                    }
                 });
                 ui.end_row();
             }
