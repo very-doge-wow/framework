@@ -1,8 +1,8 @@
 //! Timeline editing operations. Each operation either succeeds completely or
 //! leaves the project unchanged.
 use crate::{
-    Clip, ClipId, GroupId, MediaId, MediaKind, Project, ProjectError, Time, Track, TrackId,
-    TrackKind,
+    Clip, ClipId, Generator, GroupId, MediaId, MediaKind, Project, ProjectError, Time, Track,
+    TrackId, TrackKind,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -114,7 +114,7 @@ impl Project {
     /// Length of the clip's source media, `None` for stills (images), which
     /// can be extended indefinitely.
     fn source_length(&self, clip: &Clip) -> Option<Time> {
-        let asset = self.media(clip.media)?;
+        let asset = self.media(clip.media?)?;
         match asset.kind() {
             MediaKind::Image => None,
             _ => asset.info.duration,
@@ -528,6 +528,43 @@ impl Project {
         ])
     }
 
+    /// Places a generator clip of the default length at `start` on the first
+    /// empty video lane.
+    pub fn place_generator_at(
+        &mut self,
+        generator: Generator,
+        start: Time,
+    ) -> Result<ClipId, ProjectError> {
+        let lane = self.empty_lane(TrackKind::Video);
+        let duration = Time::from_seconds(Generator::DEFAULT_DURATION_SECONDS);
+        self.add_clip(lane, Clip::generated(generator.clamped(), start, duration))
+    }
+
+    /// Replaces the generator of every clip in `ids` with `f` applied to it.
+    /// Clips that are not generator clips are skipped; fails if none is one.
+    pub fn update_generators(
+        &mut self,
+        ids: &[ClipId],
+        f: impl Fn(&mut Generator),
+    ) -> Result<(), ProjectError> {
+        if let Some(missing) = ids.iter().find(|id| self.locate(**id).is_none()) {
+            return Err(ProjectError::UnknownClip(*missing));
+        }
+        let mut changed = false;
+        for id in ids {
+            if let Some(generator) = self.clip_mut(*id)?.generator.as_mut() {
+                f(generator);
+                *generator = generator.clamped();
+                changed = true;
+            }
+        }
+        if changed {
+            Ok(())
+        } else {
+            Err(ProjectError::InvalidEdit("no generator clip selected"))
+        }
+    }
+
     /// Appends media at the end of the timeline. Video with audio is placed on
     /// a video lane and an audio lane at the same time, grouped together.
     pub fn place_media(&mut self, media: MediaId) -> Result<Vec<ClipId>, ProjectError> {
@@ -626,7 +663,7 @@ mod tests {
     #[test]
     fn fades_skip_groups_and_follow_splits() {
         let (mut p, a, b) = project();
-        let video = p.clip(a).unwrap().media;
+        let video = p.clip(a).unwrap().media.unwrap();
         let a1 = p.tracks[1].id;
         let d = p
             .add_clip(a1, Clip::new(video, s(0.0), s(0.0), s(4.0)))
@@ -705,7 +742,7 @@ mod tests {
     #[test]
     fn trims_apply_to_the_whole_group() {
         let (mut p, a, b) = project();
-        let video = p.clip(a).unwrap().media;
+        let video = p.clip(a).unwrap().media.unwrap();
         let a1 = p.tracks[1].id;
         let d = p
             .add_clip(a1, Clip::new(video, s(0.0), s(0.0), s(4.0)))
@@ -776,7 +813,7 @@ mod tests {
         assert_eq!(q.clip(b).unwrap().start, s(2.0));
         // Several gaps before a clip all close.
         let (mut r, a, b) = project();
-        let image = r.clip(b).unwrap().media;
+        let image = r.clip(b).unwrap().media.unwrap();
         let v1 = r.tracks[0].id;
         let c = r
             .add_clip(v1, Clip::new(image, s(9.0), s(0.0), s(1.0)))
@@ -785,7 +822,7 @@ mod tests {
         assert_eq!(r.clip(c).unwrap().start, s(3.0));
         // Linked clips on a lane without the gap would drift: refused.
         let (mut r, a, b) = project();
-        let video = r.clip(a).unwrap().media;
+        let video = r.clip(a).unwrap().media.unwrap();
         let a1 = r.tracks[1].id;
         let d = r
             .add_clip(a1, Clip::new(video, s(6.0), s(0.0), s(2.0)))
@@ -799,7 +836,7 @@ mod tests {
     #[test]
     fn single_clips_leave_or_are_deleted_from_groups() {
         let (mut p, a, b) = project();
-        let video = p.clip(a).unwrap().media;
+        let video = p.clip(a).unwrap().media.unwrap();
         let a1 = p.tracks[1].id;
         let d = p
             .add_clip(a1, Clip::new(video, s(0.0), s(0.0), s(4.0)))
@@ -887,5 +924,58 @@ mod tests {
         // Groups survive a JSON round trip; old projects without the fields load.
         let back = Project::from_json(&p.to_json().unwrap()).unwrap();
         assert_eq!(back, p);
+    }
+
+    #[test]
+    fn generators_are_placed_trimmed_split_and_updated_like_clips() {
+        let s = Time::from_seconds;
+        let mut p = Project::new("gen");
+        let a = p.place_generator_at(Generator::SOLID, s(1.0)).unwrap();
+        let clip = p.clip(a).unwrap();
+        assert_eq!((clip.start, clip.duration), (s(1.0), s(5.0)));
+        // Generators have no source, so the clip can be stretched at both ends.
+        assert_eq!(p.trim_end(a, s(60.0), s(0.1)).unwrap(), s(60.0));
+        assert_eq!(p.trim_start(a, s(0.0), s(0.1)).unwrap(), s(0.0));
+        let right = p.split_clips(&[a], s(10.0))[0];
+        assert_eq!(p.clip(right).unwrap().generator, Some(Generator::SOLID));
+        // A second generator goes on its own empty lane and moves in time.
+        let b = p
+            .place_generator_at(Generator::RADIAL_GRADIENT, s(0.0))
+            .unwrap();
+        assert_eq!(p.tracks.iter().filter(|t| !t.clips.is_empty()).count(), 2);
+        p.move_clips(&[b], s(20.0), 0).unwrap();
+        assert_eq!(p.clip(b).unwrap().start, s(20.0));
+        p.update_generators(&[a, b], |g| g.set_from([1, 2, 3, 255]))
+            .unwrap();
+        for id in [a, b] {
+            let g = p.clip(id).unwrap().generator.unwrap();
+            assert_eq!(g.primary_colour(), [1, 2, 3, 255]);
+        }
+        let before = p.clone();
+        assert!(matches!(
+            p.update_generators(&[a, ClipId::new()], |g| g.set_from([9, 9, 9, 9])),
+            Err(ProjectError::UnknownClip(_))
+        ));
+        assert_eq!(p, before, "a failed update changes nothing");
+        // Media clips are skipped; with nothing to update it fails.
+        let media = p.add_media(crate::MediaAsset::new(
+            "a.png",
+            crate::MediaInfo {
+                kind: MediaKind::Image,
+                duration: None,
+                video: None,
+                audio: None,
+            },
+        ));
+        let lane = p.empty_lane(TrackKind::Video);
+        let image = p
+            .add_clip(lane, Clip::new(media, s(0.0), s(0.0), s(1.0)))
+            .unwrap();
+        assert!(p.update_generators(&[image], |_| {}).is_err());
+        assert!(
+            p.update_generators(&[image, a], |g| g.set_from([5, 5, 5, 255]))
+                .is_ok()
+        );
+        assert_eq!(p.source_length(p.clip(image).unwrap()), None);
     }
 }

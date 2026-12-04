@@ -4,12 +4,14 @@
 //! unit-tested quickly and shared by every frontend.
 
 pub mod edit;
+pub mod generator;
 pub mod package;
 pub mod profile;
 pub mod project;
 pub mod time;
 pub mod transition;
 
+pub use generator::{Generator, GeneratorCategory, GeneratorType, GradientKind, Point, Rgba};
 pub use package::{PROJECT_EXTENSION, PROJECT_MIME, SaveMode};
 pub use profile::{AudioCodec, AudioSettings, Container, ExportProfile, VideoCodec, VideoSettings};
 pub use project::{

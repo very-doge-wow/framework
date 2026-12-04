@@ -3,7 +3,7 @@
 
 use crate::theme;
 use egui::{Color32, Pos2, Rect, Stroke, Vec2, vec2};
-use framework_core::Transform;
+use framework_core::{Point, Transform};
 
 /// Distance of the rotation handle above the top edge, in points.
 pub const ROTATE_DISTANCE: f32 = 24.0;
@@ -90,6 +90,28 @@ impl Outline {
         vec2(v.x * c - v.y * s, v.x * s + v.y * c)
     }
 
+    fn unrotate(&self, v: Vec2) -> Vec2 {
+        let (s, c) = self.angle.sin_cos();
+        vec2(v.x * c + v.y * s, -v.x * s + v.y * c)
+    }
+
+    /// Where a point of the picture is on screen: `[0, 0]` is its top-left
+    /// corner and `[1, 1]` the bottom-right one.
+    pub fn to_screen(&self, p: Point) -> Pos2 {
+        let local = vec2(
+            (p[0] as f32 - 0.5) * 2.0 * self.half.x,
+            (p[1] as f32 - 0.5) * 2.0 * self.half.y,
+        );
+        self.centre + self.rotate(local)
+    }
+
+    /// The point of the picture under a position on screen.
+    pub fn to_picture(&self, pos: Pos2) -> Point {
+        let local = self.unrotate(pos - self.centre);
+        let side = |v: f32, half: f32| f64::from(v / (2.0 * half.max(f32::EPSILON))) + 0.5;
+        [side(local.x, self.half.x), side(local.y, self.half.y)]
+    }
+
     /// Top-left, top-right, bottom-right, bottom-left.
     pub fn corners(&self) -> [Pos2; 4] {
         [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
@@ -112,9 +134,7 @@ impl Outline {
     }
 
     pub fn contains(&self, p: Pos2) -> bool {
-        let d = p - self.centre;
-        let (s, c) = self.angle.sin_cos();
-        let local = vec2(d.x * c + d.y * s, -d.x * s + d.y * c);
+        let local = self.unrotate(p - self.centre);
         local.x.abs() <= self.half.x && local.y.abs() <= self.half.y
     }
 
@@ -139,6 +159,79 @@ impl Outline {
             let r = Rect::from_center_size(c, vec2(8.0, 8.0));
             painter.rect(r, 1.0, Color32::WHITE, accent, egui::StrokeKind::Middle);
         }
+    }
+}
+
+/// The start and end point of a gradient's line.
+pub type Line = (Point, Point);
+
+/// What a drag on a gradient's line changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineGrab {
+    Start,
+    End,
+    /// Draws a new line from where the drag started.
+    Draw,
+}
+
+/// Radius of the end points of the line, in points.
+const LINE_HANDLE: f32 = 6.0;
+
+/// The end point of `line` under `p`, preferring the one drawn on top.
+pub fn line_hit(outline: &Outline, line: Line, p: Pos2) -> Option<LineGrab> {
+    [(LineGrab::End, line.1), (LineGrab::Start, line.0)]
+        .into_iter()
+        .find(|(_, point)| p.distance(outline.to_screen(*point)) <= GRAB)
+        .map(|(grab, _)| grab)
+}
+
+/// The line after dragging `grab` from `start` to `now`. `snap` turns it to
+/// steps of 15° as seen on the picture, around the point that stays.
+pub fn drag_line(
+    grab: LineGrab,
+    outline: &Outline,
+    orig: Line,
+    (start, now): (Pos2, Pos2),
+    snap: bool,
+) -> Line {
+    let (fixed, moving) = match grab {
+        LineGrab::Start => (
+            outline.to_screen(orig.1),
+            outline.to_screen(orig.0) + (now - start),
+        ),
+        LineGrab::End => (
+            outline.to_screen(orig.0),
+            outline.to_screen(orig.1) + (now - start),
+        ),
+        LineGrab::Draw => (start, now),
+    };
+    let moving = if snap {
+        let v = outline.unrotate(moving - fixed);
+        let step = 15f32.to_radians();
+        let turned = Vec2::angled((v.angle() / step).round() * step) * v.length();
+        fixed + outline.rotate(turned)
+    } else {
+        moving
+    };
+    let (fixed, moving) = (outline.to_picture(fixed), outline.to_picture(moving));
+    match grab {
+        LineGrab::Start => (moving, fixed),
+        LineGrab::End | LineGrab::Draw => (fixed, moving),
+    }
+}
+
+/// Draws a gradient's line with its end points in the colours they stand for.
+pub fn paint_line(
+    painter: &egui::Painter,
+    outline: &Outline,
+    line: Line,
+    colours: (Color32, Color32),
+) {
+    let (a, b) = (outline.to_screen(line.0), outline.to_screen(line.1));
+    painter.line_segment([a, b], Stroke::new(3.0, Color32::BLACK.gamma_multiply(0.6)));
+    painter.line_segment([a, b], Stroke::new(1.5, Color32::WHITE));
+    for (at, colour) in [(a, colours.0), (b, colours.1)] {
+        painter.circle(at, LINE_HANDLE, colour, Stroke::new(2.0, Color32::WHITE));
     }
 }
 
@@ -241,6 +334,161 @@ mod tests {
             assert!(view().contains(h), "{rotation}: {h:?}");
             assert!(h.distance(view().center()) >= 2.0 * GRAB, "{h:?}");
         }
+    }
+
+    #[test]
+    fn picture_points_map_to_the_screen_and_back() {
+        for (rotation, scale) in [(0.0, 1.0), (90.0, 0.5), (30.0, 1.5)] {
+            let t = Transform {
+                x: 0.1,
+                y: -0.2,
+                scale,
+                rotation,
+                ..Transform::IDENTITY
+            };
+            let o = Outline::new(view(), (1.0, 1.0), &t);
+            for p in [[0.0, 0.0], [1.0, 1.0], [0.25, 0.8], [-0.5, 1.7]] {
+                let back = o.to_picture(o.to_screen(p));
+                assert!(
+                    (back[0] - p[0]).abs() < 1e-4 && (back[1] - p[1]).abs() < 1e-4,
+                    "{rotation}: {p:?} -> {back:?}"
+                );
+            }
+            assert!((o.to_screen([0.0, 0.0]) - o.corners()[0]).length() < 1e-3);
+            assert!((o.to_screen([1.0, 1.0]) - o.corners()[2]).length() < 1e-3);
+        }
+        let o = Outline::new(view(), (1.0, 1.0), &Transform::IDENTITY);
+        assert_eq!(o.to_screen([0.5, 0.5]), o.centre);
+        assert_eq!(o.to_screen([0.0, 0.0]), pos2(0.0, 0.0));
+        // A picture without size does not divide by zero.
+        let flat = Outline::new(view(), (0.0, 0.0), &Transform::IDENTITY);
+        assert!(
+            flat.to_picture(pos2(5.0, 5.0))
+                .iter()
+                .all(|v| v.is_finite())
+        );
+    }
+
+    fn near(a: Point, b: Point) -> bool {
+        (a[0] - b[0]).abs() < 1e-5 && (a[1] - b[1]).abs() < 1e-5
+    }
+
+    #[test]
+    fn the_gradient_line_is_grabbed_dragged_and_drawn() {
+        let o = Outline::new(view(), (1.0, 1.0), &Transform::IDENTITY);
+        let line = ([0.25, 0.5], [0.75, 0.5]);
+        assert_eq!(line_hit(&o, line, pos2(50.0, 50.0)), Some(LineGrab::Start));
+        assert_eq!(line_hit(&o, line, pos2(155.0, 52.0)), Some(LineGrab::End));
+        assert_eq!(line_hit(&o, line, pos2(100.0, 50.0)), None);
+        // On top of each other the end point wins, which is the one drawn last.
+        assert_eq!(
+            line_hit(&o, ([0.5, 0.5], [0.5, 0.5]), o.centre),
+            Some(LineGrab::End)
+        );
+
+        let (s, e) = drag_line(
+            LineGrab::End,
+            &o,
+            line,
+            (pos2(150.0, 50.0), pos2(180.0, 80.0)),
+            false,
+        );
+        assert_eq!(s, line.0);
+        assert!(
+            (e[0] - 0.9).abs() < 1e-6 && (e[1] - 0.8).abs() < 1e-6,
+            "{e:?}"
+        );
+        let (s, e) = drag_line(
+            LineGrab::Start,
+            &o,
+            line,
+            (pos2(50.0, 50.0), pos2(20.0, 10.0)),
+            false,
+        );
+        assert_eq!(e, line.1);
+        assert!(
+            (s[0] - 0.1).abs() < 1e-6 && (s[1] - 0.1).abs() < 1e-6,
+            "{s:?}"
+        );
+        // Drawing runs from where the drag started to where it is.
+        let (s, e) = drag_line(
+            LineGrab::Draw,
+            &o,
+            line,
+            (pos2(20.0, 25.0), pos2(180.0, 75.0)),
+            false,
+        );
+        assert!(near(s, [0.1, 0.25]) && near(e, [0.9, 0.75]), "{s:?} {e:?}");
+        // A line can be drawn beyond the picture.
+        let (_, e) = drag_line(
+            LineGrab::Draw,
+            &o,
+            line,
+            (pos2(20.0, 25.0), pos2(300.0, 25.0)),
+            false,
+        );
+        assert!(e[0] > 1.0);
+    }
+
+    #[test]
+    fn the_gradient_line_snaps_to_15_degrees_on_the_picture() {
+        let angle = |l: Line, o: &Outline| {
+            let (a, b) = (o.to_screen(l.0), o.to_screen(l.1));
+            o.unrotate(b - a).angle().to_degrees()
+        };
+        for rotation in [0.0, 40.0] {
+            let t = Transform {
+                rotation,
+                ..Transform::IDENTITY
+            };
+            let o = Outline::new(view(), (1.0, 1.0), &t);
+            let start = o.to_screen([0.5, 0.5]);
+            // A drag at about 20 degrees on the picture snaps to 15.
+            let local = Vec2::angled(20f32.to_radians()) * 60.0;
+            let now = start + o.rotate(local);
+            let free = drag_line(
+                LineGrab::Draw,
+                &o,
+                ([0.0; 2], [1.0; 2]),
+                (start, now),
+                false,
+            );
+            assert!((angle(free, &o) - 20.0).abs() < 1e-2, "{rotation}");
+            let snapped = drag_line(LineGrab::Draw, &o, ([0.0; 2], [1.0; 2]), (start, now), true);
+            assert!((angle(snapped, &o) - 15.0).abs() < 1e-2, "{rotation}");
+            let length = |l: Line| (o.to_screen(l.1) - o.to_screen(l.0)).length();
+            assert!((length(snapped) - 60.0).abs() < 1e-2);
+            // Moving an end point snaps around the other one.
+            let fixed = ([0.2, 0.5], [0.6, 0.5]);
+            let end = o.to_screen(fixed.1);
+            let (a, b) = drag_line(
+                LineGrab::End,
+                &o,
+                fixed,
+                (end, end + o.rotate(vec2(2.0, 20.0))),
+                true,
+            );
+            assert!(near(a, fixed.0), "{a:?}");
+            let turned = angle((a, b), &o).rem_euclid(15.0);
+            assert!(turned.min(15.0 - turned) < 1e-2, "{turned}");
+        }
+    }
+
+    #[test]
+    fn the_gradient_line_paints() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let o = Outline::new(view(), (1.0, 1.0), &Transform::IDENTITY);
+            paint_line(
+                ui.painter(),
+                &o,
+                ([0.0, 0.5], [1.0, 0.5]),
+                (Color32::RED, Color32::BLUE),
+            );
+        });
+        out.textures_delta.clear();
+        // Two strokes for the line and a circle at each end.
+        assert_eq!(out.shapes.len(), 4);
     }
 
     #[test]

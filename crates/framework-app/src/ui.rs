@@ -1,10 +1,15 @@
 use crate::audio_out::{AudioEngine, AudioOutput};
 use crate::playback::{self, PREVIEW_FPS, PreviewQuality, PreviewScale, Transport};
+mod generators;
+
 use crate::state::{EditorState, MAX_ZOOM, MIN_ZOOM};
 use crate::theme;
 use crate::worker::{ExportJob, ExportState, PreviewWorker};
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, Vec2};
-use framework_core::{ClipId, MediaKind, PROJECT_EXTENSION, SaveMode, Time, TrackId, TrackKind};
+use framework_core::{
+    ClipId, Generator, GeneratorType, MediaKind, PROJECT_EXTENSION, SaveMode, Time, TrackId,
+    TrackKind,
+};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -19,6 +24,17 @@ struct CanvasDrag {
     handle: crate::canvas::Handle,
     /// The grabbed clip's outline when the drag started.
     outline: crate::canvas::Outline,
+    start: Pos2,
+}
+
+/// A drag on the line of a gradient in the preview.
+#[derive(Debug, Clone, Copy)]
+struct LineDrag {
+    grab: crate::canvas::LineGrab,
+    clip: ClipId,
+    outline: crate::canvas::Outline,
+    /// The line when the drag started.
+    line: crate::canvas::Line,
     start: Pos2,
 }
 
@@ -41,8 +57,6 @@ pub const PLANNED_EFFECTS: &[(&str, &str)] = &[
 pub const PLANNED_GENERATORS: &[(&str, &str)] = &[
     ("Text / title", "Phase 3 · #8"),
     ("Lower third", "Phase 3 · #8"),
-    ("Solid colour", "Phase 2 · #20"),
-    ("Gradient", "Phase 2 · #20"),
 ];
 
 /// Actions requested by the UI that need platform services (file dialogs).
@@ -79,6 +93,8 @@ pub struct FrameworkApp {
     pub preset_browser: crate::presets::PresetBrowser,
     /// An inspector edit is in progress (one undo step until the control is released).
     inspector_gesture: bool,
+    /// The ongoing inspector gesture changes a generator.
+    generator_gesture: bool,
     /// Inspector controls drawn in the last frame: X, Y, Scale, Rotation, Opacity, Reset.
     inspector_controls: Vec<Rect>,
     /// Clips drawn in the latest preview frame, for the canvas handles.
@@ -86,6 +102,13 @@ pub struct FrameworkApp {
     /// Where the preview frame was drawn on screen, and the area around it.
     preview_view: Option<(Rect, Rect)>,
     canvas_drag: Option<CanvasDrag>,
+    line_drag: Option<LineDrag>,
+    /// Whether the next drag in the preview draws the line of a gradient.
+    drawing_line: bool,
+    /// Headers of the sections in the Generators tab drawn in the last frame.
+    generator_sections: Vec<(&'static str, Rect)>,
+    /// Generator thumbnails shown in the last frame.
+    generator_cards: Vec<(GeneratorType, Rect)>,
     pub browser_tab: BrowserTab,
     pub actions: Vec<UiAction>,
     /// Width of the timeline's time area in the last frame, for zoom steps and fitting.
@@ -143,10 +166,15 @@ impl FrameworkApp {
             export_window: false,
             preset_browser: Default::default(),
             inspector_gesture: false,
+            generator_gesture: false,
             inspector_controls: Vec::new(),
             preview_layers: Vec::new(),
             preview_view: None,
             canvas_drag: None,
+            line_drag: None,
+            drawing_line: false,
+            generator_sections: Vec::new(),
+            generator_cards: Vec::new(),
             browser_tab: BrowserTab::Media,
             actions: Vec::new(),
             timeline_width: 0.0,
@@ -870,7 +898,7 @@ impl FrameworkApp {
                                 planned_list(ui, PLANNED_EFFECTS);
                             });
                     }
-                    BrowserTab::Generators => planned_list(ui, PLANNED_GENERATORS),
+                    BrowserTab::Generators => self.generators_browser(ui),
                 }
             });
     }
@@ -1028,6 +1056,15 @@ impl FrameworkApp {
             self.end_inspector_gesture();
             return;
         };
+        let generator_ids = self.state.selected_generators();
+        let current_generator = generator_ids
+            .first()
+            .and_then(|&id| self.state.project.clip(id))
+            .and_then(|c| c.generator);
+        let picture = &self.state.project.settings;
+        let picture_size = (picture.width, picture.height);
+        let mut generator_edit = None;
+        let mut generator_active = false;
         // Values are edited in percent, the rotation in degrees.
         let shown = [
             current.x * 100.0,
@@ -1089,6 +1126,16 @@ impl FrameworkApp {
                 let r = ui.button("Reset transform");
                 reset = r.clicked();
                 self.inspector_controls.push(r.rect);
+                if let Some(generator) = &current_generator {
+                    (generator_edit, generator_active) = generators::controls(
+                        ui,
+                        generator,
+                        picture_size,
+                        generator_ids.len() == 1 && self.state.selected_clips.len() == 1,
+                        &mut self.drawing_line,
+                        &mut self.inspector_controls,
+                    );
+                }
             });
         let [x, y, scale, rotation, opacity] = [
             pct[0] / 100.0,
@@ -1125,7 +1172,21 @@ impl FrameworkApp {
                 self.touch();
             }
         }
-        if !active {
+        if let Some(edit) = generator_edit
+            && self.canvas_drag.is_none()
+            && self.line_drag.is_none()
+        {
+            self.state.begin_gesture();
+            self.inspector_gesture = true;
+            self.generator_gesture = true;
+            if self
+                .state
+                .update_generators(&generator_ids, |g| edit.apply(g, picture_size))
+            {
+                self.touch();
+            }
+        }
+        if !active && !generator_active {
             self.end_inspector_gesture();
         }
     }
@@ -1134,6 +1195,8 @@ impl FrameworkApp {
         if std::mem::take(&mut self.inspector_gesture) {
             let label = if self.state.selected_transition.is_some() {
                 "Changed transition"
+            } else if std::mem::take(&mut self.generator_gesture) {
+                "Changed generator"
             } else {
                 "Changed transform"
             };
@@ -1343,6 +1406,11 @@ impl FrameworkApp {
             .copied()
             .collect();
         let resp = ui.interact(area, ui.scope_id().with("canvas"), Sense::click_and_drag());
+        let line = self.gradient_line(&outlines);
+        if self.drawing_line && (line.is_none() || ui.input(|i| i.key_pressed(egui::Key::Escape))) {
+            self.drawing_line = false;
+        }
+        self.drag_gradient_line(ui, &resp, line);
         // Corner and rotation handles of any selected clip win over moving a body.
         let hit = |p: Pos2| {
             let hits = || {
@@ -1356,6 +1424,7 @@ impl FrameworkApp {
                 .or_else(|| hits().next())
         };
         if resp.drag_started()
+            && self.line_drag.is_none()
             && let Some(start) = ui.input(|i| i.pointer.press_origin())
             && let Some((handle, outline)) = hit(start)
         {
@@ -1404,6 +1473,7 @@ impl FrameworkApp {
             self.state.end_gesture("Transformed clip");
         }
         if resp.clicked()
+            && !self.drawing_line
             && let Some(p) = resp.interact_pointer_pos()
         {
             // Clicking a picture selects its clip; clicking empty space clears the selection.
@@ -1418,7 +1488,10 @@ impl FrameworkApp {
             }
         }
         if let Some(p) = resp.hover_pos() {
+            let on_line = line.is_some_and(|(_, o, l)| canvas::line_hit(&o, l, p).is_some());
             let icon = match self.canvas_drag.map(|d| d.handle).or(hit(p).map(|h| h.0)) {
+                _ if self.drawing_line => egui::CursorIcon::Crosshair,
+                _ if on_line || self.line_drag.is_some() => egui::CursorIcon::Grab,
                 Some(Handle::Move) => egui::CursorIcon::Move,
                 Some(Handle::Corner(i)) if i % 2 == 0 => egui::CursorIcon::ResizeNwSe,
                 Some(Handle::Corner(_)) => egui::CursorIcon::ResizeNeSw,
@@ -1429,9 +1502,84 @@ impl FrameworkApp {
         }
         // Painted from the updated transforms, so the outline follows the drag at once.
         let painter = ui.painter_at(area);
-        for (id, o) in self.outlines(view, area) {
-            if selected.contains(&id) {
+        let outlines = self.outlines(view, area);
+        for (id, o) in &outlines {
+            if selected.contains(id) {
                 o.paint(&painter);
+            }
+        }
+        if let Some((id, o, l)) = self.gradient_line(&outlines) {
+            let colours = self.state.project.clip(id).and_then(|c| c.generator);
+            if let Some(Generator::Gradient { from, to, .. }) = colours {
+                let colour = |c: [u8; 4]| Color32::from_rgb(c[0], c[1], c[2]);
+                canvas::paint_line(&painter, &o, l, (colour(from), colour(to)));
+            }
+        }
+    }
+
+    /// The clip, outline and line of the selected linear gradient. Only with
+    /// a single clip selected, so a drag never changes one of several clips
+    /// the inspector shows as one.
+    fn gradient_line(
+        &self,
+        outlines: &[(ClipId, crate::canvas::Outline)],
+    ) -> Option<(ClipId, crate::canvas::Outline, crate::canvas::Line)> {
+        let [id] = self.state.selected_clips[..] else {
+            return None;
+        };
+        let generator = self.state.project.clip(id)?.generator?;
+        let (_, outline) = outlines.iter().find(|(c, _)| *c == id)?;
+        (generator.generator_type() == GeneratorType::Linear)
+            .then(|| Some((id, *outline, generator.line()?)))
+            .flatten()
+    }
+
+    /// Moves the end points of the gradient line, or draws a new line, by dragging in the preview.
+    fn drag_gradient_line(
+        &mut self,
+        ui: &egui::Ui,
+        resp: &egui::Response,
+        line: Option<(ClipId, crate::canvas::Outline, crate::canvas::Line)>,
+    ) {
+        use crate::canvas::{self, LineGrab};
+        if resp.drag_started()
+            && self.canvas_drag.is_none()
+            && let Some((clip, outline, line)) = line
+            && let Some(start) = ui.input(|i| i.pointer.press_origin())
+            && let Some(grab) = if self.drawing_line {
+                Some(LineGrab::Draw)
+            } else {
+                canvas::line_hit(&outline, line, start)
+            }
+        {
+            self.end_inspector_gesture();
+            self.state.begin_gesture();
+            self.line_drag = Some(LineDrag {
+                grab,
+                clip,
+                outline,
+                line,
+                start,
+            });
+        }
+        if let Some(d) = self.line_drag
+            && let Some(now) = resp.interact_pointer_pos()
+        {
+            let snap = ui.input(|i| i.modifiers.shift);
+            let (start, end) = canvas::drag_line(d.grab, &d.outline, d.line, (d.start, now), snap);
+            if self
+                .state
+                .update_generators(&[d.clip], |g| g.set_line(start, end))
+            {
+                self.touch();
+            }
+        }
+        if resp.drag_stopped()
+            && let Some(d) = self.line_drag.take()
+        {
+            self.state.end_gesture("Changed generator");
+            if d.grab == LineGrab::Draw {
+                self.drawing_line = false;
             }
         }
     }
@@ -1927,6 +2075,7 @@ impl FrameworkApp {
                 }
             }
         }
+        self.generator_drop(ui, rect, &lanes);
         if self.transition_drag.is_some() && !ui.input(|i| i.pointer.primary_down()) {
             self.transition_drag = None;
             self.state.end_gesture("Changed transition");
@@ -2138,6 +2287,11 @@ impl FrameworkApp {
                     st.add_transition(*kind);
                 }
             }
+            TimelineCommand::AddGenerator(i) => {
+                if let Some(kind) = GeneratorType::ALL.get(i) {
+                    st.add_generator(kind.default_generator());
+                }
+            }
             TimelineCommand::RemoveTransitions => {
                 st.remove_transitions();
             }
@@ -2219,21 +2373,32 @@ impl FrameworkApp {
                 );
             }
             for clip in &track.clips {
-                let (Some(asset), Some(r)) =
-                    (project.media(clip.media), self.clip_rect(rect, lane, clip))
-                else {
+                let asset = clip.media.and_then(|id| project.media(id));
+                let Some(r) = self.clip_rect(rect, lane, clip) else {
                     continue;
                 };
-                let mut fill = match asset.kind() {
-                    _ if track.kind == TrackKind::Audio => theme::AUDIO_CLIP,
-                    MediaKind::Video => theme::VIDEO_CLIP,
-                    MediaKind::Image => theme::IMAGE_CLIP,
-                    MediaKind::Audio => theme::AUDIO_CLIP,
+                let (name, mut fill) = match (asset, &clip.generator) {
+                    (Some(asset), _) => (
+                        asset.display_name(),
+                        match asset.kind() {
+                            _ if track.kind == TrackKind::Audio => theme::AUDIO_CLIP,
+                            MediaKind::Video => theme::VIDEO_CLIP,
+                            MediaKind::Image => theme::IMAGE_CLIP,
+                            MediaKind::Audio => theme::AUDIO_CLIP,
+                        },
+                    ),
+                    (None, Some(generator)) => {
+                        (generator.label().to_owned(), theme::GENERATOR_CLIP)
+                    }
+                    (None, None) => continue,
                 };
                 if !active {
                     fill = fill.gamma_multiply(0.4);
                 }
                 painter.rect_filled(r, 4.0, fill);
+                if let Some(generator) = &clip.generator {
+                    generators::paint_clip_band(&painter, r, generator, active);
+                }
                 let selected = self.state.selected_clips.contains(&clip.id);
                 let span = self.clip_span(rect, clip);
                 paint_fades(&painter, r, span, clip, self.state.zoom, selected);
@@ -2279,7 +2444,7 @@ impl FrameworkApp {
                 clipped.text(
                     r.left_center() + Vec2::new(text_x, 0.0),
                     Align2::LEFT_CENTER,
-                    asset.display_name(),
+                    name,
                     font.clone(),
                     Color32::WHITE,
                 );
@@ -2742,6 +2907,8 @@ pub enum TimelineCommand {
     /// Add the transition `BROWSER_TRANSITIONS[i]` at the nearest cut, or
     /// change the selected transition to it.
     AddTransition(usize),
+    /// Adds the generator at this index of [`GeneratorType::ALL`] at the playhead.
+    AddGenerator(usize),
     /// Remove the selected transition, or those at the selected clips.
     RemoveTransitions,
 }
@@ -3185,7 +3352,8 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
 mod tests {
     use super::*;
     use egui::{Event, Modifiers, PointerButton, RawInput, Rect, pos2, vec2};
-    use framework_core::{MediaAsset, Project};
+    use framework_core::{Generator, MediaAsset, Project};
+    use generators::{GeneratorEdit, GeneratorPayload};
 
     fn input(events: Vec<Event>) -> RawInput {
         RawInput {
@@ -4842,5 +5010,402 @@ mod tests {
         app.timeline_command(TimelineCommand::SelectAll);
         app.timeline_command(TimelineCommand::Group);
         frame(&mut app, &ctx, vec![]);
+    }
+
+    #[test]
+    fn generators_drop_onto_the_timeline_from_the_browser() {
+        let (ctx, mut app) = app_with_project();
+        app.browser_tab = BrowserTab::Generators;
+        frame(&mut app, &ctx, vec![]);
+        let before = app
+            .state
+            .project
+            .tracks
+            .iter()
+            .map(|t| t.clips.len())
+            .sum::<usize>();
+        let (_, header) = app.lane_rects[0];
+        let at = header.center() + vec2(HEADER_WIDTH + 400.0, 0.0);
+        let drop = |app: &mut FrameworkApp, at: egui::Pos2, i: usize| {
+            frame(app, &ctx, vec![Event::PointerMoved(at)]);
+            egui::DragAndDrop::set_payload(&ctx, GeneratorPayload(GeneratorType::ALL[i]));
+            frame(app, &ctx, vec![Event::PointerMoved(at)]);
+            frame(app, &ctx, vec![pointer(at, PointerButton::Primary, false)]);
+        };
+        // Dropped on the header: nothing happens (and the payload is kept).
+        drop(&mut app, header.center(), 0);
+        let count = |app: &FrameworkApp| {
+            app.state
+                .project
+                .tracks
+                .iter()
+                .map(|t| t.clips.len())
+                .sum::<usize>()
+        };
+        assert_eq!(count(&app), before);
+        egui::DragAndDrop::clear_payload(&ctx);
+        // Dropped on a lane: the clip lands there, at the pointer's time.
+        drop(&mut app, at, 1);
+        assert_eq!(count(&app), before + 1);
+        let id = app.state.selected_clips[0];
+        let clip = app.state.project.clip(id).unwrap();
+        assert_eq!(
+            clip.generator.unwrap().generator_type(),
+            GeneratorType::Linear
+        );
+        assert!(clip.start > Time::ZERO && app.state.project.clip(id).is_some());
+        assert!(egui::DragAndDrop::payload::<GeneratorPayload>(&ctx).is_none());
+        // Dropped on the audio lane: generators only go on video, so an empty video lane is used.
+        let audio = *app.lane_rects.last().unwrap();
+        assert_eq!(
+            app.state.project.track(audio.0).unwrap().kind,
+            TrackKind::Audio
+        );
+        drop(&mut app, egui::pos2(at.x, audio.1.center().y), 2);
+        assert_eq!(count(&app), before + 2);
+        let id = app.state.selected_clips[0];
+        let (t, _) = app.state.project.locate(id).unwrap();
+        assert_eq!(app.state.project.tracks[t].kind, TrackKind::Video);
+    }
+
+    #[test]
+    fn generator_clips_are_listed_shown_and_edited_in_the_inspector() {
+        let (ctx, mut app) = app_with_project();
+        app.browser_tab = BrowserTab::Generators;
+        frame(&mut app, &ctx, vec![]);
+        app.timeline_command(TimelineCommand::AddGenerator(99));
+        app.timeline_command(TimelineCommand::AddGenerator(1));
+        let id = app.state.selected_clips[0];
+        assert!(app.state.project.clip(id).unwrap().generator.is_some());
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        // Transform controls plus type, two colours, the angle, Fit and Draw.
+        assert_eq!(app.inspector_controls.len(), 6 + 6);
+        let size = (1920, 1080);
+        let angle = app.inspector_controls[app.inspector_controls.len() - 3];
+        drag(
+            &mut app,
+            &ctx,
+            angle.center(),
+            angle.center() + vec2(30.0, 0.0),
+        );
+        let g = app.state.project.clip(id).unwrap().generator.unwrap();
+        assert!(g.angle(size) > 90.0, "{g:?}");
+        assert_eq!(app.state.status, "Changed generator");
+        assert!(app.state.undo());
+        assert_eq!(
+            app.state.project.clip(id).unwrap().generator,
+            Some(GeneratorType::Linear.default_generator())
+        );
+
+        // Edits of every kind, as the inspector reports them.
+        let mut g = Generator::SOLID;
+        GeneratorEdit::Type(GeneratorType::Radial).apply(&mut g, size);
+        GeneratorEdit::From([1, 1, 1, 255]).apply(&mut g, size);
+        GeneratorEdit::To([2, 2, 2, 255]).apply(&mut g, size);
+        GeneratorEdit::Angle(15.0).apply(&mut g, size);
+        GeneratorEdit::FitLine.apply(&mut g, size);
+        assert_eq!(g.generator_type(), GeneratorType::Radial);
+        assert_eq!(
+            (g.primary_colour(), g.end_colour()),
+            ([1, 1, 1, 255], Some([2, 2, 2, 255]))
+        );
+
+        // A solid colour has one colour and no angle.
+        app.state
+            .update_generators(&[id], |g| *g = g.converted(GeneratorType::Solid));
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.inspector_controls.len(), 6 + 2);
+        // Selecting something else removes the generator section again.
+        app.state.selected_clips = vec![image_clip(&app)];
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.inspector_controls.len(), 6);
+    }
+
+    #[test]
+    fn generator_swatches_and_clip_bands_paint() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(input(vec![]), |ui| {
+            let r = Rect::from_min_size(pos2(10.0, 10.0), vec2(96.0, 54.0));
+            let painter = ui.painter_at(r);
+            for kind in GeneratorType::ALL {
+                let generator = kind.default_generator();
+                generators::paint_swatch(&painter, r, &generator);
+                for active in [true, false] {
+                    generators::paint_clip_band(&painter, r, &generator, active);
+                }
+            }
+        });
+        out.textures_delta.clear();
+        assert!(!out.shapes.is_empty());
+    }
+
+    #[test]
+    fn generator_clips_appear_on_the_timeline_with_their_name() {
+        let (ctx, mut app) = app_with_project();
+        app.timeline_command(TimelineCommand::AddGenerator(0));
+        let id = app.state.selected_clips[0];
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.clip_rects.iter().any(|(c, _)| *c == id));
+        // Muting its lane dims it, and its media-less clip never breaks painting.
+        let (track, _) = app.lane_rects[0];
+        app.state
+            .project
+            .tracks
+            .iter_mut()
+            .find(|t| t.id == track)
+            .unwrap()
+            .muted = true;
+        frame(&mut app, &ctx, vec![]);
+        // A clip with neither media nor generator is skipped.
+        let (t, c) = app.state.project.locate(id).unwrap();
+        app.state.project.tracks[t].clips[c].generator = None;
+        frame(&mut app, &ctx, vec![]);
+    }
+
+    #[test]
+    fn generator_sections_collapse_and_expand() {
+        let (ctx, mut app) = app_with_project();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        app.browser_tab = BrowserTab::Generators;
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        let names: Vec<_> = app.generator_sections.iter().map(|(n, _)| *n).collect();
+        assert_eq!(names, ["Colours", "Gradients", "Titles"]);
+        let shown = |app: &FrameworkApp| {
+            app.generator_cards
+                .iter()
+                .map(|(k, _)| *k)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shown(&app), GeneratorType::ALL);
+        // Collapsing a section hides its thumbnails and nothing else.
+        let gradients = app.generator_sections[1].1;
+        frame(&mut app, &ctx, click(gradients.center()));
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(shown(&app), [GeneratorType::Solid]);
+        // Expanding again brings the thumbnails back.
+        let gradients = app.generator_sections[1].1;
+        frame(&mut app, &ctx, click(gradients.center()));
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(shown(&app), GeneratorType::ALL);
+        // A thumbnail in a section can still be double-clicked to add it.
+        let (kind, card) = app.generator_cards[1];
+        let before = app
+            .state
+            .project
+            .tracks
+            .iter()
+            .map(|t| t.clips.len())
+            .sum::<usize>();
+        let at = card.center();
+        let press = |pressed| pointer(at, PointerButton::Primary, pressed);
+        // egui's clock starts at -inf, so double clicks need explicit times.
+        for (time, events) in [
+            (1.0, vec![Event::PointerMoved(at), press(true)]),
+            (1.05, vec![press(false)]),
+            (1.1, vec![press(true)]),
+            (1.15, vec![press(false)]),
+        ] {
+            let mut raw = input(events);
+            raw.time = Some(time);
+            ctx.run_ui(raw, |ui| app.ui(ui)).textures_delta.clear();
+        }
+        frame(&mut app, &ctx, vec![]);
+        let after = app
+            .state
+            .project
+            .tracks
+            .iter()
+            .map(|t| t.clips.len())
+            .sum::<usize>();
+        assert_eq!(after, before + 1, "{kind:?}");
+    }
+
+    /// A project with one linear gradient selected, and a preview that is drawn.
+    fn app_with_gradient() -> (egui::Context, FrameworkApp, ClipId) {
+        let (ctx, mut app) = app_with_project();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        app.timeline_command(TimelineCommand::AddGenerator(1));
+        let id = app.state.selected_clips[0];
+        for _ in 0..300 {
+            frame(&mut app, &ctx, vec![]);
+            if app.preview_layers.iter().any(|b| b.clip == id) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        (ctx, app, id)
+    }
+
+    fn gradient_line_of(app: &FrameworkApp, id: ClipId) -> crate::canvas::Line {
+        app.state
+            .project
+            .clip(id)
+            .unwrap()
+            .generator
+            .unwrap()
+            .line()
+            .unwrap()
+    }
+
+    fn outline_of(app: &FrameworkApp, id: ClipId) -> crate::canvas::Outline {
+        let (view, area) = app.preview_view.expect("preview drawn");
+        app.outlines(view, area)
+            .into_iter()
+            .find(|(c, _)| *c == id)
+            .unwrap()
+            .1
+    }
+
+    #[test]
+    fn the_gradient_line_end_points_are_dragged_in_the_preview() {
+        let (ctx, mut app, id) = app_with_gradient();
+        let before = gradient_line_of(&app, id);
+        assert_eq!(before, Generator::LINEAR_GRADIENT.line().unwrap());
+        let o = outline_of(&app, id);
+        // Dragging the end point turns and stretches the line, as one undo step.
+        let end = o.to_screen(before.1);
+        drag(&mut app, &ctx, end, end + vec2(-30.0, -20.0));
+        let after = gradient_line_of(&app, id);
+        assert_eq!(after.0, before.0, "the start stays");
+        assert!(after.1 != before.1);
+        let moved = o.to_picture(end + vec2(-30.0, -20.0));
+        assert!((after.1[0] - moved[0]).abs() < 0.02 && (after.1[1] - moved[1]).abs() < 0.02);
+        assert_eq!(app.state.status, "Changed generator");
+        assert_eq!(
+            app.state.selected_clips,
+            vec![id],
+            "dragging does not deselect"
+        );
+        assert!(app.state.undo());
+        assert_eq!(gradient_line_of(&app, id), before);
+        // The start point moves the same way and leaves the end alone.
+        let start = o.to_screen(before.0);
+        drag(&mut app, &ctx, start, start + vec2(25.0, 15.0));
+        let after = gradient_line_of(&app, id);
+        assert_eq!(after.1, before.1);
+        assert!(after.0[0] > before.0[0]);
+        // The picture itself was not moved by the drag.
+        assert!(app.state.project.clip(id).unwrap().transform.is_identity());
+    }
+
+    #[test]
+    fn the_gradient_line_is_drawn_with_the_draw_tool_once() {
+        let (ctx, mut app, id) = app_with_gradient();
+        let before = gradient_line_of(&app, id);
+        let o = outline_of(&app, id);
+        let (from, to) = (o.to_screen([0.2, 0.3]), o.to_screen([0.8, 0.7]));
+        // Without the tool, a drag on the picture away from the end points moves it.
+        drag(&mut app, &ctx, o.centre, o.centre + vec2(12.0, 0.0));
+        assert!(app.state.project.clip(id).unwrap().transform.x > 0.0);
+        assert_eq!(gradient_line_of(&app, id), before);
+        assert!(app.state.undo());
+        app.drawing_line = true;
+        // Shift snaps the line to steps of 15 degrees.
+        let events = |e| {
+            let mut v = vec![Event::ModifiersChanged(Modifiers::SHIFT)];
+            v.push(e);
+            v
+        };
+        frame(&mut app, &ctx, events(Event::PointerMoved(from)));
+        frame(
+            &mut app,
+            &ctx,
+            events(pointer(from, PointerButton::Primary, true)),
+        );
+        frame(
+            &mut app,
+            &ctx,
+            events(Event::PointerMoved((from + to.to_vec2()) / 2.0)),
+        );
+        frame(&mut app, &ctx, events(Event::PointerMoved(to)));
+        frame(
+            &mut app,
+            &ctx,
+            events(pointer(to, PointerButton::Primary, false)),
+        );
+        frame(&mut app, &ctx, vec![]);
+        let line = gradient_line_of(&app, id);
+        assert!(line != before);
+        let screen = {
+            let (a, b) = (o.to_screen(line.0), o.to_screen(line.1));
+            (b - a).angle().to_degrees()
+        };
+        assert!(
+            (screen.rem_euclid(15.0)).min(15.0 - screen.rem_euclid(15.0)) < 0.1,
+            "{screen}"
+        );
+        assert!(!app.drawing_line, "the tool is used up after one line");
+        assert!(app.state.undo());
+        assert_eq!(gradient_line_of(&app, id), before);
+        // Escape puts the tool away without drawing anything.
+        app.drawing_line = true;
+        frame(
+            &mut app,
+            &ctx,
+            vec![key(egui::Key::Escape, Modifiers::NONE)],
+        );
+        assert!(!app.drawing_line);
+        // And so does selecting something that is not a linear gradient.
+        app.drawing_line = true;
+        app.state.selected_clips = vec![image_clip(&app)];
+        frame(&mut app, &ctx, vec![]);
+        assert!(!app.drawing_line);
+    }
+
+    #[test]
+    fn the_gradient_line_needs_a_single_selected_clip() {
+        let (ctx, mut app, id) = app_with_gradient();
+        let o = outline_of(&app, id);
+        let end = o.to_screen(gradient_line_of(&app, id).1);
+        assert!(app.gradient_line(&[(id, o)]).is_some());
+        app.state.selected_clips = vec![id, image_clip(&app)];
+        assert!(app.gradient_line(&[(id, o)]).is_none());
+        // With several clips selected the end point is just part of the picture.
+        let before = gradient_line_of(&app, id);
+        frame(&mut app, &ctx, vec![]);
+        drag(&mut app, &ctx, end, end + vec2(-30.0, -20.0));
+        assert_eq!(gradient_line_of(&app, id), before);
+        // The draw tool cannot be switched on either: its button is disabled.
+        frame(&mut app, &ctx, vec![]);
+        let n = app.inspector_controls.len();
+        let draw = app.inspector_controls[n - 1];
+        frame(&mut app, &ctx, click(draw.center()));
+        assert!(!app.drawing_line);
+    }
+
+    #[test]
+    fn fit_and_draw_buttons_of_the_inspector() {
+        let (ctx, mut app, id) = app_with_gradient();
+        app.state
+            .update_generators(&[id], |g| g.set_line([0.3, 0.3], [0.6, 0.5]));
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        let n = app.inspector_controls.len();
+        let (fit, draw) = (app.inspector_controls[n - 2], app.inspector_controls[n - 1]);
+        frame(&mut app, &ctx, click(draw.center()));
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.drawing_line);
+        frame(&mut app, &ctx, click(draw.center()));
+        assert!(!app.drawing_line, "the button toggles");
+        frame(&mut app, &ctx, click(fit.center()));
+        frame(&mut app, &ctx, vec![]);
+        let size = (
+            app.state.project.settings.width,
+            app.state.project.settings.height,
+        );
+        let g = app.state.project.clip(id).unwrap().generator.unwrap();
+        let (start, end) = Generator::fitted_line(g.angle(size), size);
+        let (a, b) = gradient_line_of(&app, id);
+        assert!(
+            (a[0] - start[0]).abs() < 1e-9 && (b[1] - end[1]).abs() < 1e-9,
+            "{a:?} {b:?}"
+        );
+        assert_eq!(app.state.status, "Changed generator");
     }
 }

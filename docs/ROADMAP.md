@@ -88,8 +88,26 @@ publishes a tagged release.
 - [ ] Effects system: per-clip and per-lane effect stacks (keyframable
       parameters, GPU rendered), one effect inspector next to the preview for
       every effect, and the **Effects** browser tab. — [#19](https://github.com/very-doge-wow/framework/issues/19)
-- [ ] Generators: solid colour and gradient clips (text via phase 3) and the
-      **Generators** browser tab. — [#20](https://github.com/very-doge-wow/framework/issues/20)
+- [ ] Generators: clips whose picture is computed from parameters instead of
+      read from a media file, and the **Generators** browser tab. — [#20](https://github.com/very-doge-wow/framework/issues/20)
+  - [x] Solid colour, linear gradient and radial gradient clips:
+        dragged from the Generators tab onto a video lane (or double-clicked to
+        add at the playhead), trimmed, split, moved, layered, faded,
+        transformed and used in transitions like any video clip; colours are
+        edited in the inspector; stored in the project file (format version
+        6); identical in preview and export.
+  - [x] The Generators tab has a collapsible section per kind of generator
+        (Colours, Gradients, and a planned Titles section); new kinds get
+        their own section.
+  - [x] The line of a linear gradient is two points, drawn over the preview:
+        drag its end points, or use **Draw** in the inspector and drag out a
+        new line (Shift snaps to 15°). The first colour holds up to the
+        start, the second one from the end; the points may lie outside the
+        picture. The inspector also has the angle and **Fit**, which
+        stretches the line over the whole picture.
+  - [ ] Text generator (phase 3, [#8](https://github.com/very-doge-wow/framework/issues/8)):
+        reuses the same mechanism, a new `Generator` variant plus its
+        inspector section.
 - [x] Export UX: profile picker, custom profile editor (resolution, fps,
       bitrate), saved user presets, background rendering with progress and
       cancel. — [#7](https://github.com/very-doge-wow/framework/issues/7)

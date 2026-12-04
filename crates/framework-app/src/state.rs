@@ -1,6 +1,6 @@
 use framework_core::{
-    ClipId, ExportProfile, MediaAsset, MediaId, Project, ProjectError, SaveMode, Time, TrackId,
-    TrackKind, Transform, Transition, TransitionKind,
+    Clip, ClipId, ExportProfile, Generator, MediaAsset, MediaId, Project, ProjectError, SaveMode,
+    Time, TrackId, TrackKind, Transform, Transition, TransitionKind,
 };
 use std::path::{Path, PathBuf};
 
@@ -131,6 +131,63 @@ impl EditorState {
         let clips = self.edit("Added clip to timeline", |p| p.place_media_at(id, at))?;
         self.selected_clips = clips.clone();
         clips.first().copied()
+    }
+
+    /// Adds a generator clip at the playhead on the first empty video lane.
+    pub fn add_generator(&mut self, generator: Generator) -> Option<ClipId> {
+        let at = self.playhead;
+        let id = self.edit("Added generator", |p| p.place_generator_at(generator, at))?;
+        self.selected_clips = vec![id];
+        self.selected_transition = None;
+        Some(id)
+    }
+
+    /// Adds a generator clip at `start` on `lane` (a drop onto the timeline).
+    /// Where the lane is not a free video lane the clip goes on an empty one.
+    pub fn add_generator_at(
+        &mut self,
+        generator: Generator,
+        lane: Option<TrackId>,
+        start: Time,
+    ) -> Option<ClipId> {
+        let start = start.max(Time::ZERO);
+        let id = self.edit("Added generator", |p| {
+            let duration = Time::from_seconds(Generator::DEFAULT_DURATION_SECONDS);
+            let clip = Clip::generated(generator.clamped(), start, duration);
+            // A failed `add_clip` leaves the project untouched.
+            match lane.and_then(|lane| p.add_clip(lane, clip).ok()) {
+                Some(id) => Ok(id),
+                None => p.place_generator_at(generator, start),
+            }
+        })?;
+        self.selected_clips = vec![id];
+        self.selected_transition = None;
+        Some(id)
+    }
+
+    /// The selected clips that are generators.
+    pub fn selected_generators(&self) -> Vec<ClipId> {
+        self.selected_clips
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.project
+                    .clip(*id)
+                    .is_some_and(|c| c.generator.is_some())
+            })
+            .collect()
+    }
+
+    /// Applies `f` to the generator of every clip in `ids`, without an undo
+    /// step: callers wrap it in a gesture. Returns whether anything changed.
+    pub fn update_generators(&mut self, ids: &[ClipId], f: impl Fn(&mut Generator)) -> bool {
+        let before = self.project.clone();
+        if self.project.update_generators(ids, f).is_err() || self.project == before {
+            self.project = before;
+            return false;
+        }
+        self.dirty = true;
+        true
     }
 
     /// Applies `f` as one undoable step. On error the project is left
@@ -1140,7 +1197,7 @@ mod tests {
     fn refused_ripple_delete_keeps_the_selection() {
         use framework_core::Clip;
         let (mut st, a, b) = editable();
-        let media = st.project.clip(b).unwrap().media;
+        let media = st.project.clip(b).unwrap().media.unwrap();
         let v2 = st.add_lane(TrackKind::Video).unwrap();
         let c = st
             .project
@@ -1178,7 +1235,7 @@ mod tests {
         st.set_playhead(Time::from_seconds(100.0));
         assert!(!st.fade_to_playhead(true));
         // Only the selection fades, not the rest of its group.
-        let media = st.project.clip(a).unwrap().media;
+        let media = st.project.clip(a).unwrap().media.unwrap();
         let v2 = st.add_lane(TrackKind::Video).unwrap();
         let c = st
             .project
@@ -1209,7 +1266,7 @@ mod tests {
         use framework_core::{Clip, TransitionKind};
         let s = Time::from_seconds;
         let (mut st, a, _) = editable();
-        let media = st.project.clip(a).unwrap().media;
+        let media = st.project.clip(a).unwrap().media.unwrap();
         assert!(!st.add_transition(TransitionKind::Dissolve));
         let v2 = st.add_lane(TrackKind::Video).unwrap();
         let add = |st: &mut EditorState, start: f64| {
@@ -1272,7 +1329,7 @@ mod tests {
     fn playhead_trims_keep_groups_in_sync() {
         use framework_core::Clip;
         let (mut st, a, _) = editable();
-        let media = st.project.clip(a).unwrap().media;
+        let media = st.project.clip(a).unwrap().media.unwrap();
         let v2 = st.add_lane(TrackKind::Video).unwrap();
         let c = st
             .project
@@ -1372,5 +1429,62 @@ mod tests {
             st.toggle_mute(v2);
         }
         assert_eq!(st.undo_stack.len(), HISTORY);
+    }
+
+    #[test]
+    fn generators_are_added_selected_and_edited_with_undo() {
+        let s = Time::from_seconds;
+        let mut st = EditorState::new(Project::new("gen"));
+        st.set_playhead(s(2.0));
+        let id = st.add_generator(Generator::SOLID).unwrap();
+        assert_eq!(st.selected_clips, vec![id]);
+        assert_eq!(st.project.clip(id).unwrap().start, s(2.0));
+        assert_eq!(st.status, "Added generator");
+        assert_eq!(st.selected_generators(), vec![id]);
+        assert!(st.undo());
+        assert!(st.project.clip(id).is_none() && st.selected_generators().is_empty());
+
+        // Dropped onto a free lane at the pointer, or on an empty lane otherwise.
+        let lane = st.project.tracks[0].id;
+        let a = st
+            .add_generator_at(Generator::SOLID, Some(lane), s(1.0))
+            .unwrap();
+        assert_eq!(st.project.locate(a).unwrap().0, 0);
+        let busy = st
+            .add_generator_at(Generator::SOLID, Some(lane), s(2.0))
+            .unwrap();
+        assert_ne!(
+            st.project.locate(busy).unwrap().0,
+            0,
+            "overlap goes to a new lane"
+        );
+        let audio = st.project.tracks[1].id;
+        let b = st
+            .add_generator_at(Generator::SOLID, Some(audio), s(0.0))
+            .unwrap();
+        assert_eq!(
+            st.project.tracks[st.project.locate(b).unwrap().0].kind,
+            TrackKind::Video
+        );
+        let c = st
+            .add_generator_at(Generator::SOLID, None, s(-3.0))
+            .unwrap();
+        assert_eq!(st.project.clip(c).unwrap().start, Time::ZERO);
+
+        // Edits skip other clips, report no-ops and leave the project alone then.
+        st.dirty = false;
+        assert!(st.update_generators(&[a], |g| g.set_from([1, 2, 3, 255])));
+        assert!(st.dirty);
+        assert!(!st.update_generators(&[a], |g| g.set_from([1, 2, 3, 255])));
+        assert!(!st.update_generators(&[ClipId::new()], |g| g.set_from([9, 9, 9, 255])));
+        assert_eq!(
+            st.project
+                .clip(a)
+                .unwrap()
+                .generator
+                .unwrap()
+                .primary_colour(),
+            [1, 2, 3, 255]
+        );
     }
 }

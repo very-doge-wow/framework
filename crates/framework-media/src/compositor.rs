@@ -2,7 +2,7 @@ use crate::MediaError;
 use crate::video::{Fitter, VideoReader};
 use ffmpeg_next::{format, frame};
 use framework_core::{
-    Clip, ClipId, Cut, MediaKind, Project, Time, TrackKind, Transform, TransitionKind,
+    Clip, ClipId, Cut, Generator, MediaKind, Project, Time, TrackKind, Transform, TransitionKind,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -29,6 +29,8 @@ pub(crate) struct Compositor {
     /// Transparent scratch layers for the two clips of a transition.
     outgoing: Vec<u8>,
     incoming: Vec<u8>,
+    /// Last picture region rendered per generator clip, reused while it is unchanged.
+    generated: HashMap<ClipId, (GeneratedKey, frame::Video, u32, u32)>,
     boxes: Vec<LayerBox>,
     /// Whether invisible clips are still decoded for their [`LayerBox`].
     handles: bool,
@@ -43,6 +45,7 @@ impl Compositor {
             canvas: vec![0; width as usize * height as usize * 4],
             outgoing: Vec::new(),
             incoming: Vec::new(),
+            generated: HashMap::new(),
             boxes: Vec::new(),
             handles: true,
         }
@@ -88,6 +91,13 @@ impl Compositor {
             }
         }
         let (width, height) = (self.width, self.height);
+        self.generated.retain(|id, _| {
+            project
+                .tracks
+                .iter()
+                .flat_map(|tr| &tr.clips)
+                .any(|c| c.id == *id && keep(c))
+        });
         let drawn: Vec<ClipId> = self.boxes.iter().map(|b| b.clip).collect();
         self.layers.retain(|id, (_, _, fitter)| {
             let exists = project
@@ -263,7 +273,11 @@ impl Compositor {
         if invisible && !self.handles {
             return Ok(());
         }
-        let Some(asset) = project.media(clip.media) else {
+        if let Some(generator) = clip.generator {
+            self.draw_generated(clip.id, generator, target, transform, opacity);
+            return Ok(());
+        }
+        let Some(asset) = clip.media.and_then(|id| project.media(id)) else {
             return Ok(());
         };
         let source = asset.source();
@@ -311,6 +325,56 @@ impl Compositor {
         Ok(())
     }
 }
+
+impl Compositor {
+    /// Draws a generator picture, which fills the frame at scale 1, like media.
+    fn draw_generated(
+        &mut self,
+        id: ClipId,
+        generator: Generator,
+        target: Target,
+        transform: Transform,
+        opacity: f64,
+    ) {
+        let generator = generator.clamped();
+        let size = if transform.scale == 1.0 {
+            (self.width, self.height)
+        } else {
+            let even = |v: u32| ((f64::from(v) * transform.scale).round().max(2.0) as u32) & !1;
+            (even(self.width), even(self.height))
+        };
+        self.boxes.push(LayerBox {
+            clip: id,
+            width: 1.0,
+            height: 1.0,
+        });
+        if opacity <= 0.0 {
+            return;
+        }
+        let placement = Placement::new((self.width, self.height), size, &transform);
+        let Some(region) = placement.region() else {
+            return;
+        };
+        let key = (generator, size, region);
+        if self.generated.get(&id).is_none_or(|(k, ..)| *k != key) {
+            let [x0, y0, x1, y1] = region;
+            let (w, h) = (x1 - x0, y1 - y0);
+            let mut picture = frame::Video::new(format::Pixel::RGBA, w, h);
+            let stride = picture.stride(0);
+            generator.fill(picture.data_mut(0), stride, size, (x0, y0), (w, h));
+            self.generated.insert(id, (key, picture, x0, y0));
+        }
+        let (_, picture, px, py) = &self.generated[&id];
+        let canvas = match target {
+            Target::Canvas => &mut self.canvas,
+            Target::Outgoing => &mut self.outgoing,
+            Target::Incoming => &mut self.incoming,
+        };
+        placement.draw(canvas, picture, (*px, *py), opacity);
+    }
+}
+
+type GeneratedKey = (Generator, (u32, u32), [u32; 4]);
 
 #[derive(Clone, Copy)]
 enum Target {

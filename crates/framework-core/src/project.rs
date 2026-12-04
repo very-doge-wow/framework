@@ -1,3 +1,4 @@
+use crate::generator::Generator;
 use crate::time::{Rational, Time};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -5,12 +6,14 @@ use uuid::Uuid;
 
 /// Current on-disk project format version. Bump when the schema changes in a
 /// way that older readers cannot handle and add a migration in [`Project::from_json`].
-pub const PROJECT_FORMAT_VERSION: u32 = 5;
+pub const PROJECT_FORMAT_VERSION: u32 = 6;
 /// Version 3 added clip transforms; projects without them are still written as 2.
 const TRANSFORM_FORMAT_VERSION: u32 = 3;
 /// First format version with clip fades.
 const FADE_FORMAT_VERSION: u32 = 4;
 const TRANSITION_FORMAT_VERSION: u32 = 5;
+/// First format version with generator clips.
+const GENERATOR_FORMAT_VERSION: u32 = 6;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProjectError {
@@ -239,7 +242,12 @@ impl Default for Transform {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Clip {
     pub id: ClipId,
-    pub media: MediaId,
+    /// The media file the clip plays; `None` for generator clips.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<MediaId>,
+    /// The picture of a generator clip, which has no media.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generator: Option<Generator>,
     /// Position of the clip's first frame on the timeline.
     pub start: Time,
     /// Offset into the source media where the clip begins.
@@ -270,7 +278,8 @@ impl Clip {
     pub fn new(media: MediaId, start: Time, source_in: Time, duration: Time) -> Self {
         Self {
             id: ClipId::new(),
-            media,
+            media: Some(media),
+            generator: None,
             start,
             source_in,
             duration,
@@ -280,6 +289,15 @@ impl Clip {
             fade_in: Time::ZERO,
             fade_out: Time::ZERO,
             transition_in: None,
+        }
+    }
+
+    /// A clip showing a generated picture instead of media.
+    pub fn generated(generator: Generator, start: Time, duration: Time) -> Self {
+        Self {
+            media: None,
+            generator: Some(generator),
+            ..Self::new(MediaId::new(), start, Time::ZERO, duration)
         }
     }
 
@@ -470,20 +488,33 @@ impl Project {
 
     /// Places a clip on a track after validating it.
     pub fn add_clip(&mut self, track: TrackId, clip: Clip) -> Result<ClipId, ProjectError> {
-        let media_kind = self
-            .media(clip.media)
-            .ok_or(ProjectError::UnknownMedia(clip.media))?
-            .kind();
+        let media_kind = match (clip.media, clip.generator) {
+            (Some(id), None) => Some(self.media(id).ok_or(ProjectError::UnknownMedia(id))?.kind()),
+            (None, Some(_)) => None,
+            _ => {
+                return Err(ProjectError::InvalidEdit(
+                    "a clip needs either media or a generator",
+                ));
+            }
+        };
         let track = self
             .tracks
             .iter_mut()
             .find(|t| t.id == track)
             .ok_or(ProjectError::UnknownTrack(track))?;
-        if !track.kind.accepts(media_kind) {
-            return Err(ProjectError::IncompatibleTrack {
-                media: media_kind,
-                track: track.kind,
-            });
+        match media_kind {
+            Some(media) if !track.kind.accepts(media) => {
+                return Err(ProjectError::IncompatibleTrack {
+                    media,
+                    track: track.kind,
+                });
+            }
+            None if track.kind != TrackKind::Video => {
+                return Err(ProjectError::InvalidEdit(
+                    "generators only go on video lanes",
+                ));
+            }
+            _ => {}
         }
         let id = clip.id;
         track.insert_sorted(clip)?;
@@ -518,7 +549,9 @@ impl Project {
     pub fn to_json(&self) -> Result<String, ProjectError> {
         let clips = || self.tracks.iter().flat_map(|t| &t.clips);
         let mut value = serde_json::to_value(self)?;
-        value["format_version"] = if clips().any(|c| c.transition_in.is_some()) {
+        value["format_version"] = if clips().any(|c| c.generator.is_some()) {
+            GENERATOR_FORMAT_VERSION
+        } else if clips().any(|c| c.transition_in.is_some()) {
             TRANSITION_FORMAT_VERSION
         } else if clips().any(Clip::has_fades) {
             FADE_FORMAT_VERSION
@@ -553,6 +586,7 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::generator::Generator;
 
     #[test]
     fn fades_fit_the_clip_and_ramp_linearly() {
@@ -746,6 +780,83 @@ mod tests {
         p.set_transitions(&[next], None).unwrap();
         assert_eq!(version(&p), 4);
         assert_eq!(Project::from_json(&p.to_json().unwrap()).unwrap(), p);
+    }
+
+    #[test]
+    fn generator_clips_have_no_media_and_need_a_video_lane() {
+        let s = Time::from_seconds;
+        let mut p = Project::new("gen");
+        let (v1, a1) = (p.tracks[0].id, p.tracks[1].id);
+        let clip = Clip::generated(Generator::SOLID, s(1.0), s(2.0));
+        assert!(clip.media.is_none());
+        let json = serde_json::to_string(&clip).unwrap();
+        assert!(json.contains("generator") && !json.contains("\"media\""));
+        let id = p.add_clip(v1, clip.clone()).unwrap();
+        assert_eq!(p.clip(id).unwrap().generator, Some(Generator::SOLID));
+        let on_audio = Clip::generated(Generator::SOLID, s(0.0), s(1.0));
+        assert!(matches!(
+            p.add_clip(a1, on_audio),
+            Err(ProjectError::InvalidEdit(_))
+        ));
+        let overlapping = Clip::generated(Generator::SOLID, s(2.0), s(1.0));
+        assert!(matches!(
+            p.add_clip(v1, overlapping),
+            Err(ProjectError::Overlap)
+        ));
+        let mut both = Clip::generated(Generator::SOLID, s(5.0), s(1.0));
+        both.media = Some(MediaId::new());
+        assert!(matches!(
+            p.add_clip(v1, both),
+            Err(ProjectError::InvalidEdit(_))
+        ));
+        let mut neither = Clip::generated(Generator::SOLID, s(5.0), s(1.0));
+        neither.generator = None;
+        assert!(matches!(
+            p.add_clip(v1, neither),
+            Err(ProjectError::InvalidEdit(_))
+        ));
+        let mut unknown = Clip::generated(Generator::SOLID, s(5.0), s(1.0));
+        unknown.generator = None;
+        unknown.media = Some(MediaId::new());
+        assert!(matches!(
+            p.add_clip(v1, unknown),
+            Err(ProjectError::UnknownMedia(_))
+        ));
+    }
+
+    #[test]
+    fn media_clips_serialise_without_generator_fields() {
+        let clip = Clip::new(
+            MediaId::new(),
+            Time::ZERO,
+            Time::ZERO,
+            Time::from_seconds(1.0),
+        );
+        let value = serde_json::to_value(&clip).unwrap();
+        assert!(value.get("media").is_some_and(|m| m.is_string()));
+        assert!(value.get("generator").is_none());
+        // A clip as written by earlier versions still loads.
+        let back: Clip = serde_json::from_value(value).unwrap();
+        assert_eq!(back, clip);
+    }
+
+    #[test]
+    fn generators_raise_the_format_version_and_round_trip() {
+        let mut p = Project::new("gen");
+        let v1 = p.tracks[0].id;
+        p.add_clip(
+            v1,
+            Clip::generated(
+                Generator::LINEAR_GRADIENT,
+                Time::ZERO,
+                Time::from_seconds(1.0),
+            ),
+        )
+        .unwrap();
+        let json = p.to_json().unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["format_version"], 6);
+        assert_eq!(Project::from_json(&json).unwrap(), p);
     }
 
     #[test]
