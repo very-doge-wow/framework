@@ -45,6 +45,9 @@ pub struct EditorState {
     pub selected_clips: Vec<ClipId>,
     /// The transition selected on the timeline, by its incoming clip.
     pub selected_transition: Option<ClipId>,
+    /// The type "Add default transition" adds, and the length of every new
+    /// transition. Belongs to the user, not to the project.
+    pub default_transition: Transition,
     pub status: String,
     pub dirty: bool,
     pub profiles: Vec<ExportProfile>,
@@ -76,6 +79,7 @@ impl EditorState {
             selected_media: None,
             selected_clips: Vec::new(),
             selected_transition: None,
+            default_transition: Transition::new(TransitionKind::Dissolve),
             status: "Ready".into(),
             dirty: false,
             export_settings: ExportProfile::builtin()[0].clone(),
@@ -475,12 +479,28 @@ impl EditorState {
         self.put_transition(ids, kind)
     }
 
+    /// Adds the default transition (see [`Self::transition_targets`]).
+    pub fn add_default_transition(&mut self) -> bool {
+        self.add_transition(self.default_transition.kind)
+    }
+
+    /// Sets the default transition; its duration is kept within what the
+    /// inspector offers.
+    pub fn set_default_transition(&mut self, mut transition: Transition) {
+        transition.duration = transition
+            .duration
+            .max(Time::ZERO)
+            .min(Transition::MAX_DURATION);
+        self.default_transition = transition;
+    }
+
     /// Adds a transition of `kind` at the start of clip `id` (a drop onto its cut).
     pub fn add_transition_at(&mut self, id: ClipId, kind: TransitionKind) -> bool {
         self.put_transition(vec![id], kind)
     }
 
     fn put_transition(&mut self, ids: Vec<ClipId>, kind: TransitionKind) -> bool {
+        let default_duration = self.default_transition.duration;
         let added = self
             .edit("Added transition", |p| {
                 if ids.is_empty() {
@@ -488,6 +508,7 @@ impl EditorState {
                 }
                 for id in &ids {
                     let mut transition = Transition::new(kind);
+                    transition.duration = default_duration;
                     if let Some(old) = p.clip(*id).and_then(|c| c.transition_in) {
                         transition.duration = old.duration;
                     }
@@ -746,11 +767,14 @@ impl EditorState {
         &self.profiles[self.builtin_presets().min(self.profiles.len())..]
     }
 
-    /// Switches to `other` (a new or opened project), keeping the user presets.
+    /// Switches to `other` (a new or opened project), keeping the user presets
+    /// and the default transition.
     pub fn replace(&mut self, other: Self) {
         let presets = self.user_presets().to_vec();
+        let default_transition = self.default_transition;
         *self = other;
         self.set_user_presets(presets);
+        self.default_transition = default_transition;
     }
 
     pub fn set_user_presets(&mut self, presets: Vec<ExportProfile>) {
@@ -1259,6 +1283,69 @@ mod tests {
         assert!(!st.project.clip(a).unwrap().has_fades());
         assert!(st.undo());
         assert!(st.project.clip(a).unwrap().has_fades());
+    }
+
+    #[test]
+    fn the_default_transition_sets_type_and_length_of_new_transitions() {
+        use framework_core::{Clip, Direction, TransitionKind};
+        let s = Time::from_seconds;
+        let (mut st, a, _) = editable();
+        // A fresh editor starts with a one second cross dissolve.
+        assert_eq!(st.default_transition.kind, TransitionKind::Dissolve);
+        assert_eq!(st.default_transition.duration, Transition::DEFAULT_DURATION);
+        let media = st.project.clip(a).unwrap().media.unwrap();
+        let v2 = st.add_lane(TrackKind::Video).unwrap();
+        let ids: Vec<ClipId> = (0..3)
+            .map(|i| {
+                st.project
+                    .add_clip(v2, Clip::new(media, s(f64::from(i)), Time::ZERO, s(1.0)))
+                    .unwrap()
+            })
+            .collect();
+        st.select_clip(ids[1], false);
+        st.set_playhead(s(1.1));
+        let push = Transition {
+            kind: TransitionKind::Push {
+                direction: Direction::Up,
+            },
+            duration: s(0.4),
+        };
+        st.set_default_transition(push);
+        assert!(st.add_default_transition());
+        assert_eq!(st.project.clip(ids[1]).unwrap().transition_in, Some(push));
+        // Types picked by hand (drops, the browser) get the default length too.
+        assert!(st.add_transition_at(ids[2], TransitionKind::Zoom));
+        let t = st.project.clip(ids[2]).unwrap().transition_in.unwrap();
+        assert_eq!((t.kind, t.duration), (TransitionKind::Zoom, s(0.4)));
+        // A transition that is already there keeps its own length when its type changes.
+        assert!(st.update_transition(ids[2], |t| t.duration = s(0.7)));
+        assert!(st.add_transition_at(ids[2], TransitionKind::Dissolve));
+        assert_eq!(
+            st.project
+                .clip(ids[2])
+                .unwrap()
+                .transition_in
+                .unwrap()
+                .duration,
+            s(0.7)
+        );
+        // Lengths stay within what the inspector can show.
+        st.set_default_transition(Transition::new(TransitionKind::Zoom));
+        st.set_default_transition(Transition {
+            kind: TransitionKind::Zoom,
+            duration: s(-3.0),
+        });
+        assert_eq!(st.default_transition.duration, Time::ZERO);
+        st.set_default_transition(Transition {
+            kind: TransitionKind::Zoom,
+            duration: s(500.0),
+        });
+        assert_eq!(st.default_transition.duration, Transition::MAX_DURATION);
+        // It belongs to the user: a new or opened project keeps it.
+        st.replace(EditorState::default());
+        assert_eq!(st.default_transition.kind, TransitionKind::Zoom);
+        assert_eq!(st.default_transition.duration, Transition::MAX_DURATION);
+        assert!(!st.add_default_transition(), "no cut in an empty project");
     }
 
     #[test]

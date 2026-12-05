@@ -8,7 +8,7 @@ use crate::worker::{ExportJob, ExportState, PreviewWorker};
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, Vec2};
 use framework_core::{
     ClipId, Generator, GeneratorType, MediaKind, PROJECT_EXTENSION, SaveMode, Time, TrackId,
-    TrackKind,
+    TrackKind, Transition,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -97,6 +97,8 @@ pub struct FrameworkApp {
     generator_gesture: bool,
     /// Inspector controls drawn in the last frame: X, Y, Scale, Rotation, Opacity, Reset.
     inspector_controls: Vec<Rect>,
+    /// Type picker and length of the default transition, for tests.
+    default_transition_controls: Vec<Rect>,
     /// Clips drawn in the latest preview frame, for the canvas handles.
     preview_layers: Vec<framework_media::LayerBox>,
     /// Where the preview frame was drawn on screen, and the area around it.
@@ -168,6 +170,7 @@ impl FrameworkApp {
             inspector_gesture: false,
             generator_gesture: false,
             inspector_controls: Vec::new(),
+            default_transition_controls: Vec::new(),
             preview_layers: Vec::new(),
             preview_view: None,
             canvas_drag: None,
@@ -645,7 +648,7 @@ impl FrameworkApp {
                 self.actions.push(UiAction::Open);
             }
             if i.consume_key(egui::Modifiers::COMMAND, egui::Key::T) {
-                edits.push(TimelineCommand::AddTransition(0));
+                edits.push(TimelineCommand::AddDefaultTransition);
             }
             // Cmd/Ctrl + and Cmd/Ctrl − zoom the timeline (egui's UI zoom is disabled).
             for key in [egui::Key::Plus, egui::Key::Equals] {
@@ -916,6 +919,8 @@ impl FrameworkApp {
                         .color(theme::TEXT_DIM),
                 );
                 ui.add_space(4.0);
+                self.default_transition_row(ui);
+                ui.add_space(4.0);
                 let gap = ui.spacing().item_spacing.x;
                 let width = ((ui.available_width() - gap) / 2.0).floor().max(60.0);
                 let thumb = Vec2::new(width, (width * 9.0 / 16.0).round());
@@ -972,6 +977,39 @@ impl FrameworkApp {
             });
         if let Some(i) = add {
             self.timeline_command(TimelineCommand::AddTransition(i));
+        }
+    }
+
+    /// The type and length that Cmd+T and every new transition start with.
+    fn default_transition_row(&mut self, ui: &mut egui::Ui) {
+        let mut next = self.state.default_transition;
+        self.default_transition_controls.clear();
+        let controls = &mut self.default_transition_controls;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Default");
+            let picker = egui::ComboBox::from_id_salt("default-transition")
+                .selected_text(next.kind.label())
+                .show_ui(ui, |ui| {
+                    for kind in BROWSER_TRANSITIONS {
+                        ui.selectable_value(&mut next.kind, kind, kind.label());
+                    }
+                });
+            controls.push(picker.response.rect);
+            let mut secs = next.duration.as_seconds();
+            let r = ui.add(
+                egui::DragValue::new(&mut secs)
+                    .range(0.0..=Transition::MAX_DURATION.as_seconds())
+                    .speed(0.02)
+                    .fixed_decimals(2)
+                    .suffix(" s"),
+            );
+            controls.push(r.rect);
+            if r.changed() {
+                next.duration = Time::from_seconds(secs);
+            }
+        });
+        if next != self.state.default_transition {
+            self.state.set_default_transition(next);
         }
     }
 
@@ -1256,7 +1294,7 @@ impl FrameworkApp {
                         let mut secs = next.duration.as_seconds();
                         let r = ui.add(
                             egui::DragValue::new(&mut secs)
-                                .range(0.0..=30.0)
+                                .range(0.0..=Transition::MAX_DURATION.as_seconds())
                                 .speed(0.02)
                                 .fixed_decimals(2)
                                 .suffix(" s"),
@@ -2287,6 +2325,9 @@ impl FrameworkApp {
                     st.add_transition(*kind);
                 }
             }
+            TimelineCommand::AddDefaultTransition => {
+                st.add_default_transition();
+            }
             TimelineCommand::AddGenerator(i) => {
                 if let Some(kind) = GeneratorType::ALL.get(i) {
                     st.add_generator(kind.default_generator());
@@ -2526,10 +2567,14 @@ impl FrameworkApp {
             });
     }
 
-    /// Restores the user's export presets saved by [`eframe::App::save`].
+    /// Restores the user's export presets and default transition saved by
+    /// [`eframe::App::save`].
     pub fn load_settings(&mut self, storage: &dyn eframe::Storage) {
         if let Some(presets) = eframe::get_value(storage, PRESETS_KEY) {
             self.state.set_user_presets(presets);
+        }
+        if let Some(transition) = eframe::get_value(storage, DEFAULT_TRANSITION_KEY) {
+            self.state.set_default_transition(transition);
         }
     }
 
@@ -2614,6 +2659,7 @@ impl FrameworkApp {
 /// Storage key of the user's export presets (a stable string, unlike egui's
 /// persisted memory, which is keyed by type and lost after upgrades).
 const PRESETS_KEY: &str = "export_presets";
+const DEFAULT_TRANSITION_KEY: &str = "default_transition";
 
 /// Free resolution, frame rate and bitrate fields of the export dialog.
 fn export_settings_editor(ui: &mut egui::Ui, video: &mut framework_core::VideoSettings) {
@@ -2763,6 +2809,11 @@ impl eframe::App for FrameworkApp {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, PRESETS_KEY, &self.state.user_presets());
+        eframe::set_value(
+            storage,
+            DEFAULT_TRANSITION_KEY,
+            &self.state.default_transition,
+        );
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -2907,6 +2958,9 @@ pub enum TimelineCommand {
     /// Add the transition `BROWSER_TRANSITIONS[i]` at the nearest cut, or
     /// change the selected transition to it.
     AddTransition(usize),
+    /// Add the default transition (see [`EditorState::default_transition`]) at
+    /// the nearest cut, or change the selected transition to its type.
+    AddDefaultTransition,
     /// Adds the generator at this index of [`GeneratorType::ALL`] at the playhead.
     AddGenerator(usize),
     /// Remove the selected transition, or those at the selected clips.
@@ -3499,20 +3553,6 @@ mod tests {
 
     #[test]
     fn export_presets_are_saved_from_the_dialog_and_persist() {
-        #[derive(Default)]
-        struct Memory(std::collections::HashMap<String, String>);
-        impl eframe::Storage for Memory {
-            fn get_string(&self, key: &str) -> Option<String> {
-                self.0.get(key).cloned()
-            }
-            fn set_string(&mut self, key: &str, value: String) {
-                self.0.insert(key.into(), value);
-            }
-            fn remove_string(&mut self, key: &str) {
-                self.0.remove(key);
-            }
-            fn flush(&mut self) {}
-        }
         let (ctx, mut app) = app_with_project();
         app.export_window = true;
         app.state.export_settings.video.bitrate_kbps = 7777;
@@ -3532,7 +3572,7 @@ mod tests {
         // New Project keeps the presets.
         app.perform(UiAction::New, &ctx);
         assert_eq!(app.state.user_presets().len(), 1);
-        let mut storage = Memory::default();
+        let mut storage = MemoryStorage::default();
         eframe::App::save(&mut app, &mut storage);
         let mut reopened = FrameworkApp::new(&ctx);
         assert!(reopened.state.user_presets().is_empty());
@@ -4112,6 +4152,22 @@ mod tests {
         frame(app, ctx, vec![]);
     }
 
+    #[derive(Default)]
+    struct MemoryStorage(std::collections::HashMap<String, String>);
+
+    impl eframe::Storage for MemoryStorage {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.into(), value);
+        }
+        fn remove_string(&mut self, key: &str) {
+            self.0.remove(key);
+        }
+        fn flush(&mut self) {}
+    }
+
     fn rect_of(app: &FrameworkApp, id: ClipId) -> Rect {
         app.clip_rects.iter().find(|(c, _)| *c == id).unwrap().1
     }
@@ -4187,6 +4243,96 @@ mod tests {
         app.timeline_command(TimelineCommand::AddTransition(1));
         app.timeline_command(TimelineCommand::RemoveTransitions);
         assert!(app.state.project.clip(id).unwrap().transition_in.is_none());
+    }
+
+    #[test]
+    fn the_default_transition_is_chosen_in_the_browser_and_used_by_cmd_t() {
+        use framework_core::{Direction, TransitionKind};
+        let (ctx, mut app) = app_with_project();
+        app.browser_tab = BrowserTab::Effects;
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        let id = image_clip(&app);
+        let transition = |app: &FrameworkApp| app.state.project.clip(id).unwrap().transition_in;
+        // Before anything is chosen, the shortcut adds a one second cross dissolve.
+        app.state.selected_clips = vec![id];
+        frame(&mut app, &ctx, vec![key(egui::Key::T, Modifiers::COMMAND)]);
+        let t = transition(&app).unwrap();
+        assert_eq!(
+            (t.kind, t.duration),
+            (TransitionKind::Dissolve, Transition::DEFAULT_DURATION)
+        );
+        assert!(app.state.undo());
+        // Changing the default does not add a transition by itself.
+        let push = Transition {
+            kind: TransitionKind::Push {
+                direction: Direction::Left,
+            },
+            duration: Time::from_seconds(0.5),
+        };
+        app.state.set_default_transition(push);
+        frame(&mut app, &ctx, vec![]);
+        assert!(transition(&app).is_none());
+        frame(&mut app, &ctx, vec![key(egui::Key::T, Modifiers::COMMAND)]);
+        assert_eq!(transition(&app), Some(push));
+        // The menu entry does the same.
+        assert!(app.state.undo());
+        app.timeline_command(TimelineCommand::AddDefaultTransition);
+        assert_eq!(transition(&app), Some(push));
+        // It is saved with the other settings and restored on the next start.
+        let mut storage = MemoryStorage::default();
+        eframe::App::save(&mut app, &mut storage);
+        let mut reopened = FrameworkApp::new(&ctx);
+        assert_eq!(
+            reopened.state.default_transition.kind,
+            TransitionKind::Dissolve
+        );
+        reopened.load_settings(&storage);
+        assert_eq!(reopened.state.default_transition, push);
+        // Storage without it, or with an out-of-range length, is handled.
+        storage.0.clear();
+        reopened.load_settings(&storage);
+        assert_eq!(reopened.state.default_transition, push);
+        eframe::set_value(
+            &mut storage,
+            DEFAULT_TRANSITION_KEY,
+            &Transition {
+                kind: TransitionKind::Zoom,
+                duration: Time::from_seconds(5000.0),
+            },
+        );
+        reopened.load_settings(&storage);
+        assert_eq!(
+            reopened.state.default_transition.duration,
+            Transition::MAX_DURATION
+        );
+    }
+
+    #[test]
+    fn the_default_transition_controls_edit_type_and_length() {
+        let (ctx, mut app) = app_with_project();
+        app.browser_tab = BrowserTab::Effects;
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let rows = app.default_transition_controls.clone();
+        assert_eq!(rows.len(), 2, "type picker and length");
+        let before = app.state.default_transition;
+        // The length is a drag value: dragging it right makes the default longer.
+        let length = rows[1];
+        drag(
+            &mut app,
+            &ctx,
+            length.center(),
+            length.center() + vec2(40.0, 0.0),
+        );
+        assert!(app.state.default_transition.duration > before.duration);
+        assert_eq!(app.state.default_transition.kind, before.kind);
+        // The picker opens a list of the transitions of the browser.
+        frame(&mut app, &ctx, click(rows[0].center()));
+        frame(&mut app, &ctx, vec![]);
+        assert!(egui::Popup::is_any_open(&ctx));
+        assert!(!app.state.dirty, "a setting is not a project edit");
     }
 
     #[test]
