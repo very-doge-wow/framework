@@ -229,9 +229,12 @@ impl FrameworkApp {
     }
 
     /// Restarts the renderer when the project's preview size changed, whether
-    /// its settings were edited or another project was opened.
+    /// its settings were edited or another project was opened. Not while a
+    /// button is held, so dragging a size field restarts it once, not for
+    /// every pixel (a restart drops the decoders and the frame cache).
     fn sync_preview_size(&mut self) {
-        if self.state.project.settings.preview_size() != self.preview_size {
+        let held = self.wake.input(|i| i.pointer.any_down());
+        if !held && self.state.project.settings.preview_size() != self.preview_size {
             self.spawn_preview();
         }
     }
@@ -3781,6 +3784,34 @@ mod tests {
         other.save(&path).unwrap();
         assert!(app.open_project(&path));
         wait_for_preview(&mut app, &ctx, [360, 270]);
+    }
+
+    #[test]
+    fn dragging_a_size_restarts_the_preview_once_when_released() {
+        let (ctx, mut app) = app_with_project();
+        wait_for_preview(&mut app, &ctx, [960, 540]);
+        let at = pos2(10.0, 10.0);
+        frame(
+            &mut app,
+            &ctx,
+            vec![
+                Event::PointerMoved(at),
+                pointer(at, PointerButton::Primary, true),
+            ],
+        );
+        for width in [1900, 1800, 1700] {
+            app.state.change_settings(|s| s.width = width);
+            frame(&mut app, &ctx, vec![]);
+            assert_eq!(app.preview_size, (960, 540), "no restart while held");
+        }
+        frame(
+            &mut app,
+            &ctx,
+            vec![pointer(at, PointerButton::Primary, false)],
+        );
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.preview_size, (850, 540));
+        wait_for_preview(&mut app, &ctx, [850, 540]);
     }
 
     #[test]
