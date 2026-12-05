@@ -91,9 +91,14 @@ pub fn resolve_profile(
     Ok(profile)
 }
 
+/// Lowest video bitrate chosen for a project's own resolution.
+const MIN_BITRATE_KBPS: u32 = 500;
+
 /// The profile for an export. Without `id` the picture is the project's
-/// (resolution rounded down to even sizes, and its frame rate) with the
-/// default profile's bitrate; with `id` it is the profile's. Overrides apply last.
+/// (resolution rounded down to even sizes, and its frame rate). Its bitrate is
+/// that of the built-in profile with the same resolution, or else the default
+/// profile's scaled by the number of pixels. With `id` it is that profile's.
+/// Overrides apply last.
 pub fn resolve_export(
     settings: &ProjectSettings,
     id: Option<&str>,
@@ -103,12 +108,25 @@ pub fn resolve_export(
     bitrate: Option<u32>,
 ) -> Result<ExportProfile> {
     let Some(id) = id else {
+        let width = width.unwrap_or((settings.width & !1).max(2));
+        let height = height.unwrap_or((settings.height & !1).max(2));
+        let same_size = |p: &ExportProfile| (p.video.width, p.video.height) == (width, height);
+        let base = ExportProfile::builtin().into_iter().find(same_size);
+        let default = ExportProfile::default_profile();
+        let scaled = |p: &ExportProfile| {
+            let area = |w: u32, h: u32| u64::from(w) * u64::from(h);
+            let kbps = u64::from(p.video.bitrate_kbps) * area(width, height)
+                / area(p.video.width, p.video.height);
+            u32::try_from(kbps)
+                .unwrap_or(u32::MAX)
+                .max(MIN_BITRATE_KBPS)
+        };
         let mut profile = resolve_profile(
-            &ExportProfile::default_profile().id,
-            width.or(Some((settings.width & !1).max(2))),
-            height.or(Some((settings.height & !1).max(2))),
+            &base.as_ref().unwrap_or(&default).id,
+            Some(width),
+            Some(height),
             fps,
-            bitrate,
+            bitrate.or_else(|| base.is_none().then(|| scaled(&default))),
         )?;
         if fps.is_none() {
             profile.video.frame_rate = settings.frame_rate;

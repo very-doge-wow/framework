@@ -56,11 +56,26 @@ fn exports_follow_the_project_unless_a_profile_is_named() {
     let p = resolve_export(&settings, Some("720p30"), None, None, None, None).unwrap();
     assert_eq!((p.video.width, p.video.height), (1280, 720));
     assert!(resolve_export(&settings, Some("nope"), None, None, None, None).is_err());
-    // Odd sizes in the project are rounded down to what the encoder accepts.
+    // Odd sizes in the project are rounded down to what the encoder accepts,
+    // and the bitrate follows the number of pixels.
     settings.width = 1001;
     settings.height = 563;
     let p = resolve_export(&settings, None, None, None, None, None).unwrap();
     assert_eq!((p.video.width, p.video.height), (1000, 562));
+    assert_eq!(
+        u64::from(p.video.bitrate_kbps),
+        12_000_u64 * 1000 * 562 / (1920 * 1080)
+    );
+    // A size with a preset has its bitrate: 4K is not starved at 12 Mbit/s.
+    settings.width = 3840;
+    settings.height = 2160;
+    let p = resolve_export(&settings, None, None, None, None, None).unwrap();
+    assert_eq!(p.video.bitrate_kbps, 45_000);
+    // The bitrate of tiny pictures does not drop to nothing.
+    settings.width = 16;
+    settings.height = 16;
+    let p = resolve_export(&settings, None, None, None, None, None).unwrap();
+    assert_eq!(p.video.bitrate_kbps, 500);
 }
 
 #[test]

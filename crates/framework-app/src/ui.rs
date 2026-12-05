@@ -2793,10 +2793,11 @@ fn export_settings_editor(
         .show(ui, |ui| {
             ui.label("Picture");
             ui.horizontal(|ui| {
+                let encoded = encodable_size(settings);
                 ui.label(format!(
                     "{} × {} px ({}) · {} fps",
-                    settings.width,
-                    settings.height,
+                    encoded.0,
+                    encoded.1,
                     settings.aspect_label(),
                     settings.frame_rate
                 ));
@@ -2816,6 +2817,11 @@ fn export_settings_editor(
             ui.end_row();
         });
     button
+}
+
+/// The size that is exported: even dimensions, as H.264 with 4:2:0 chroma requires.
+fn encodable_size(settings: &framework_core::ProjectSettings) -> (u32, u32) {
+    ((settings.width & !1).max(2), (settings.height & !1).max(2))
 }
 
 /// Drag value and common presets for a frame rate.
@@ -3826,6 +3832,14 @@ mod tests {
     fn the_export_dialog_shows_the_picture_and_opens_the_project_settings() {
         let (ctx, mut app) = app_with_project();
         app.state.change_settings(|s| s.set_aspect(1, 1));
+        assert_eq!(
+            encodable_size(&framework_core::ProjectSettings {
+                width: 1001,
+                height: 1,
+                ..Default::default()
+            }),
+            (1000, 2)
+        );
         app.export_window = true;
         frame(&mut app, &ctx, vec![]);
         frame(&mut app, &ctx, vec![]);
