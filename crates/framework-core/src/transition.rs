@@ -279,25 +279,17 @@ impl Cut<'_> {
 }
 
 impl Track {
-    /// The transitions that apply on this lane. Where a clip starts while the
-    /// previous one still plays, the overlap is the transition (a cross
-    /// dissolve unless the clip has another). Where a clip starts exactly where
-    /// the previous one ends, its transition is centred on the cut, and
-    /// shortened to at most half of either clip, so neighbouring transitions
-    /// never overlap.
+    /// The transitions that apply on this lane: those on clips that start
+    /// exactly where the previous clip ends. Each is shortened to at most
+    /// half of either clip, so neighbouring transitions never overlap.
     pub fn cuts(&self) -> impl Iterator<Item = Cut<'_>> {
-        // How much of clip `i`'s start the transition where it begins uses
-        // (zero without one), and how much of the previous clip's end: the
-        // overlap on both sides, or the requested half length of a centred
-        // transition, which neither clip can give more of than it has.
+        // Requested half length of the transition where clip `i` starts.
         let requested = |i: usize| -> i64 {
             match (
                 i.checked_sub(1).and_then(|p| self.clips.get(p)),
                 self.clips.get(i),
             ) {
-                (Some(prev), Some(clip)) if clip.start < prev.end() => {
-                    self.overlap_before(i).flicks()
-                }
+                // Neither half can exceed the clip on its side.
                 (Some(prev), Some(clip)) if prev.end() == clip.start => clip
                     .transition_in
                     .map_or(0, |t| t.duration.flicks().max(0) / 2)
@@ -306,18 +298,13 @@ impl Track {
                 _ => 0,
             }
         };
-        let overlaps = |i: usize| i > 0 && self.overlap_before(i) > Time::ZERO;
         // A clip's length is shared between the transitions at its two ends:
         // each may use all of it that the other leaves. If both don't fit, the
         // shorter keeps its length (up to half the clip) and the longer gets the rest.
-        // An overlap is fixed by where the clips are, so it keeps its length
-        // and the transition on the other side gets what is left.
-        let share = |clip: &Clip, this: i64, other: i64, other_overlaps: bool| -> i64 {
+        let share = |clip: &Clip, this: i64, other: i64| -> i64 {
             let length = clip.duration.flicks().max(0);
             if this + other <= length {
                 this
-            } else if other_overlaps {
-                (length - other).max(0)
             } else if this <= other {
                 this.min(length / 2)
             } else {
@@ -331,32 +318,17 @@ impl Track {
                 let [outgoing, incoming] = pair else {
                     return None;
                 };
-                if incoming.start < outgoing.end() {
-                    let transition = Transition {
-                        duration: self.overlap_before(i + 1),
-                        ..incoming
-                            .transition_in
-                            .unwrap_or_else(|| Transition::new(TransitionKind::Dissolve))
-                    };
-                    let (start, end) = (incoming.start, outgoing.end());
-                    return Some(Cut {
-                        outgoing,
-                        incoming,
-                        transition,
-                        start,
-                        at: Time::from_flicks((start.flicks() + end.flicks()) / 2),
-                        end,
-                    });
-                }
                 let transition = incoming.transition_in?;
                 if outgoing.end() != incoming.start {
                     return None;
                 }
                 let this = requested(i + 1);
-                let half = Time::from_flicks(
-                    this.min(share(outgoing, this, requested(i), overlaps(i)))
-                        .min(share(incoming, this, requested(i + 2), overlaps(i + 2))),
-                );
+                let half =
+                    Time::from_flicks(this.min(share(outgoing, this, requested(i))).min(share(
+                        incoming,
+                        this,
+                        requested(i + 2),
+                    )));
                 if half <= Time::ZERO {
                     return None;
                 }
@@ -376,20 +348,11 @@ impl Track {
         self.cuts().find(|c| c.contains(t))
     }
 
-    /// Whether `clip` starts while the previous clip still plays, so that
-    /// the length of its transition is the overlap and not a setting.
-    pub fn is_overlapped(&self, clip: &Clip) -> bool {
-        self.clips
-            .iter()
-            .any(|c| c.id != clip.id && c.start < clip.start && c.end() > clip.start)
-    }
-
-    /// The cut where `clip` begins, if the previous clip ends exactly there
-    /// or is still playing.
+    /// The cut where `clip` begins, if the previous clip ends exactly there.
     pub fn has_cut_before(&self, clip: &Clip) -> bool {
         self.clips
             .iter()
-            .any(|c| c.id != clip.id && c.start < clip.start && c.end() >= clip.start)
+            .any(|c| c.end() == clip.start && c.id != clip.id)
     }
 }
 
@@ -465,48 +428,11 @@ mod tests {
         assert_eq!((cuts[0].end, cuts[1].start), (s(4.8), s(4.8)));
 
         // Moving the incoming clip away keeps but disables the transition.
-        p.tracks[0].clips[2].start = s(6.0);
         p.tracks[0].clips[1].start = s(4.5);
         assert_eq!(p.tracks[0].cuts().count(), 0);
         assert!(p.clip(b).unwrap().transition_in.is_some());
         p.set_transitions(&[b], None).unwrap();
         assert!(p.clip(b).unwrap().transition_in.is_none());
-    }
-
-    #[test]
-    fn an_overlap_is_a_transition_of_its_own_length() {
-        let (mut p, [a, b, c]) = lane();
-        // b starts 0.5 s before a ends; without a transition of its own the
-        // overlap is a cross dissolve.
-        p.tracks[0].clips[1].start = s(3.5);
-        assert!(p.tracks[0].layout_is_valid());
-        let cuts: Vec<_> = p.tracks[0].cuts().collect();
-        assert_eq!(cuts.len(), 1);
-        let cut = cuts[0];
-        assert_eq!((cut.outgoing.id, cut.incoming.id), (a, b));
-        assert_eq!((cut.start, cut.at, cut.end), (s(3.5), s(3.75), s(4.0)));
-        assert_eq!(cut.transition.kind, TransitionKind::Dissolve);
-        assert_eq!(cut.transition.duration, s(0.5));
-        assert!((cut.progress(s(3.75)) - 0.5).abs() < 1e-9);
-        // The clip's transition sets the type but never the length.
-        let mut star = Transition::new(TransitionKind::Zoom);
-        star.duration = s(3.0);
-        p.tracks[0].clips[1].transition_in = Some(star);
-        let cut = p.tracks[0].cuts().next().unwrap();
-        assert_eq!(cut.transition.kind, TransitionKind::Zoom);
-        assert_eq!((cut.start, cut.end), (s(3.5), s(4.0)));
-        // A transition can be added where a clip overlaps the previous one.
-        p.tracks[0].clips[1].transition_in = None;
-        p.set_transitions(&[b], Some(star)).unwrap();
-        // The next cut shares what is left of b: c touches b's end and asks
-        // for more than b has left after the 0.5 s overlap.
-        p.tracks[0].clips[2].start = p.clip(b).unwrap().end();
-        p.tracks[0].clips[2].transition_in = Some(star);
-        let cuts: Vec<_> = p.tracks[0].cuts().collect();
-        assert_eq!(cuts.len(), 2);
-        assert_eq!((cuts[0].start, cuts[0].end), (s(3.5), s(4.0)));
-        assert!(cuts[1].start >= cuts[0].end, "{:?} {:?}", cuts[0], cuts[1]);
-        assert_eq!(cuts[1].at, p.clip(c).unwrap().start);
     }
 
     #[test]

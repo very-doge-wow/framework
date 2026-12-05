@@ -85,12 +85,10 @@ publishes a tagged release.
         the length of every new transition; saved with the user settings, not
         in the project.
   - [x] Dragging a clip onto the edge of its neighbour on the same lane
-        overlaps the two, and the overlap is the transition: it has the
-        length of the overlap (a cross dissolve, or the default transition's
-        type), is shown live while dragging, plays in preview and export,
-        and is one undo step. The type can be changed in the inspector; the
-        length is set by the clips' positions. Dragging a clip over more
-        than an edge is still refused. Project format version 8.
+        trims both clips by half of the overlap each, so that they meet in the
+        middle of it, and adds the default transition there with the length
+        of the overlap: one undo step, shown live while dragging. Dragging
+        over more than an edge is still refused.
   - [x] Clip fade in and fade out: draggable handles on each clip, "Fade
         in/out to playhead" and "Remove fades"; fades video opacity and audio
         volume in preview and export.

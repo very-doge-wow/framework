@@ -508,8 +508,14 @@ fn fading_video_scales_its_opacity() {
 
 /// Red then blue full-frame pictures on one lane, cut at the returned time.
 fn two_colours(kind: framework_core::TransitionKind) -> (Project, Time) {
+    // Tests run in parallel: each call writes pictures of its own.
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let f = fixtures();
-    let (red, blue) = (f.dir.join("red.png"), f.dir.join("blue.png"));
+    let (red, blue) = (
+        f.dir.join(format!("red-{n}.png")),
+        f.dir.join(format!("blue-{n}.png")),
+    );
     synthetic::write_test_png(&red, (16, 8), [200, 0, 0]).unwrap();
     synthetic::write_test_png(&blue, (16, 8), [0, 0, 200]).unwrap();
     let mut p = Project::new("transition");
@@ -597,6 +603,30 @@ fn transitions_blend_the_two_clips() {
 }
 
 #[test]
+fn dropping_a_clip_on_its_neighbour_blends_exactly_the_overlap() {
+    use framework_core::{Transition, TransitionKind as K};
+    let s = Time::from_seconds;
+    let (mut p, cut) = two_colours(K::Dissolve);
+    let lane = p.tracks.iter().position(|t| t.clips.len() == 2).unwrap();
+    let (red, blue) = (p.tracks[lane].clips[0].id, p.tracks[lane].clips[1].id);
+    p.tracks[lane].clips[1].transition_in = None;
+    // Blue dropped 1 s onto red: the clips are trimmed to meet 0.5 s earlier.
+    p.move_clips_blending(&[blue], s(-1.0), Transition::new(K::Dissolve))
+        .unwrap();
+    let meet = cut - s(0.5);
+    assert_eq!(p.clip(red).unwrap().end(), meet);
+    assert_eq!(p.clip(blue).unwrap().start, meet);
+    // Red until the overlap starts, blue from where it ends, and the two
+    // blended evenly at the meeting point between them.
+    assert!(near(pixel(&p, cut - s(1.2), 8), [200, 0, 0]));
+    assert!(near(pixel(&p, cut - s(1.0), 8), [200, 0, 0]));
+    assert!(near(pixel(&p, meet, 8), [100, 0, 100]));
+    assert!(near(pixel(&p, cut - s(0.75), 8), [150, 0, 50]));
+    assert!(near(pixel(&p, cut, 8), [0, 0, 200]));
+    assert!(near(pixel(&p, cut + s(0.2), 8), [0, 0, 200]));
+}
+
+#[test]
 fn audio_transitions_crossfade_with_equal_power() {
     let f = fixtures();
     let mut p = Project::new("crossfade");
@@ -626,69 +656,6 @@ fn audio_transitions_crossfade_with_equal_power() {
     assert!((ratio - std::f32::consts::SQRT_2).abs() < 0.05, "{ratio}");
     let before = Time::from_seconds(0.8);
     assert!((rms(&p, before) / rms(&plain, before) - 1.0).abs() < 0.01);
-}
-
-#[test]
-fn overlapping_clips_play_as_a_transition_of_the_overlap() {
-    use framework_core::TransitionKind as K;
-    let s = Time::from_seconds;
-    // Red then blue, touching: drag blue back by 1 s so the two overlap.
-    let (mut p, cut) = two_colours(K::Dissolve);
-    let lane = p.tracks.iter().position(|t| t.clips.len() == 2).unwrap();
-    let blue = p.tracks[lane].clips[1].id;
-    p.tracks[lane].clips[1].transition_in = None;
-    p.move_clips(&[blue], s(-1.0), 0).unwrap();
-    let (from, to) = (cut - s(1.0), cut);
-    assert!(near(pixel(&p, from - s(0.1), 8), [200, 0, 0]));
-    assert!(near(pixel(&p, from, 8), [200, 0, 0]));
-    // Halfway through the overlap both pictures are equally visible.
-    assert!(near(pixel(&p, from + s(0.5), 8), [100, 0, 100]));
-    assert!(near(pixel(&p, from + s(0.25), 8), [150, 0, 50]));
-    assert!(near(pixel(&p, to, 8), [0, 0, 200]));
-    assert!(near(pixel(&p, to + s(0.5), 8), [0, 0, 200]));
-    // The clip's own transition sets the look but not the length.
-    let zoom = framework_core::Transition::new(K::Zoom);
-    p.set_transitions(&[blue], Some(zoom)).unwrap();
-    assert!(near(pixel(&p, from + s(0.5), 8), [100, 0, 100]));
-    assert!(near(pixel(&p, from - s(0.05), 8), [200, 0, 0]));
-    assert!(near(pixel(&p, to + s(0.05), 8), [0, 0, 200]));
-}
-
-#[test]
-fn overlapping_audio_crossfades_over_the_overlap() {
-    let f = fixtures();
-    let mut p = Project::new("overlap");
-    let wav = asset(&mut p, &f.wav);
-    let a1 = p.default_track_for(MediaKind::Audio);
-    let id = p.append_media(a1, wav).unwrap();
-    let cut = Time::from_seconds(1.5);
-    let b = p.split_clips(&[id], cut)[0];
-    let rms = |p: &Project, t: Time| {
-        let mut buf = vec![0.0f32; 480 * 2];
-        AudioMixer::new(48_000)
-            .mix(p, t.to_samples(48_000), &mut buf)
-            .unwrap();
-        (buf.iter().map(|s| s * s).sum::<f32>() / buf.len() as f32).sqrt()
-    };
-    let plain = p.clone();
-    // The second half starts 0.5 s early and plays the same signal there, so
-    // that the two parts are the continuous original during the overlap.
-    let lane = p.locate(b).unwrap().0;
-    let early = Time::from_seconds(1.0);
-    let clip = &mut p.tracks[lane].clips[1];
-    clip.duration += clip.start - early;
-    clip.source_in = early;
-    clip.start = early;
-    assert!(p.tracks[lane].layout_is_valid());
-    let at = |s: f64| Time::from_seconds(s);
-    // Equal-power gains add up to √2 in the middle of the overlap.
-    let ratio = rms(&p, at(1.25)) / rms(&plain, at(1.25));
-    assert!((ratio - std::f32::consts::SQRT_2).abs() < 0.05, "{ratio}");
-    // Outside the overlap each part plays alone.
-    for t in [0.5, 0.95, 1.55, 2.0] {
-        let ratio = rms(&p, at(t)) / rms(&plain, at(t));
-        assert!((ratio - 1.0).abs() < 0.01, "{t}: {ratio}");
-    }
 }
 
 fn rgb(img: &framework_media::RgbaImage, x: u32, y: u32) -> [u8; 3] {
