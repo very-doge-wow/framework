@@ -258,7 +258,7 @@ impl PresetBrowser {
     /// The window `title` around the browser, as small as its contents while
     /// the browser is collapsed and resizable while it is expanded.
     pub fn window<'a>(&self, title: &'a str) -> egui::Window<'a> {
-        let id = egui::Id::new((title, self.generation));
+        let id = egui::Id::unique((title, self.generation));
         let window = egui::Window::new(title).id(id).resizable(self.open);
         match self.window_pos {
             Some(pos) => window.default_pos(pos),
