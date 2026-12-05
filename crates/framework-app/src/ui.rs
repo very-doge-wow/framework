@@ -5118,6 +5118,37 @@ mod tests {
     }
 
     #[test]
+    fn transitions_drop_onto_an_overlap_and_keep_its_length() {
+        let (ctx, mut app) = app_with_project();
+        app.browser_tab = BrowserTab::Effects;
+        app.snapping = false;
+        frame(&mut app, &ctx, vec![]);
+        let id = image_clip(&app);
+        let r = rect_of(&app, id);
+        drag(&mut app, &ctx, r.center(), r.center() - vec2(40.0, 0.0));
+        let length = |app: &FrameworkApp| {
+            let cut = app.state.project.tracks[0].cuts().next().unwrap();
+            (cut.end - cut.start, cut.transition.kind)
+        };
+        let (overlap, _) = length(&app);
+        frame(&mut app, &ctx, vec![]);
+        let r = rect_of(&app, id);
+        let at = egui::pos2(r.left() + 4.0, r.center().y);
+        frame(&mut app, &ctx, vec![Event::PointerMoved(at)]);
+        egui::DragAndDrop::set_payload(&ctx, TransitionPayload(8));
+        frame(&mut app, &ctx, vec![Event::PointerMoved(at)]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![pointer(at, PointerButton::Primary, false)],
+        );
+        let (now, kind) = length(&app);
+        assert_eq!(kind, BROWSER_TRANSITIONS[8]);
+        assert_eq!(now, overlap, "the clips decide how long it is");
+        assert_eq!(app.state.selected_transition, Some(id));
+    }
+
+    #[test]
     fn transition_previews_paint_every_kind() {
         let ctx = egui::Context::default();
         let mut out = ctx.run_ui(input(vec![]), |ui| {
