@@ -951,6 +951,43 @@ mod tests {
     }
 
     #[test]
+    fn a_video_and_its_audio_blend_together() {
+        use crate::TransitionKind;
+        let dissolve = Transition::new(TransitionKind::Dissolve);
+        // Two video clips with sound, each linked to its audio on an audio lane.
+        let mut p = Project::new("t");
+        let video = p.add_media(asset(MediaKind::Video, Some(3.0), true));
+        let first = p.place_media_at(video, s(0.0)).unwrap();
+        assert_eq!(first.len(), 2, "video and its audio");
+        let (va, audio_a) = (first[0], first[1]);
+        // The second pair goes on the same two lanes, right after the first.
+        let lane = |id: ClipId| p.tracks[p.locate(id).unwrap().0].id;
+        let (video_lane, audio_lane) = (lane(va), lane(audio_a));
+        let group = Some(GroupId::new());
+        let mut vclip = Clip::new(video, s(3.0), s(0.0), s(3.0));
+        vclip.group = group;
+        vclip.audio_detached = true;
+        let mut aclip = Clip::new(video, s(3.0), s(0.0), s(3.0));
+        aclip.group = group;
+        let vb = p.add_clip(video_lane, vclip).unwrap();
+        let audio_b = p.add_clip(audio_lane, aclip).unwrap();
+        // Dragging the second pair back by 1 s overlaps both lanes by the same amount.
+        p.move_clips_blending(&[vb], s(-1.0), dissolve).unwrap();
+        assert_eq!(p.clip(vb).unwrap().start, s(3.0));
+        assert_eq!(p.clip(audio_b).unwrap().start, s(3.0));
+        for id in [vb, audio_b] {
+            let t = p.clip(id).unwrap().transition_in.unwrap();
+            assert_eq!(t.duration, s(1.0));
+        }
+        for id in [va, audio_a] {
+            assert!(p.clip(id).unwrap().transition_in.is_none());
+        }
+        let audio = p.locate(audio_b).unwrap().0;
+        assert_eq!(p.tracks[audio].kind, TrackKind::Audio);
+        assert_eq!(p.tracks[audio].cuts().count(), 1);
+    }
+
+    #[test]
     fn remove_with_and_without_ripple() {
         let (mut p, a, b) = project();
         let mut q = p.clone();
