@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use framework_core::{ExportProfile, MediaAsset, Project, Rational, SaveMode};
+use framework_core::{ExportProfile, MediaAsset, Project, ProjectSettings, Rational, SaveMode};
 use std::ffi::OsStr;
 use std::io::Write;
 use std::path::PathBuf;
@@ -41,9 +41,10 @@ pub enum Command {
         project: PathBuf,
         #[arg(short, long)]
         output: PathBuf,
-        /// Built-in profile id (see `profiles`).
-        #[arg(short, long, default_value = "1080p30")]
-        profile: String,
+        /// Built-in profile id (see `profiles`). Without it the export has the
+        /// project's resolution and frame rate; with it, the profile's.
+        #[arg(short, long)]
+        profile: Option<String>,
         #[arg(long)]
         width: Option<u32>,
         #[arg(long)]
@@ -88,6 +89,41 @@ pub fn resolve_profile(
         bail!("frame rate and bitrate must be positive");
     }
     Ok(profile)
+}
+
+/// The profile for an export. Without `id` the picture is the project's
+/// (resolution rounded down to even sizes, and its frame rate) with the
+/// default profile's bitrate; with `id` it is the profile's. Overrides apply last.
+pub fn resolve_export(
+    settings: &ProjectSettings,
+    id: Option<&str>,
+    width: Option<u32>,
+    height: Option<u32>,
+    fps: Option<u32>,
+    bitrate: Option<u32>,
+) -> Result<ExportProfile> {
+    let Some(id) = id else {
+        let mut profile = resolve_profile(
+            &ExportProfile::default_profile().id,
+            width.or(Some((settings.width & !1).max(2))),
+            height.or(Some((settings.height & !1).max(2))),
+            fps,
+            bitrate,
+        )?;
+        if fps.is_none() {
+            profile.video.frame_rate = settings.frame_rate;
+        }
+        return Ok(profile);
+    };
+    resolve_profile(id, width, height, fps, bitrate)
+}
+
+/// True if the export's picture has a noticeably different shape than the project's.
+fn aspect_differs(settings: &ProjectSettings, profile: &ExportProfile) -> bool {
+    let ratio = |w: u32, h: u32| f64::from(w) / f64::from(h.max(1));
+    let project = ratio(settings.width, settings.height);
+    let export = ratio(profile.video.width, profile.video.height);
+    (export - project).abs() > project * 0.01
 }
 
 pub fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
@@ -135,6 +171,15 @@ pub fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
         Command::Info { project } => {
             let project = Project::load(&project)?;
             writeln!(out, "{}: {}", project.name, project.duration())?;
+            let s = &project.settings;
+            writeln!(
+                out,
+                "  picture: {}x{} ({}) @ {} fps",
+                s.width,
+                s.height,
+                s.aspect_label(),
+                s.frame_rate
+            )?;
             for track in &project.tracks {
                 writeln!(
                     out,
@@ -160,8 +205,26 @@ pub fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
             fps,
             bitrate,
         } => {
-            let profile = resolve_profile(&profile, width, height, fps, bitrate)?;
             let project = Project::load(&project)?;
+            let explicit = width.is_some() || height.is_some() || profile.is_some();
+            let profile = resolve_export(
+                &project.settings,
+                profile.as_deref(),
+                width,
+                height,
+                fps,
+                bitrate,
+            )?;
+            if explicit && aspect_differs(&project.settings, &profile) {
+                eprintln!(
+                    "warning: the project is {}x{} but the export is {}x{}; \
+                     the picture is composed for the export size",
+                    project.settings.width,
+                    project.settings.height,
+                    profile.video.width,
+                    profile.video.height
+                );
+            }
             let cancel = AtomicBool::new(false);
             let mut last = -1;
             framework_media::export(&project, &profile, &output, &cancel, |p| {

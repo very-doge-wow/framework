@@ -111,6 +111,13 @@ publishes a tagged release.
 - [x] Export UX: profile picker, custom profile editor (resolution, fps,
       bitrate), saved user presets, background rendering with progress and
       cancel. — [#7](https://github.com/very-doge-wow/framework/issues/7)
+- [x] Project settings: the target resolution (aspect ratio, resolution,
+      width and height) and frame rate and the preview resolution and frame
+      rate are saved in the project (File → Project settings…). The preview
+      has the aspect ratio of the target instead of always 16:9, and the
+      export, in the app and on the command line, uses the project's picture
+      format, so what the preview shows is what is rendered. Choosing an
+      export preset sets the project's picture. — [#56](https://github.com/very-doge-wow/framework/issues/56)
 - [x] `.fwk` project file: Save (references) and Collect and save (embedded
       media). — [#22](https://github.com/very-doge-wow/framework/issues/22)
 - [ ] Open `.fwk` projects by double-click: OS file association on macOS,

@@ -1,6 +1,6 @@
 use framework_core::{
-    Clip, ClipId, ExportProfile, Generator, MediaAsset, MediaId, Project, ProjectError, SaveMode,
-    Time, TrackId, TrackKind, Transform, Transition, TransitionKind,
+    Clip, ClipId, ExportProfile, Generator, MediaAsset, MediaId, Project, ProjectError,
+    ProjectSettings, SaveMode, Time, TrackId, TrackKind, Transform, Transition, TransitionKind,
 };
 use std::path::{Path, PathBuf};
 
@@ -67,7 +67,7 @@ impl Default for EditorState {
 
 impl EditorState {
     pub fn new(project: Project) -> Self {
-        Self {
+        let mut state = Self {
             project,
             project_path: None,
             playhead: Time::ZERO,
@@ -85,7 +85,9 @@ impl EditorState {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             gesture: None,
-        }
+        };
+        state.follow_project_picture();
+        state
     }
 
     pub fn title(&self) -> String {
@@ -729,11 +731,57 @@ impl EditorState {
         }
     }
 
-    /// Loads preset `index` into the export settings.
+    /// Loads preset `index` into the export settings. The preset's picture
+    /// format becomes the project's, so the preview shows what will be exported.
     pub fn choose_profile(&mut self, index: usize) {
         if let Some(p) = self.profiles.get(index) {
             self.export_settings = p.clone();
             self.export_profile = Some(index);
+            let v = p.video.clone();
+            self.change_settings(|s| {
+                (s.width, s.height, s.frame_rate) = (v.width, v.height, v.frame_rate);
+            });
+        }
+    }
+
+    /// Changes the project's picture format or preview settings. Like the
+    /// media bin this is not an undo step, but it marks the project as
+    /// changed. The export follows the picture format: its resolution and
+    /// frame rate are always the project's.
+    pub fn change_settings(&mut self, f: impl FnOnce(&mut ProjectSettings)) -> bool {
+        let before = self.project.settings.clone();
+        f(&mut self.project.settings);
+        if self.project.settings == before {
+            return false;
+        }
+        self.dirty = true;
+        self.status = "Changed project settings".into();
+        self.follow_project_picture();
+        true
+    }
+
+    /// Makes the export's resolution and frame rate those of the project. An
+    /// unmodified preset moves on to the preset with the new picture format
+    /// (with its bitrate) if there is one; settings the user changed stay
+    /// custom, keeping their bitrate, unless a preset matches them exactly.
+    fn follow_project_picture(&mut self) {
+        let unmodified = self.export_profile.is_some();
+        let s = &self.project.settings;
+        let picture = (s.width, s.height, s.frame_rate);
+        let v = &mut self.export_settings.video;
+        (v.width, v.height, v.frame_rate) = picture;
+        self.sync_custom_profile();
+        if self.export_profile.is_some() {
+            return;
+        }
+        let export = &self.export_settings.video;
+        let found = self.profiles.iter().position(|p| {
+            let v = &p.video;
+            (v.width, v.height, v.frame_rate) == picture && (unmodified || v == export)
+        });
+        if let Some(i) = found {
+            self.export_settings = self.profiles[i].clone();
+            self.export_profile = Some(i);
         }
     }
 
@@ -751,6 +799,7 @@ impl EditorState {
         let presets = self.user_presets().to_vec();
         *self = other;
         self.set_user_presets(presets);
+        self.follow_project_picture();
     }
 
     pub fn set_user_presets(&mut self, presets: Vec<ExportProfile>) {
@@ -1045,6 +1094,77 @@ mod tests {
         assert_eq!(s.profiles.len(), builtin + 1);
         s.replace(EditorState::default());
         assert_eq!(s.user_presets().len(), 1);
+    }
+
+    #[test]
+    fn the_export_follows_the_project_picture() {
+        let mut s = EditorState::default();
+        let preset =
+            |s: &EditorState, id: &str| s.profiles.iter().position(|p| p.id == id).unwrap();
+        assert_eq!(s.selected_profile().id, "1080p30");
+        // No change, no unsaved changes.
+        assert!(!s.change_settings(|_| {}));
+        assert!(!s.dirty);
+        // A preset follows the picture to the preset with that format.
+        assert!(s.change_settings(|p| p.set_aspect(9, 16)));
+        assert!(s.dirty);
+        assert_eq!(s.export_profile, Some(preset(&s, "vertical-1080p30")));
+        assert_eq!(s.selected_profile().video.bitrate_kbps, 12_000);
+        s.change_settings(|p| p.set_short_side(720));
+        assert_eq!(s.selected_profile().id, "vertical-720p30");
+        // Preview settings are part of the project but do not touch the export.
+        let before = s.export_settings.clone();
+        assert!(s.change_settings(|p| p.preview.max_fps = Some(15)));
+        assert_eq!(s.export_settings, before);
+        // A size without a preset is custom and keeps the bitrate of the
+        // preset it came from.
+        s.change_settings(|p| p.width = 700);
+        assert_eq!(s.export_profile, None);
+        assert_eq!(s.selected_profile().name, "Custom");
+        assert_eq!(s.selected_profile().video.width, 700);
+        assert_eq!(s.selected_profile().video.bitrate_kbps, 6_000);
+        // A custom bitrate stays when the picture changes again, even to the
+        // size of a preset, because the settings were changed by hand.
+        s.export_settings.video.bitrate_kbps = 1234;
+        s.change_settings(|p| p.width = 720);
+        assert_eq!(s.export_profile, None);
+        assert_eq!(s.selected_profile().video.bitrate_kbps, 1234);
+        assert_eq!(s.selected_profile().video.width, 720);
+        // Settings that match a preset exactly select it.
+        s.export_settings.video.bitrate_kbps = 6_000;
+        s.change_settings(|p| p.frame_rate = framework_core::Rational::new(25, 1));
+        s.change_settings(|p| p.frame_rate = framework_core::Rational::new(30, 1));
+        assert_eq!(s.selected_profile().id, "vertical-720p30");
+        // Choosing a preset sets the project's picture; the preview settings stay.
+        s.choose_profile(preset(&s, "square-1080p30"));
+        let p = &s.project.settings;
+        assert_eq!((p.width, p.height), (1080, 1080));
+        assert_eq!(p.preview.max_fps, Some(15));
+        s.choose_profile(preset(&s, "1080p60"));
+        assert_eq!(
+            s.project.settings.frame_rate,
+            framework_core::Rational::new(60, 1)
+        );
+    }
+
+    #[test]
+    fn opening_a_project_selects_the_export_for_its_picture() {
+        let mut s = EditorState::default();
+        s.save_preset("Mine");
+        let mut vertical = Project::new("v");
+        vertical.settings.set_aspect(9, 16);
+        s.replace(EditorState::new(vertical));
+        assert_eq!(s.selected_profile().id, "vertical-1080p30");
+        assert_eq!(s.user_presets().len(), 1, "user presets are kept");
+        // A project in a format without a preset gets custom settings.
+        let mut odd = Project::new("o");
+        odd.settings.width = 1000;
+        odd.settings.height = 600;
+        s.replace(EditorState::new(odd));
+        assert_eq!(s.selected_profile().name, "Custom");
+        assert_eq!(s.selected_profile().video.width, 1000);
+        s.replace(EditorState::default());
+        assert_eq!(s.selected_profile().id, "1080p30");
     }
 
     #[test]

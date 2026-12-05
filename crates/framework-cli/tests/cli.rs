@@ -1,5 +1,5 @@
 use clap::Parser;
-use framework_cli::{Cli, resolve_profile, run};
+use framework_cli::{Cli, resolve_export, resolve_profile, run};
 use std::path::PathBuf;
 
 fn dir() -> PathBuf {
@@ -37,6 +37,69 @@ fn resolve_profile_overrides_and_validation() {
     assert!(resolve_profile("720p30", Some(641), None, None, None).is_err());
     assert!(resolve_profile("720p30", None, None, Some(0), None).is_err());
     assert!(resolve_profile("720p30", None, None, None, Some(0)).is_err());
+}
+
+#[test]
+fn exports_follow_the_project_unless_a_profile_is_named() {
+    use framework_core::{ProjectSettings, Rational};
+    let mut settings = ProjectSettings::default();
+    settings.set_aspect(9, 16);
+    settings.frame_rate = Rational::new(24, 1);
+    let p = resolve_export(&settings, None, None, None, None, None).unwrap();
+    assert_eq!((p.video.width, p.video.height), (1080, 1920));
+    assert_eq!(p.video.frame_rate, Rational::new(24, 1));
+    assert_eq!(p.video.bitrate_kbps, 12_000);
+    // Overrides still win, and a named profile is used as it is.
+    let p = resolve_export(&settings, None, Some(540), None, Some(60), Some(900)).unwrap();
+    assert_eq!((p.video.width, p.video.height), (540, 1920));
+    assert_eq!((p.video.frame_rate.num, p.video.bitrate_kbps), (60, 900));
+    let p = resolve_export(&settings, Some("720p30"), None, None, None, None).unwrap();
+    assert_eq!((p.video.width, p.video.height), (1280, 720));
+    assert!(resolve_export(&settings, Some("nope"), None, None, None, None).is_err());
+    // Odd sizes in the project are rounded down to what the encoder accepts.
+    settings.width = 1001;
+    settings.height = 563;
+    let p = resolve_export(&settings, None, None, None, None, None).unwrap();
+    assert_eq!((p.video.width, p.video.height), (1000, 562));
+}
+
+#[test]
+fn a_vertical_project_exports_vertically_by_default() {
+    let d = dir();
+    let image = d.join("vertical.png");
+    framework_media::synthetic::write_test_png(&image, (16, 16), [1, 2, 3]).unwrap();
+    let project = d.join("vertical.fwk");
+    let mut p = framework_core::Project::new("Vertical");
+    p.settings.width = 36;
+    p.settings.height = 64;
+    p.settings.frame_rate = framework_core::Rational::new(10, 1);
+    let info = framework_media::probe(&image).unwrap();
+    let media = p.add_media(framework_core::MediaAsset::new(image, info));
+    p.place_media(media).unwrap();
+    p.save(&project).unwrap();
+    let project = project.to_str().unwrap();
+    let info = exec(&["info", project]).unwrap();
+    assert!(info.contains("picture: 36x64 (9:16) @ 10 fps"), "{info}");
+
+    let out = d.join("vertical.mp4");
+    exec(&["export", project, "-o", out.to_str().unwrap()]).unwrap();
+    let v = framework_media::probe(&out).unwrap().video.unwrap();
+    assert_eq!((v.width, v.height), (36, 64));
+    assert_eq!(v.frame_rate, framework_core::Rational::new(10, 1));
+    // A named profile or a size is still honoured, with a warning on stderr.
+    exec(&[
+        "export",
+        project,
+        "-o",
+        out.to_str().unwrap(),
+        "--width",
+        "64",
+        "--height",
+        "36",
+    ])
+    .unwrap();
+    let v = framework_media::probe(&out).unwrap().video.unwrap();
+    assert_eq!((v.width, v.height), (64, 36));
 }
 
 #[test]

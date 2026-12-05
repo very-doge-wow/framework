@@ -25,6 +25,14 @@ framework-app    egui/eframe desktop editor (wgpu renderer)
 
 - `Time`: `i64` in **flicks** (1/705 600 000 s). Every common frame rate and
   sample rate divides it exactly, so frame/sample positions never drift.
+- `ProjectSettings` (`settings`) – the project's picture format, saved in
+  the project file: the target resolution and frame rate, which both the
+  preview and the export use, and `PreviewSettings` (preview resolution as a
+  fraction of the target, optional preview frame-rate limit). The preview
+  size is derived from the target (`preview_size`), so it always has the
+  target's aspect ratio; `set_aspect` and `set_short_side` change the shape
+  or the size and keep the other. Preview settings other than the defaults
+  raise the file's format version to 7.
 - `Project` → `MediaAsset`s (probed metadata) and `Track`s (lanes) holding
   non-overlapping `Clip`s (`start`, `source_in`, `duration`, `transform`).
   For video tracks, a higher index is composited on top. `Transform` holds
@@ -97,7 +105,15 @@ by preview and export) and adds rotation, crop and keyframes.
   `canvas::drag_line`, which works in screen space so Shift snaps to 15° on
   the rotated picture.
 - `worker` – `PreviewWorker` (latest-request-wins background rendering) and
-  `ExportJob` (background export with progress and cancel).
+  `ExportJob` (background export with progress and cancel). The preview
+  worker is restarted whenever the project's `preview_size` changes (edited
+  settings, a preset, an opened project).
+- Project settings – `EditorState::change_settings` is the one way to change
+  `ProjectSettings` (marks the project as changed; not an undo step, like
+  the media bin). The export's resolution and frame rate are always the
+  project's: `EditorState` keeps `export_settings` in step, picks the preset
+  with the same picture format, and choosing a preset sets the project's
+  picture. `framework-cli export` without `--profile` does the same.
 - `menu` – the menu definition (`menus()`), drawn in the window on
   Windows/Linux and installed as the native macOS menu bar (`NativeMenu`,
   muda). Only Cmd shortcuts become native key equivalents so plain keys
@@ -105,8 +121,8 @@ by preview and export) and adds rotation, crop and keyframes.
   prompt.
 - `canvas` – the outline, corner, rotation and move handles drawn over the
   preview for the selected clips, and the transform a handle drag produces.
-- `playback` – transport (play/pause, J/K/L shuttle), preview quality,
-  edit points and timecode, independent of egui.
+- `playback` – transport (play/pause, J/K/L shuttle), edit points and
+  timecode, independent of egui.
 - `audio_out` – `AudioEngine` mixes the timeline (`framework_media::AudioMixer`,
   shared with export) on a thread ahead of the sound device; `AudioOutput`
   connects it to the default device with cpal. At normal speed the number of
