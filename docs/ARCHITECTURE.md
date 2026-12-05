@@ -83,9 +83,12 @@ framework-app    egui/eframe desktop editor (wgpu renderer)
   frame. Audio crossfades with equal-power gains in the mixer. The default
   transition (type and length of new ones) is a user setting kept in
   `EditorState`, saved with the export presets, not in the project. A clip
-  dragged onto the edge of its neighbour is pushed back to touch it and gets
-  the default transition with the length of the overlap
-  (`Project::move_clips_blending`).
+  dragged onto the edge of its neighbour does not stay overlapped: both clips
+  are trimmed by half of the overlap each so that they meet exactly in the
+  middle of it, and the default transition is added there with the length of
+  the overlap (`Project::move_clips_blending`). The transition, centred on the
+  cut, plays the trimmed-off media on both sides, so the picture is that of
+  the overlap. Grouped clips (a video and its audio) are trimmed along.
 - `export` – renders a project: each composited frame is converted to YUV and
   encoded with libx264; audio
   from all unmuted tracks is mixed and encoded with FFmpeg's AAC encoder into

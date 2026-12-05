@@ -508,8 +508,14 @@ fn fading_video_scales_its_opacity() {
 
 /// Red then blue full-frame pictures on one lane, cut at the returned time.
 fn two_colours(kind: framework_core::TransitionKind) -> (Project, Time) {
+    // Tests run in parallel: each call writes pictures of its own.
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let f = fixtures();
-    let (red, blue) = (f.dir.join("red.png"), f.dir.join("blue.png"));
+    let (red, blue) = (
+        f.dir.join(format!("red-{n}.png")),
+        f.dir.join(format!("blue-{n}.png")),
+    );
     synthetic::write_test_png(&red, (16, 8), [200, 0, 0]).unwrap();
     synthetic::write_test_png(&blue, (16, 8), [0, 0, 200]).unwrap();
     let mut p = Project::new("transition");
@@ -594,6 +600,30 @@ fn transitions_blend_the_two_clips() {
     assert!(near(pixel(&p, cut + s(0.49), 0), [0, 0, 200]));
     let (p, cut) = two_colours(K::Zoom);
     assert!(near(pixel(&p, cut, 8), [100, 0, 100]));
+}
+
+#[test]
+fn dropping_a_clip_on_its_neighbour_blends_exactly_the_overlap() {
+    use framework_core::{Transition, TransitionKind as K};
+    let s = Time::from_seconds;
+    let (mut p, cut) = two_colours(K::Dissolve);
+    let lane = p.tracks.iter().position(|t| t.clips.len() == 2).unwrap();
+    let (red, blue) = (p.tracks[lane].clips[0].id, p.tracks[lane].clips[1].id);
+    p.tracks[lane].clips[1].transition_in = None;
+    // Blue dropped 1 s onto red: the clips are trimmed to meet 0.5 s earlier.
+    p.move_clips_blending(&[blue], s(-1.0), Transition::new(K::Dissolve))
+        .unwrap();
+    let meet = cut - s(0.5);
+    assert_eq!(p.clip(red).unwrap().end(), meet);
+    assert_eq!(p.clip(blue).unwrap().start, meet);
+    // Red until the overlap starts, blue from where it ends, and the two
+    // blended evenly at the meeting point between them.
+    assert!(near(pixel(&p, cut - s(1.2), 8), [200, 0, 0]));
+    assert!(near(pixel(&p, cut - s(1.0), 8), [200, 0, 0]));
+    assert!(near(pixel(&p, meet, 8), [100, 0, 100]));
+    assert!(near(pixel(&p, cut - s(0.75), 8), [150, 0, 50]));
+    assert!(near(pixel(&p, cut, 8), [0, 0, 200]));
+    assert!(near(pixel(&p, cut + s(0.2), 8), [0, 0, 200]));
 }
 
 #[test]

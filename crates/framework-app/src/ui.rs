@@ -2477,6 +2477,13 @@ impl FrameworkApp {
                     fill = fill.gamma_multiply(0.4);
                 }
                 painter.rect_filled(r, 4.0, fill);
+                // A dark edge keeps touching clips of one colour apart.
+                painter.rect_stroke(
+                    r,
+                    4.0,
+                    Stroke::new(CLIP_EDGE_PX, theme::BG),
+                    StrokeKind::Inside,
+                );
                 if let Some(generator) = &clip.generator {
                     generators::paint_clip_band(&painter, r, generator, active);
                 }
@@ -3255,6 +3262,9 @@ pub enum TimelineCommand {
     /// Remove the selected transition, or those at the selected clips.
     RemoveTransitions,
 }
+
+/// Width of the dark outline that separates clips on the timeline.
+const CLIP_EDGE_PX: f32 = 1.5;
 
 /// Height of a transition's strip at the bottom of a lane.
 const TRANSITION_STRIP: f32 = 13.0;
@@ -5382,7 +5392,7 @@ mod tests {
     }
 
     #[test]
-    fn dragging_a_clip_onto_its_neighbour_adds_the_default_transition() {
+    fn dragging_a_clip_onto_its_neighbour_trims_both_and_adds_the_default_transition() {
         use framework_core::{Direction, TransitionKind};
         let (ctx, mut app) = app_with_project();
         app.snapping = false;
@@ -5394,7 +5404,8 @@ mod tests {
         let previous_end = app.state.project.clip(previous).unwrap().end();
         assert_eq!(start, previous_end);
         // The default's type is used, but its length is the overlap: 0.25 s
-        // (20 px at 80 px per second) rather than the default of 0.5 s.
+        // (20 px at 80 px per second) rather than the default of 0.5 s. Both
+        // clips are trimmed by half of it to meet in the middle.
         let push = Transition {
             kind: TransitionKind::Push {
                 direction: Direction::Up,
@@ -5404,7 +5415,14 @@ mod tests {
         app.state.set_default_transition(push);
         drag(&mut app, &ctx, r.center(), r.center() - vec2(20.0, 0.0));
         let clip = app.state.project.clip(id).unwrap();
-        assert_eq!(clip.start, previous_end, "pushed back to touch");
+        let half = Time::from_seconds(0.125);
+        let tolerance = Time::from_seconds(0.05).flicks();
+        assert!((clip.start - (previous_end - half)).flicks().abs() < tolerance);
+        assert_eq!(
+            app.state.project.clip(previous).unwrap().end(),
+            clip.start,
+            "the two clips meet"
+        );
         let t = clip.transition_in.unwrap();
         assert_eq!(t.kind, push.kind);
         assert!(
@@ -5417,11 +5435,15 @@ mod tests {
             app.state.default_transition, push,
             "the default is unchanged"
         );
-        // One undo step takes both the move and the transition back.
+        // One undo step takes the move, both trims and the transition back.
         assert!(app.state.undo());
         let clip = app.state.project.clip(id).unwrap();
         assert_eq!(clip.start, start);
         assert!(clip.transition_in.is_none());
+        assert_eq!(
+            app.state.project.clip(previous).unwrap().end(),
+            previous_end
+        );
         // A drag that would cover the neighbour completely is still refused
         // (the timeline stops at zero, so the clip would sit exactly on it).
         let r = rect_of(&app, id);
