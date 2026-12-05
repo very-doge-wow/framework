@@ -2,6 +2,7 @@ use crate::audio_out::{AudioEngine, AudioOutput};
 use crate::playback::{self, Transport};
 mod generators;
 
+use crate::presets::BrowserAction;
 use crate::state::{EditorState, MAX_ZOOM, MIN_ZOOM};
 use crate::theme;
 use crate::worker::{ExportJob, ExportState, PreviewWorker};
@@ -2616,13 +2617,12 @@ impl FrameworkApp {
     }
 
     /// A choice in the browser of the Export window.
-    pub fn preset_action(&mut self, action: crate::presets::BrowserAction) {
+    pub fn preset_action(&mut self, action: BrowserAction) {
         self.browser_action(action, false);
     }
 
     /// A choice in a preset browser: `format` for the one of the Project settings.
-    fn browser_action(&mut self, action: crate::presets::BrowserAction, format: bool) {
-        use crate::presets::BrowserAction;
+    fn browser_action(&mut self, action: BrowserAction, format: bool) {
         match action {
             BrowserAction::Apply(i) => self.state.choose_profile(i),
             BrowserAction::Save(name) => {
@@ -2651,7 +2651,8 @@ impl FrameworkApp {
             return;
         }
         let mut open = true;
-        let mut settings = self.state.project.settings.clone();
+        let original = self.state.project.settings.clone();
+        let mut settings = original.clone();
         self.settings_controls.clear();
         self.settings_entries.clear();
         let (controls, entries) = (&mut self.settings_controls, &mut self.settings_entries);
@@ -2659,10 +2660,10 @@ impl FrameworkApp {
         let selected = self.state.export_profile;
         let (profiles, builtin) = (&self.state.profiles, self.state.builtin_presets());
         let mut browsed = Vec::new();
-        egui::Window::new("Project settings")
+        let window = browser.window(egui::Window::new("Project settings"));
+        let shown = window
             .open(&mut open)
             .collapsible(false)
-            .resizable(false)
             .show(ctx, |ui| {
                 ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
@@ -2814,11 +2815,19 @@ impl FrameworkApp {
                     }
                 });
             });
+        self.format_browser
+            .remember_window(shown.map(|r| r.response.rect));
+        let applied = browsed.iter().any(|a| matches!(a, BrowserAction::Apply(_)));
         for action in browsed {
             self.browser_action(action, true);
         }
-        if settings != self.state.project.settings {
+        // What the controls changed this frame; a preset that was applied
+        // meanwhile must not be overwritten by the settings they started from.
+        if settings != original && !applied {
             self.state.change_settings(|s| *s = settings);
+        }
+        if applied {
+            self.format_browser.close();
         }
         self.project_settings_window = open;
     }
@@ -2826,71 +2835,71 @@ impl FrameworkApp {
     fn export_dialog(&mut self, ctx: &egui::Context) {
         let mut open = self.export_window;
         let mut browsed = Vec::new();
-        egui::Window::new("Export")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.horizontal_top(|ui| {
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label("Preset");
-                            ui.label(
-                                egui::RichText::new(&self.state.selected_profile().name).strong(),
-                            );
-                            self.export_buttons[0] =
-                                Some(self.preset_browser.toggle(ui, self.state.export_profile));
-                        });
-                        let (clicked, button) = export_settings_editor(
-                            ui,
-                            &mut self.state.export_settings.video,
-                            &self.state.project.settings,
-                        );
-                        self.export_picture_button = Some(button);
-                        if clicked {
-                            self.project_settings_window = true;
-                        }
-                        self.state.sync_custom_profile();
-                        ui.label(egui::RichText::new("H.264 / AAC · MP4").color(theme::TEXT_DIM));
-                        ui.horizontal(|ui| {
-                            ui.text_edit_singleline(&mut self.state.export_path);
-                            if ui.button("Browse…").clicked() {
-                                self.actions.push(UiAction::ChooseExportPath);
-                            }
-                        });
-                        match self.export_job.as_ref().map(ExportJob::state) {
-                            Some(ExportState::Running(p)) => {
-                                ui.add(egui::ProgressBar::new(p.fraction()).show_percentage());
-                                if ui.button("Cancel").clicked() {
-                                    self.actions.push(UiAction::CancelExport);
-                                }
-                            }
-                            other => {
-                                match other {
-                                    Some(ExportState::Done(path)) => {
-                                        ui.label(format!("Exported {}", path.display()));
-                                    }
-                                    Some(ExportState::Failed(e)) => {
-                                        ui.colored_label(theme::PLAYHEAD, e);
-                                    }
-                                    _ => {}
-                                }
-                                if ui
-                                    .add(egui::Button::new("Export").fill(theme::ACCENT))
-                                    .clicked()
-                                {
-                                    self.actions.push(UiAction::StartExport);
-                                }
-                            }
+        let window = self.preset_browser.window(egui::Window::new("Export"));
+        let shown = window.open(&mut open).collapsible(false).show(ctx, |ui| {
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Preset");
+                        ui.label(egui::RichText::new(&self.state.selected_profile().name).strong());
+                        self.export_buttons[0] =
+                            Some(self.preset_browser.toggle(ui, self.state.export_profile));
+                    });
+                    let (clicked, button) = export_settings_editor(
+                        ui,
+                        &mut self.state.export_settings.video,
+                        &self.state.project.settings,
+                    );
+                    self.export_picture_button = Some(button);
+                    if clicked {
+                        self.project_settings_window = true;
+                    }
+                    self.state.sync_custom_profile();
+                    ui.label(egui::RichText::new("H.264 / AAC · MP4").color(theme::TEXT_DIM));
+                    ui.horizontal(|ui| {
+                        ui.text_edit_singleline(&mut self.state.export_path);
+                        if ui.button("Browse…").clicked() {
+                            self.actions.push(UiAction::ChooseExportPath);
                         }
                     });
-                    if self.preset_browser.open {
-                        ui.separator();
-                        let builtin = self.state.builtin_presets();
-                        browsed = self.preset_browser.panel(ui, &self.state.profiles, builtin);
+                    match self.export_job.as_ref().map(ExportJob::state) {
+                        Some(ExportState::Running(p)) => {
+                            ui.add(egui::ProgressBar::new(p.fraction()).show_percentage());
+                            if ui.button("Cancel").clicked() {
+                                self.actions.push(UiAction::CancelExport);
+                            }
+                        }
+                        other => {
+                            match other {
+                                Some(ExportState::Done(path)) => {
+                                    ui.label(format!("Exported {}", path.display()));
+                                }
+                                Some(ExportState::Failed(e)) => {
+                                    ui.colored_label(theme::PLAYHEAD, e);
+                                }
+                                _ => {}
+                            }
+                            if ui
+                                .add(egui::Button::new("Export").fill(theme::ACCENT))
+                                .clicked()
+                            {
+                                self.actions.push(UiAction::StartExport);
+                            }
+                        }
                     }
                 });
+                if self.preset_browser.open {
+                    ui.separator();
+                    let builtin = self.state.builtin_presets();
+                    browsed = self.preset_browser.panel(ui, &self.state.profiles, builtin);
+                }
             });
+        });
+        self.preset_browser
+            .remember_window(shown.map(|r| r.response.rect));
+        if browsed.iter().any(|a| matches!(a, BrowserAction::Apply(_))) {
+            self.preset_browser.close();
+        }
         for action in browsed {
             self.browser_action(action, false);
         }
@@ -3994,6 +4003,75 @@ mod tests {
     }
 
     #[test]
+    fn the_preset_browser_grows_with_its_window() {
+        let (ctx, mut app) = app_with_project();
+        app.project_settings_window = true;
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let browse = app.settings_buttons[0].unwrap();
+        frame(&mut app, &ctx, click(browse.center()));
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let apply = app.format_browser.button_rect(1).unwrap();
+        let size = |app: &FrameworkApp| {
+            let first = app.format_browser.tile_rect(0).unwrap();
+            let last = app.format_browser.button_rect(1).unwrap();
+            (last.right() - first.left(), last.bottom() - first.top())
+        };
+        let before = size(&app);
+        // Dragging the bottom right corner of the window makes it larger.
+        let corner = apply.right_bottom() + vec2(10.0, 12.0);
+        let to = corner + vec2(120.0, 90.0);
+        let mut events = click(corner);
+        events.truncate(2);
+        events.push(Event::PointerMoved(corner));
+        frame(&mut app, &ctx, events);
+        frame(&mut app, &ctx, vec![Event::PointerMoved(to)]);
+        frame(&mut app, &ctx, vec![Event::PointerMoved(to)]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![Event::PointerButton {
+                pos: to,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let after = size(&app);
+        assert!(
+            (after.0 - before.0 - 120.0).abs() < 2.0 && (after.1 - before.1 - 90.0).abs() < 2.0,
+            "the list takes the room the window gains: {before:?} {after:?}"
+        );
+        // Collapsing the browser gives the room back, whatever the window was dragged to.
+        let width = |ctx: &egui::Context| {
+            #[allow(deprecated)]
+            ctx.memory(|m| {
+                m.areas()
+                    .visible_layer_ids()
+                    .into_iter()
+                    .filter(|l| l.order == egui::Order::Middle)
+                    .filter_map(|l| m.area_rect(l.id))
+                    .map(|r| r.width())
+                    .fold(0.0, f32::max)
+            })
+        };
+        let wide = width(&ctx);
+        let browse = app.settings_buttons[0].unwrap();
+        frame(&mut app, &ctx, click(browse.center()));
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(!app.format_browser.open);
+        assert!(width(&ctx) < wide - 600.0, "{} {wide}", width(&ctx));
+    }
+
+    #[test]
     fn the_format_browser_and_swap_button_set_the_picture() {
         let (ctx, mut app) = app_with_project();
         app.menu_action(crate::menu::MenuAction::ProjectSettings);
@@ -4045,15 +4123,52 @@ mod tests {
         assert!(tile.left() > browse.right(), "the browser is to the right");
         frame(&mut app, &ctx, click(tile.center()));
         assert_eq!(app.format_browser.selected, Some(vertical));
-        // Applying keeps the browser open for the next try.
-        app.browser_action(crate::presets::BrowserAction::Apply(vertical), true);
+        // Apply sets the preset, closes the browser and stays set (the window
+        // must not write its earlier values back over it).
+        frame(&mut app, &ctx, vec![]);
+        let apply = app.format_browser.button_rect(1).expect("apply drawn");
+        frame(&mut app, &ctx, click(apply.center()));
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(!app.format_browser.open, "Apply closes the browser");
         let s = &app.state.project.settings;
         assert_eq!((s.width, s.height), (720, 1280));
         assert_eq!(s.preview.max_fps, Some(15));
-        assert!(app.format_browser.open);
         assert!(!app.preset_browser.open, "the export has its own browser");
-        // Collapsing it again.
+        assert_eq!(app.state.selected_profile().id, "vertical-720p30");
+
+        // Presets are saved and deleted from the same panel.
         let browse = app.settings_buttons[0].unwrap();
+        frame(&mut app, &ctx, click(browse.center()));
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(app.format_browser.open);
+        let builtin = app.state.builtin_presets();
+        assert!(app.state.user_presets().is_empty());
+        app.format_browser.new_name = "Reel".into();
+        frame(&mut app, &ctx, vec![]);
+        let save = app.format_browser.button_rect(0).expect("save drawn");
+        frame(&mut app, &ctx, click(save.center()));
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.state.user_presets().len(), 1);
+        assert_eq!(app.state.user_presets()[0].video.width, 720);
+        assert_eq!(app.format_browser.selected, Some(builtin));
+        assert!(app.format_browser.new_name.is_empty());
+        let delete = app.format_browser.button_rect(2).expect("delete drawn");
+        frame(&mut app, &ctx, click(delete.center()));
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.state.user_presets().is_empty());
+        assert_eq!(app.format_browser.selected, None);
+        // A built-in preset cannot be deleted: the button does nothing.
+        app.format_browser.selected = Some(0);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        let before = app.state.profiles.len();
+        let delete = app.format_browser.button_rect(2).unwrap();
+        frame(&mut app, &ctx, click(delete.center()));
+        assert_eq!(app.state.profiles.len(), before);
+        // Collapsing it again.
         frame(&mut app, &ctx, click(browse.center()));
         assert!(!app.format_browser.open);
     }

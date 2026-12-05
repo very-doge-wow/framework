@@ -118,8 +118,12 @@ by preview and export) and adds rotation, crop and keyframes.
   picture. `framework-cli export` without `--profile` does the same.
   The Export and the Project settings windows each hold a `PresetBrowser`
   (`preset_browser`, `format_browser`) that expands to their right as a panel
-  of fixed size (`presets::PANEL`) and lists the same presets; a preset saved
-  or deleted in one shows in the other.
+  (at least `presets::PANEL` large, and it takes the room when the window is
+  dragged larger; the windows are resizable only while it is expanded and
+  return to their size when it is collapsed) and lists the same presets; a
+  preset saved or deleted in one shows in the other. Its footer saves the
+  current settings, deletes the selected user preset and applies the selected
+  one, which also collapses the browser.
   `ProjectSettings::swap_orientation` turns the picture on its side.
 - `menu` – the menu definition (`menus()`), drawn in the window on
   Windows/Linux and installed as the native macOS menu bar (`NativeMenu`,

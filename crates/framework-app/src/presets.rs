@@ -192,7 +192,8 @@ pub enum BrowserAction {
 
 const TILE: Vec2 = vec2(156.0, 150.0);
 
-/// Size of the browser next to its window: four tiles per row.
+/// Smallest size of the browser next to its window: four tiles per row. In a
+/// window that is made larger it takes the room that is left.
 pub const PANEL: Vec2 = vec2(700.0, 560.0);
 
 #[derive(Debug, Default)]
@@ -209,6 +210,13 @@ pub struct PresetBrowser {
     tiles: Vec<(usize, Rect)>,
     /// Section headers drawn in the last frame.
     headers: [Option<Rect>; 2],
+    /// Size of the window around the browser while it is collapsed.
+    collapsed_size: Option<Vec2>,
+    /// Set when the browser was just collapsed: the window then returns to
+    /// that size, which egui would otherwise keep at the larger one.
+    shrink: bool,
+    /// The Save, Apply and Delete buttons drawn in the last frame.
+    buttons: [Option<Rect>; 3],
 }
 
 impl PresetBrowser {
@@ -230,12 +238,42 @@ impl PresetBrowser {
             .on_hover_text("Choose, save and delete presets");
         if r.clicked() {
             if self.open {
-                self.open = false;
+                self.close();
             } else {
                 self.open_at(selected);
             }
         }
         r.rect
+    }
+
+    /// Collapses the browser.
+    pub fn close(&mut self) {
+        self.open = false;
+        self.shrink = true;
+    }
+
+    /// The window around the browser: resizable while the browser is
+    /// expanded, and at its collapsed size right after collapsing.
+    pub fn window<'a>(&mut self, window: egui::Window<'a>) -> egui::Window<'a> {
+        match self.collapsed_size {
+            Some(size) if std::mem::take(&mut self.shrink) => window.fixed_size(size),
+            _ => window.resizable(self.open),
+        }
+    }
+
+    /// Remembers the size of the window shown in the last frame while it is collapsed.
+    pub fn remember_window(&mut self, rect: Option<Rect>) {
+        if let Some(rect) = rect
+            && !self.open
+            && !self.shrink
+        {
+            self.collapsed_size = Some(rect.size());
+        }
+    }
+
+    /// The footer button `0` Save, `1` Apply or `2` Delete, if drawn.
+    pub fn button_rect(&self, which: usize) -> Option<Rect> {
+        self.buttons[which]
     }
 
     pub fn tile_rect(&self, index: usize) -> Option<Rect> {
@@ -254,9 +292,10 @@ impl PresetBrowser {
         };
     }
 
-    /// Shows the browser in `ui` at its fixed size; `profiles[..builtin]` are
-    /// the built-in presets. The size is fixed so that the list fills exactly
-    /// the space left and the window around it does not grow.
+    /// Shows the browser in `ui`; `profiles[..builtin]` are the built-in
+    /// presets. It is [`PANEL`] large, or as large as the room the window
+    /// leaves, so that the list fills exactly that space and the window
+    /// around it only grows when the user drags it larger.
     pub fn panel(
         &mut self,
         ui: &mut egui::Ui,
@@ -265,7 +304,8 @@ impl PresetBrowser {
     ) -> Vec<BrowserAction> {
         let mut actions = Vec::new();
         self.tiles.clear();
-        let rect = Rect::from_min_size(ui.cursor().min, PANEL);
+        let room = ui.available_size_before_wrap();
+        let rect = Rect::from_min_size(ui.cursor().min, room.max(PANEL));
         ui.allocate_rect(rect, Sense::hover());
         ui.scope_builder(
             egui::UiBuilder::new()
@@ -278,7 +318,7 @@ impl PresetBrowser {
                 egui::Panel::bottom("preset_footer")
                     .resizable(false)
                     .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 6)))
-                    .show(ui, |ui| self.footer(ui, selection, &mut actions));
+                    .show(ui, |ui| self.footer(ui, selection, builtin, &mut actions));
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -469,6 +509,7 @@ impl PresetBrowser {
         &mut self,
         ui: &mut egui::Ui,
         selection: Option<usize>,
+        builtin: usize,
         actions: &mut Vec<BrowserAction>,
     ) {
         ui.horizontal(|ui| {
@@ -478,19 +519,30 @@ impl PresetBrowser {
                     .desired_width(180.0),
             );
             let name = self.new_name.trim().to_owned();
-            if ui
-                .add_enabled(!name.is_empty(), egui::Button::new("Save current settings"))
-                .clicked()
-            {
+            let save = ui.add_enabled(!name.is_empty(), egui::Button::new("Save current settings"));
+            self.buttons[0] = Some(save.rect);
+            if save.clicked() {
                 actions.push(BrowserAction::Save(name));
                 self.new_name.clear();
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let apply = egui::Button::new("Apply").fill(theme::ACCENT);
-                if ui.add_enabled(selection.is_some(), apply).clicked()
+                let apply = ui.add_enabled(selection.is_some(), apply);
+                self.buttons[1] = Some(apply.rect);
+                if apply.clicked()
                     && let Some(i) = selection
                 {
                     actions.push(BrowserAction::Apply(i));
+                }
+                let custom = selection.filter(|&i| i >= builtin);
+                let delete = ui
+                    .add_enabled(custom.is_some(), egui::Button::new("Delete"))
+                    .on_hover_text("Delete the selected preset of yours");
+                self.buttons[2] = Some(delete.rect);
+                if delete.clicked()
+                    && let Some(i) = custom
+                {
+                    actions.push(BrowserAction::Delete(i));
                 }
             });
         });
@@ -723,7 +775,7 @@ mod tests {
     }
 
     #[test]
-    fn panel_has_a_fixed_size() {
+    fn panel_is_stable_and_fills_the_room() {
         let ctx = egui::Context::default();
         let profiles = ExportProfile::builtin();
         let mut b = PresetBrowser::default();
@@ -736,18 +788,18 @@ mod tests {
                 ..Default::default()
             };
             let mut out = ctx.run_ui(input, |ui| {
-                let before = ui.min_rect();
-                b.panel(ui, &profiles, 2);
-                sizes.push(ui.min_rect().union(before).size());
+                // Like a window that was dragged a little larger than the panel.
+                let area = Rect::from_min_size(pos2(10.0, 10.0), PANEL + vec2(60.0, 40.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+                    let before = ui.min_rect();
+                    b.panel(ui, &profiles, 2);
+                    sizes.push(ui.min_rect().union(before).size());
+                });
             });
             out.textures_delta.clear();
         }
         assert!(sizes.iter().all(|s| *s == sizes[0]), "{sizes:?}");
-        assert!(sizes[0].x >= PANEL.x && sizes[0].y >= PANEL.y);
-        assert!(
-            sizes[0].y < PANEL.y + 40.0,
-            "the list does not grow the window"
-        );
+        assert_eq!(sizes[0], PANEL + vec2(60.0, 40.0), "fills the room it has");
     }
 
     #[test]

@@ -125,8 +125,10 @@ publishes a tagged release.
       export preset sets the project's picture. The settings window shows
       the picture to scale, has the export's preset browser (search,
       orientation, resolution and frame-rate filters) that expands to its
-      right, and a Swap button for width and height, next to all the
-      individual settings. The Export window expands the same browser.
+      right (save, delete and apply presets; Apply sets the picture and
+      closes it), and a Swap button for width and height, next to all the
+      individual settings. The Export window expands the same browser, and
+      both windows can be resized while it is open.
       — [#56](https://github.com/very-doge-wow/framework/issues/56)
 - [x] `.fwk` project file: Save (references) and Collect and save (embedded
       media). — [#22](https://github.com/very-doge-wow/framework/issues/22)
