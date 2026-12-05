@@ -102,6 +102,7 @@ pub fn menus() -> Vec<Menu> {
         item("Cut", T(C::Cut), cmd("X")),
         item("Copy", T(C::Copy), cmd("C")),
         item("Paste", T(C::Paste), cmd("V")),
+        item("Duplicate", T(C::Duplicate), cmd("D")),
         Entry::Separator,
         item("Split at playhead", T(C::Split), plain("S")),
         item("Trim start to playhead", T(C::TrimStart), plain("Q")),
@@ -255,6 +256,7 @@ fn accelerator(s: Shortcut) -> Option<muda::accelerator::Accelerator> {
     let code = match s.key {
         "A" => Code::KeyA,
         "C" => Code::KeyC,
+        "D" => Code::KeyD,
         "G" => Code::KeyG,
         "I" => Code::KeyI,
         "O" => Code::KeyO,
@@ -300,6 +302,7 @@ mod tests {
             MenuAction::Timeline(TimelineCommand::Cut),
             MenuAction::Timeline(TimelineCommand::Copy),
             MenuAction::Timeline(TimelineCommand::Paste),
+            MenuAction::Timeline(TimelineCommand::Duplicate),
         ] {
             assert!(all.contains(&action), "{action:?}");
         }
@@ -313,7 +316,7 @@ mod tests {
                 Entry::Separator => None,
             })
             .collect();
-        for key in ["C", "X", "V"] {
+        for key in ["C", "X", "V", "D"] {
             assert!(
                 shortcuts.iter().any(|s| s.command && s.key == key),
                 "Cmd {key}"

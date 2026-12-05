@@ -71,9 +71,11 @@ framework-app    egui/eframe desktop editor (wgpu renderer)
   independent of its original. A transition belongs to a cut, so it only comes
   along when both clips of that cut are copied. Without an active lane (or
   when it is gone or will not take the clip) the clips go back to the lane
-  they came from, else onto an empty lane of the right kind. The clipboard
-  holds the clips inside the app (they reference the project's media), so it
-  is not the system clipboard.
+  they came from, else onto an empty lane of the right kind. `start` and
+  `span` say where the copied clips sat and how far they reach, which is how
+  Duplicate (Cmd/Ctrl+D) places a copy right behind the originals without
+  touching the clipboard. The clipboard holds the clips inside the app (they
+  reference the project's media), so it is not the system clipboard.
 - Project files are versioned JSON (`format_version`); newer versions are
   rejected with a clear error, migrations go in `Project::from_json`.
 - `ExportProfile`: container/codec/resolution/frame rate/bitrate plus the

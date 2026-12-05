@@ -643,6 +643,7 @@ impl FrameworkApp {
                     (egui::Modifiers::COMMAND, egui::Key::Y, C::Redo),
                     (egui::Modifiers::COMMAND, egui::Key::G, C::Group),
                     (egui::Modifiers::COMMAND, egui::Key::B, C::Split),
+                    (egui::Modifiers::COMMAND, egui::Key::D, C::Duplicate),
                     (egui::Modifiers::COMMAND, egui::Key::A, C::SelectAll),
                     (egui::Modifiers::SHIFT, egui::Key::Delete, C::RippleDelete),
                     (
@@ -2375,6 +2376,9 @@ impl FrameworkApp {
             TimelineCommand::Paste => {
                 st.paste();
             }
+            TimelineCommand::Duplicate => {
+                st.duplicate_selection();
+            }
             TimelineCommand::RemoveFromGroup => {
                 st.remove_selection_from_group();
             }
@@ -3304,6 +3308,8 @@ pub enum TimelineCommand {
     Cut,
     /// Paste the clipboard at the playhead.
     Paste,
+    /// Copy the selected clips and place the copies right behind them.
+    Duplicate,
     /// Take the selected clips out of their groups.
     RemoveFromGroup,
     SelectAll,
@@ -3637,6 +3643,7 @@ fn clip_menu(ui: &mut egui::Ui, commands: &mut Vec<TimelineCommand>) {
         ("Cut", shortcut_label(true, false, "X"), C::Cut),
         ("Copy", shortcut_label(true, false, "C"), C::Copy),
         ("Paste", shortcut_label(true, false, "V"), C::Paste),
+        ("Duplicate", shortcut_label(true, false, "D"), C::Duplicate),
         (
             "Split at playhead",
             shortcut_label(false, false, "S"),
@@ -3676,7 +3683,7 @@ fn clip_menu(ui: &mut egui::Ui, commands: &mut Vec<TimelineCommand>) {
         ("Select all clips in group", String::new(), C::SelectGroups),
     ];
     for (i, (label, shortcut, command)) in items.into_iter().enumerate() {
-        if i == 3 || i == 6 || i == 9 || i == 12 {
+        if i == 4 || i == 7 || i == 10 || i == 13 {
             ui.separator();
         }
         if menu_item(ui, label, shortcut) {
@@ -5839,6 +5846,38 @@ mod tests {
         let colors = group_colors(&app.state.project);
         assert_eq!(colors.len(), 1);
         assert_eq!(colors[&first], GROUP_PALETTE[0]);
+    }
+
+    #[test]
+    fn cmd_d_duplicates_the_selection() {
+        let (ctx, mut app) = app_with_project();
+        frame(&mut app, &ctx, vec![]);
+        let clip = app.state.project.tracks[0].clips[0].id;
+        let (start, end, duration) = {
+            let c = app.state.project.clip(clip).unwrap();
+            (c.start, c.end(), c.duration)
+        };
+        app.state.selected_clips = vec![clip];
+
+        // Cmd+D is a plain key binding, unlike the clipboard shortcuts.
+        frame(&mut app, &ctx, vec![key(egui::Key::D, Modifiers::COMMAND)]);
+        assert_eq!(app.state.status, "Duplicated", "{}", app.state.status);
+        assert_eq!(app.state.selected_clips.len(), 1);
+        let copy = app.state.selected_clips[0];
+        assert_ne!(copy, clip);
+        // The copy sits directly behind the original, on the same lane.
+        assert_eq!(app.state.project.clip(copy).unwrap().start, end);
+        assert_eq!(
+            app.state.project.clip(clip).unwrap().start,
+            start,
+            "original"
+        );
+
+        // Pressing it again stacks another copy behind that one.
+        frame(&mut app, &ctx, vec![key(egui::Key::D, Modifiers::COMMAND)]);
+        let third = app.state.selected_clips[0];
+        assert_ne!(third, copy);
+        assert_eq!(app.state.project.clip(third).unwrap().start, end + duration);
     }
 
     #[test]

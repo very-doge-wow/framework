@@ -708,6 +708,33 @@ impl EditorState {
         }
     }
 
+    /// Duplicates the selected clips, placing the copies directly behind the
+    /// originals on their own lanes, as one undo step. The copies become the
+    /// selection. The clipboard is left alone, so a duplicate does not throw
+    /// away what was copied earlier.
+    pub fn duplicate_selection(&mut self) -> bool {
+        let clipboard = Clipboard::copy_from(&self.project, &self.selected_clips);
+        if clipboard.is_empty() {
+            self.status = "Nothing selected to duplicate".into();
+            return false;
+        }
+        // The copies start where the originals end, so they sit right behind
+        // them without a gap.
+        let at = clipboard.start() + clipboard.span();
+        // Onto the lanes they came from, not the active one.
+        let pasted = self.edit("Duplicated", |p| {
+            p.paste_clips(&clipboard, at, PasteTarget::default())
+        });
+        match pasted {
+            Some(ids) => {
+                self.selected_clips = ids;
+                self.selected_transition = None;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Whether there is anything on the clipboard to paste.
     pub fn can_paste(&self) -> bool {
         !self.clipboard.is_empty()
@@ -1438,6 +1465,95 @@ mod tests {
         assert!(st.paste());
         let pasted = st.selected_clips[0];
         assert_eq!(st.project.clip(pasted).unwrap().start, t(8.0));
+    }
+
+    #[test]
+    fn duplicate_puts_the_copy_right_behind_the_original() {
+        let (mut st, a, b) = editable();
+        let t = Time::from_seconds;
+        let v1 = st.project.tracks[0].id;
+        // The clip at [0,2); its copy must start at 2 s, on the same lane.
+        st.selected_clips = vec![a];
+        let steps = st.undo_depth();
+        assert!(st.duplicate_selection());
+        assert_eq!(st.status, "Duplicated");
+        assert_eq!(st.undo_depth(), steps + 1, "one undo step");
+        assert_eq!(st.selected_clips.len(), 1, "the copy is selected");
+        let copy = st.selected_clips[0];
+        assert_ne!(copy, a);
+        let made = st.project.clip(copy).unwrap();
+        assert_eq!(made.start, t(2.0), "directly behind the original");
+        assert_eq!(made.duration, t(2.0));
+        let (track, _) = st.project.locate(copy).unwrap();
+        assert_eq!(st.project.tracks[track].id, v1, "its own lane");
+        // The original is untouched; the clip at [3,5) is trimmed where the
+        // copy covers it, keeping the part that is still free.
+        assert_eq!(st.project.clip(a).unwrap().start, t(0.0));
+        let trimmed = st.project.clip(b).unwrap();
+        assert_eq!((trimmed.start, trimmed.end()), (t(4.0), t(5.0)));
+        assert!(st.undo());
+        assert!(st.project.clip(copy).is_none());
+    }
+
+    #[test]
+    fn duplicate_keeps_the_clipboard_and_needs_a_selection() {
+        let (mut st, a, _) = editable();
+        // Something copied earlier must survive a duplicate.
+        st.selected_clips = vec![a];
+        assert_eq!(st.copy_selection(), 1);
+        assert!(st.duplicate_selection());
+        assert!(st.can_paste(), "the clipboard still holds the earlier copy");
+
+        st.selected_clips.clear();
+        let before = st.project.tracks.clone();
+        assert!(!st.duplicate_selection());
+        assert_eq!(st.status, "Nothing selected to duplicate");
+        assert_eq!(st.project.tracks, before);
+    }
+
+    #[test]
+    fn duplicating_a_group_keeps_it_together_behind_the_originals() {
+        use framework_core::MediaInfo;
+        let mut p = Project::new("d");
+        let m = p.add_media(MediaAsset::new(
+            "clip.mp4",
+            MediaInfo {
+                kind: MediaKind::Video,
+                duration: Some(Time::from_seconds(10.0)),
+                video: None,
+                audio: None,
+            },
+        ));
+        let t = Time::from_seconds;
+        let mut st = EditorState::new(p);
+        let clips = st.project.place_media_at(m, t(0.0)).unwrap();
+        st.selected_clips = clips.clone();
+        // Where the originals end is where the copies must start.
+        let behind = clips
+            .iter()
+            .map(|id| st.project.clip(*id).unwrap().end())
+            .max()
+            .unwrap();
+        let groups_before: Vec<_> = clips
+            .iter()
+            .filter_map(|id| st.project.clip(*id).unwrap().group)
+            .collect();
+        assert!(st.duplicate_selection());
+        assert_eq!(st.selected_clips.len(), clips.len(), "all of them copied");
+        for id in &st.selected_clips {
+            assert_eq!(st.project.clip(*id).unwrap().start, behind);
+        }
+        // A copied group stays linked to itself, but not to the original.
+        let groups: Vec<_> = st
+            .selected_clips
+            .iter()
+            .filter_map(|id| st.project.clip(*id).unwrap().group)
+            .collect();
+        assert_eq!(groups.len(), groups_before.len());
+        if let [first, rest @ ..] = groups.as_slice() {
+            assert!(rest.iter().all(|g| g == first), "linked to each other");
+            assert!(!groups_before.contains(first), "a new group");
+        }
     }
 
     #[test]

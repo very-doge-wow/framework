@@ -52,6 +52,25 @@ impl Clipboard {
         &self.clips
     }
 
+    /// Where the earliest copied clip sat when it was copied.
+    pub fn start(&self) -> Time {
+        self.clips
+            .iter()
+            .map(|c| c.clip.start)
+            .min()
+            .unwrap_or(Time::ZERO)
+    }
+
+    /// How far the copied clips reach, from the earliest start to the latest
+    /// end. A duplicate is placed this far along to sit right behind them.
+    pub fn span(&self) -> Time {
+        self.clips
+            .iter()
+            .map(|c| c.offset + c.clip.duration)
+            .max()
+            .unwrap_or(Time::ZERO)
+    }
+
     /// The lane of the earliest copied clip of `kind`, which the paste is
     /// anchored on: it is the one that lands on the active lane.
     fn base_track(&self, kind: TrackKind) -> Option<TrackId> {
@@ -593,6 +612,31 @@ mod tests {
         let (t, _) = p.locate(pasted[0]).unwrap();
         assert_eq!(p.tracks[t].kind, TrackKind::Video);
         assert!(p.clip(pasted[0]).unwrap().generator.is_some());
+    }
+
+    #[test]
+    fn start_and_span_describe_where_the_copied_clips_sat() {
+        let (mut p, video, _) = project();
+        let v1 = p.tracks[0].id;
+        let v2 = p.add_track(TrackKind::Video);
+        // [2,4) on V1 and [5,9) on V2: starts at 2 s and reaches 7 s along.
+        let a = p
+            .add_clip(v1, Clip::new(video, s(2.0), s(0.0), s(2.0)))
+            .unwrap();
+        let b = p
+            .add_clip(v2, Clip::new(video, s(5.0), s(0.0), s(4.0)))
+            .unwrap();
+        let clipboard = Clipboard::copy_from(&p, &[a, b]);
+        assert_eq!(clipboard.start(), s(2.0));
+        assert_eq!(clipboard.span(), s(7.0));
+        // Pasting a span along from the start puts the copy right behind the
+        // original, which is what Duplicate does.
+        let behind = clipboard.start() + clipboard.span();
+        assert_eq!(behind, s(9.0));
+
+        let empty = Clipboard::default();
+        assert_eq!(empty.start(), Time::ZERO);
+        assert_eq!(empty.span(), Time::ZERO);
     }
 
     #[test]

@@ -65,7 +65,9 @@ publishes a tagged release.
       length, transform, fades, transition and detached audio, and their
       positions relative to each other; a copied group stays linked but gets a
       new group id, and a video and its linked audio land on the active lane of
-      each kind. The clipboard holds the clips inside the app; copying between
+      each kind. Cmd/Ctrl+D duplicates the selection, placing the copies
+      directly behind the originals on their own lanes without disturbing the
+      clipboard. The clipboard holds the clips inside the app; copying between
       projects and through the system clipboard is out of
       scope. — [#83](https://github.com/very-doge-wow/framework/issues/83)
 - [ ] Bug: Space sometimes needs several presses to start playback after an
