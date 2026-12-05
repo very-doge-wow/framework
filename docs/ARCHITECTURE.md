@@ -57,6 +57,25 @@ framework-app    egui/eframe desktop editor (wgpu renderer)
   Each either succeeds completely or leaves the project unchanged; the app
   wraps them in `EditorState::edit`, which records one undo step per edit
   (drags are one step via `begin_gesture`/`end_gesture`).
+- `clipboard` – the clips copied or cut from the timeline (`Clipboard`), the
+  lanes a paste is aimed at (`PasteTarget`: one lane per kind) and
+  `Project::paste_clips`, which lays them down with the earliest clip at the
+  playhead. The clips of one source lane go onto the active lane of their
+  kind; clips from further lanes keep their distance from it in lane order,
+  and a copied video and its linked audio land on the active video and audio
+  lane at once. Anything already there is overwritten: clips under the paste
+  are dropped, clips reaching into it are trimmed, and a clip that spans it is
+  split in two, with the tail picking the source up where the paste ends.
+  Clips keep everything they were copied with and their positions relative to
+  each other; a copied group stays linked under a new `GroupId`, so a paste is
+  independent of its original. A transition belongs to a cut, so it only comes
+  along when both clips of that cut are copied. Without an active lane (or
+  when it is gone or will not take the clip) the clips go back to the lane
+  they came from, else onto an empty lane of the right kind. `start` and
+  `span` say where the copied clips sat and how far they reach, which is how
+  Duplicate (Cmd/Ctrl+D) places a copy right behind the originals without
+  touching the clipboard. The clipboard holds the clips inside the app (they
+  reference the project's media), so it is not the system clipboard.
 - Project files are versioned JSON (`format_version`); newer versions are
   rejected with a clear error, migrations go in `Project::from_json`.
 - `ExportProfile`: container/codec/resolution/frame rate/bitrate plus the
@@ -135,7 +154,11 @@ by preview and export) and adds rotation, crop and keyframes.
   Windows/Linux and installed as the native macOS menu bar (`NativeMenu`,
   muda). Only Cmd shortcuts become native key equivalents so plain keys
   keep reaching text fields; Quit is our own item to keep the unsaved-changes
-  prompt.
+  prompt. Cut, Copy and Paste are forwarded to a focused text field the way
+  Undo and Select all are, so text editing keeps its own clipboard. From the
+  keyboard these arrive as `egui::Event::Copy`/`Cut`/`Paste` rather than key
+  presses (egui-winit converts them), and the timeline only takes them when
+  no text field wants them.
 - `canvas` – the outline, corner, rotation and move handles drawn over the
   preview for the selected clips, and the transform a handle drag produces.
 - `playback` – transport (play/pause, J/K/L shuttle), edit points and

@@ -643,6 +643,7 @@ impl FrameworkApp {
                     (egui::Modifiers::COMMAND, egui::Key::Y, C::Redo),
                     (egui::Modifiers::COMMAND, egui::Key::G, C::Group),
                     (egui::Modifiers::COMMAND, egui::Key::B, C::Split),
+                    (egui::Modifiers::COMMAND, egui::Key::D, C::Duplicate),
                     (egui::Modifiers::COMMAND, egui::Key::A, C::SelectAll),
                     (egui::Modifiers::SHIFT, egui::Key::Delete, C::RippleDelete),
                     (
@@ -667,6 +668,27 @@ impl FrameworkApp {
                         edits.push(c);
                     }
                 }
+                // egui-winit turns Cmd/Ctrl+C/X/V into these events instead of
+                // key presses, so the clipboard shortcuts arrive here. They are
+                // taken out of the queue so a selected label does not copy
+                // along; text fields keep theirs, because `typing` is set then.
+                i.events.retain(|e| match e {
+                    egui::Event::Copy => {
+                        edits.push(C::Copy);
+                        false
+                    }
+                    egui::Event::Cut => {
+                        edits.push(C::Cut);
+                        false
+                    }
+                    // The pasted text is ignored: the clips come from the
+                    // app's own clipboard, which references the project's media.
+                    egui::Event::Paste(_) => {
+                        edits.push(C::Paste);
+                        false
+                    }
+                    _ => true,
+                });
             }
             if i.consume_key(egui::Modifiers::COMMAND, egui::Key::S) {
                 self.actions.push(UiAction::Save);
@@ -811,6 +833,9 @@ impl FrameworkApp {
             MenuAction::Timeline(TimelineCommand::Undo) => Some((egui::Key::Z, false)),
             MenuAction::Timeline(TimelineCommand::Redo) => Some((egui::Key::Z, true)),
             MenuAction::Timeline(TimelineCommand::SelectAll) => Some((egui::Key::A, false)),
+            MenuAction::Timeline(TimelineCommand::Cut) => Some((egui::Key::X, false)),
+            MenuAction::Timeline(TimelineCommand::Copy) => Some((egui::Key::C, false)),
+            MenuAction::Timeline(TimelineCommand::Paste) => Some((egui::Key::V, false)),
             _ => None,
         };
         match (action, text_key) {
@@ -1851,6 +1876,15 @@ impl FrameworkApp {
                 self.state.set_playhead(t);
                 self.state.selected_clips.clear();
                 self.state.selected_transition = None;
+                // Clicking empty space in a lane still makes it the active one,
+                // so a paste can be aimed at a lane without selecting a clip.
+                if let Some((track, _)) = self
+                    .lane_rects
+                    .iter()
+                    .find(|(_, r)| pos.y >= r.top() && pos.y <= r.bottom())
+                {
+                    self.state.set_active_lane(*track);
+                }
             }
         }
         if !down {
@@ -1976,6 +2010,7 @@ impl FrameworkApp {
         self.clip_rects.clear();
         self.lane_rects.clear();
         let mut select = None;
+        let mut activate = None;
         let mut start_drag = None;
         let lanes: Vec<(TrackId, Rect)> = rows.iter().map(|r| (r.0, r.2)).collect();
         let mut select_transition = None;
@@ -1989,8 +2024,11 @@ impl FrameworkApp {
             let visible =
                 Rect::from_min_max(Pos2::new(rect.left(), rect.top() + RULER_HEIGHT), rect.max);
             if visible.contains_rect(mute) {
-                ui.interact(header, ui.scope_id().with(("lane", track)), Sense::click())
-                    .context_menu(|ui| lane_menu(ui, track, kind, commands));
+                let head = ui.interact(header, ui.scope_id().with(("lane", track)), Sense::click());
+                if head.clicked() {
+                    activate = Some(track);
+                }
+                head.context_menu(|ui| lane_menu(ui, track, kind, commands));
                 let tip = match kind {
                     TrackKind::Video => "Mute: hide this lane",
                     TrackKind::Audio => "Mute: silence this lane",
@@ -2155,6 +2193,9 @@ impl FrameworkApp {
         if self.transition_drag.is_some() && !ui.input(|i| i.pointer.primary_down()) {
             self.transition_drag = None;
             self.state.end_gesture("Changed transition");
+        }
+        if let Some(track) = activate {
+            self.state.set_active_lane(track);
         }
         if let Some((id, additive)) = select {
             self.state.select_clip(id, additive);
@@ -2326,6 +2367,18 @@ impl FrameworkApp {
             TimelineCommand::DeleteOnly => {
                 st.delete_selected_only();
             }
+            TimelineCommand::Copy => {
+                st.copy_selection();
+            }
+            TimelineCommand::Cut => {
+                st.cut_selection();
+            }
+            TimelineCommand::Paste => {
+                st.paste();
+            }
+            TimelineCommand::Duplicate => {
+                st.duplicate_selection();
+            }
             TimelineCommand::RemoveFromGroup => {
                 st.remove_selection_from_group();
             }
@@ -2425,7 +2478,24 @@ impl FrameworkApp {
         for (index, lane) in self.lane_layout(rect) {
             let track = &project.tracks[index];
             let active = project.lane_active(track);
-            painter.rect_filled(lane, 4.0, theme::LANE);
+            let is_target = self.state.active_lanes.lane(track.kind) == Some(track.id);
+            painter.rect_filled(
+                lane,
+                4.0,
+                if is_target {
+                    theme::ACTIVE_LANE
+                } else {
+                    theme::LANE
+                },
+            );
+            if is_target {
+                // A bar down the left edge marks where a paste will land.
+                painter.rect_filled(
+                    Rect::from_min_size(lane.min, Vec2::new(3.0, lane.height())),
+                    2.0,
+                    theme::ACCENT,
+                );
+            }
             painter.text(
                 Pos2::new(rect.left() + 8.0, lane.top() + 5.0),
                 Align2::LEFT_TOP,
@@ -3232,6 +3302,14 @@ pub enum TimelineCommand {
     Ungroup,
     /// Delete the selected clips but not the rest of their groups.
     DeleteOnly,
+    /// Copy the selected clips (with their groups) to the clipboard.
+    Copy,
+    /// Copy the selected clips and delete them.
+    Cut,
+    /// Paste the clipboard at the playhead.
+    Paste,
+    /// Copy the selected clips and place the copies right behind them.
+    Duplicate,
     /// Take the selected clips out of their groups.
     RemoveFromGroup,
     SelectAll,
@@ -3562,6 +3640,10 @@ fn paint_fades(
 fn clip_menu(ui: &mut egui::Ui, commands: &mut Vec<TimelineCommand>) {
     use TimelineCommand as C;
     let items = [
+        ("Cut", shortcut_label(true, false, "X"), C::Cut),
+        ("Copy", shortcut_label(true, false, "C"), C::Copy),
+        ("Paste", shortcut_label(true, false, "V"), C::Paste),
+        ("Duplicate", shortcut_label(true, false, "D"), C::Duplicate),
         (
             "Split at playhead",
             shortcut_label(false, false, "S"),
@@ -3601,7 +3683,7 @@ fn clip_menu(ui: &mut egui::Ui, commands: &mut Vec<TimelineCommand>) {
         ("Select all clips in group", String::new(), C::SelectGroups),
     ];
     for (i, (label, shortcut, command)) in items.into_iter().enumerate() {
-        if i == 3 || i == 6 || i == 9 {
+        if i == 4 || i == 7 || i == 10 || i == 13 {
             ui.separator();
         }
         if menu_item(ui, label, shortcut) {
@@ -5764,6 +5846,162 @@ mod tests {
         let colors = group_colors(&app.state.project);
         assert_eq!(colors.len(), 1);
         assert_eq!(colors[&first], GROUP_PALETTE[0]);
+    }
+
+    #[test]
+    fn cmd_d_duplicates_the_selection() {
+        let (ctx, mut app) = app_with_project();
+        frame(&mut app, &ctx, vec![]);
+        let clip = app.state.project.tracks[0].clips[0].id;
+        let (start, end, duration) = {
+            let c = app.state.project.clip(clip).unwrap();
+            (c.start, c.end(), c.duration)
+        };
+        app.state.selected_clips = vec![clip];
+
+        // Cmd+D is a plain key binding, unlike the clipboard shortcuts.
+        frame(&mut app, &ctx, vec![key(egui::Key::D, Modifiers::COMMAND)]);
+        assert_eq!(app.state.status, "Duplicated", "{}", app.state.status);
+        assert_eq!(app.state.selected_clips.len(), 1);
+        let copy = app.state.selected_clips[0];
+        assert_ne!(copy, clip);
+        // The copy sits directly behind the original, on the same lane.
+        assert_eq!(app.state.project.clip(copy).unwrap().start, end);
+        assert_eq!(
+            app.state.project.clip(clip).unwrap().start,
+            start,
+            "original"
+        );
+
+        // Pressing it again stacks another copy behind that one.
+        frame(&mut app, &ctx, vec![key(egui::Key::D, Modifiers::COMMAND)]);
+        let third = app.state.selected_clips[0];
+        assert_ne!(third, copy);
+        assert_eq!(app.state.project.clip(third).unwrap().start, end + duration);
+    }
+
+    #[test]
+    fn clicking_a_lane_makes_it_the_paste_target() {
+        let (ctx, mut app) = app_with_project();
+        frame(&mut app, &ctx, vec![]);
+        let video_clip = app.state.project.tracks[0].clips[0].id;
+        let v1 = app.state.project.tracks[0].id;
+
+        // Clicking a clip activates the lane it sits on.
+        let at = rect_of(&app, video_clip).center();
+        frame(&mut app, &ctx, click(at));
+        assert_eq!(app.state.selected_clips, vec![video_clip]);
+        assert_eq!(app.state.active_lanes.video, Some(v1));
+
+        // Clicking a lane header activates that lane, too.
+        let audio = *app
+            .lane_rects
+            .iter()
+            .find(|(t, _)| {
+                app.state
+                    .project
+                    .track(*t)
+                    .is_some_and(|t| t.kind == TrackKind::Audio)
+            })
+            .expect("an audio lane");
+        frame(&mut app, &ctx, click(audio.1.center()));
+        assert_eq!(app.state.active_lanes.audio, Some(audio.0));
+        // One lane of each kind stays active at the same time.
+        assert_eq!(app.state.active_lanes.video, Some(v1));
+
+        // Clicking empty space in a lane activates it without selecting a clip.
+        let v2 = app.state.add_lane(TrackKind::Video).unwrap();
+        frame(&mut app, &ctx, vec![]);
+        let empty = app
+            .lane_rects
+            .iter()
+            .find(|(t, _)| *t == v2)
+            .expect("the new lane")
+            .1;
+        let pos = pos2(empty.left() + HEADER_WIDTH + 300.0, empty.center().y);
+        frame(&mut app, &ctx, click(pos));
+        assert_eq!(app.state.active_lanes.video, Some(v2));
+        assert!(app.state.selected_clips.is_empty());
+    }
+
+    #[test]
+    fn clipboard_shortcuts_copy_cut_and_paste_clips() {
+        let (ctx, mut app) = app_with_project();
+        frame(&mut app, &ctx, vec![]);
+        let clip = app.state.project.tracks[0].clips[0].id;
+        app.state.selected_clips = vec![clip];
+
+        // egui-winit sends Copy/Cut/Paste instead of key presses for the
+        // clipboard shortcuts, so those are what the timeline reacts to.
+        frame(&mut app, &ctx, vec![Event::Copy]);
+        assert!(
+            app.state.status.starts_with("Copied"),
+            "{}",
+            app.state.status
+        );
+
+        app.state.set_playhead(Time::from_seconds(30.0));
+        let clips = |app: &FrameworkApp| {
+            app.state
+                .project
+                .tracks
+                .iter()
+                .map(|t| t.clips.len())
+                .sum::<usize>()
+        };
+        let before = clips(&app);
+        frame(&mut app, &ctx, vec![Event::Paste(String::new())]);
+        assert_eq!(clips(&app), before + 1, "{}", app.state.status);
+        assert_eq!(app.state.status, "Pasted");
+
+        // Cut takes the selection off the timeline and keeps it pastable.
+        let pasted = app.state.selected_clips.clone();
+        frame(&mut app, &ctx, vec![Event::Cut]);
+        assert_eq!(clips(&app), before);
+        assert!(
+            pasted
+                .iter()
+                .all(|id| app.state.project.clip(*id).is_none())
+        );
+        frame(&mut app, &ctx, vec![Event::Paste(String::new())]);
+        assert_eq!(clips(&app), before + 1);
+    }
+
+    #[test]
+    fn a_text_field_keeps_its_own_clipboard_shortcuts() {
+        let (ctx, mut app) = app_with_project();
+        frame(&mut app, &ctx, vec![]);
+        app.state.selected_clips = vec![app.state.project.tracks[0].clips[0].id];
+        // While a text field has the focus the timeline must not copy.
+        let id = egui::Id::unique("clipboard-text-field");
+        egui::text_edit::TextEditState::default().store(&ctx, id);
+        ctx.memory_mut(|m| m.request_focus(id));
+        app.state.status = "Ready".into();
+        frame(&mut app, &ctx, vec![Event::Copy]);
+        assert_eq!(app.state.status, "Ready", "the timeline ignored the copy");
+        assert!(!app.state.can_paste());
+        ctx.memory_mut(|m| m.surrender_focus(id));
+
+        // The native Edit menu hands Cut/Copy/Paste to a focused text field,
+        // the way it already does for Undo and Select all.
+        use crate::menu::MenuAction;
+        egui::text_edit::TextEditState::default().store(&ctx, id);
+        ctx.memory_mut(|m| m.request_focus(id));
+        for command in [
+            TimelineCommand::Cut,
+            TimelineCommand::Copy,
+            TimelineCommand::Paste,
+        ] {
+            app.text_keys.clear();
+            app.native_menu_action(&ctx, MenuAction::Timeline(command));
+            assert_eq!(app.text_keys.len(), 1, "{command:?} went to the text field");
+        }
+        app.text_keys.clear();
+        // Without that focus the same entries edit the timeline.
+        ctx.memory_mut(|m| m.surrender_focus(id));
+        app.native_menu_action(&ctx, MenuAction::Timeline(TimelineCommand::Copy));
+        assert!(app.text_keys.is_empty());
+        assert!(app.state.can_paste());
     }
 
     #[test]

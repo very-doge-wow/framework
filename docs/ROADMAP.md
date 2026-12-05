@@ -55,8 +55,21 @@ publishes a tagged release.
       wheel), resizable panels, undo/redo for every edit. Cut/split/trim via
       context menus, keyboard shortcuts and draggable clip borders; Solo and
       Mute buttons on every lane. — [#3](https://github.com/very-doge-wow/framework/issues/3)
-- [ ] Copy, cut and paste clips on the timeline (Cmd/Ctrl+C, X, V; paste at
-      the playhead, groups and transitions kept). — [#83](https://github.com/very-doge-wow/framework/issues/83)
+- [x] Copy, cut and paste clips on the timeline (Cmd/Ctrl+C, X, V; paste at
+      the playhead, groups and transitions kept): from the keyboard, the Edit
+      menu and the clip context menu, as one undo step. The paste lands on the
+      active lane — clicking a clip, a lane header or empty space in a lane
+      makes that lane active, one per kind, marked on the timeline — and
+      overwrites what is already there, trimming or splitting the clips it
+      covers. Pasted clips keep their media or generator, source offset,
+      length, transform, fades, transition and detached audio, and their
+      positions relative to each other; a copied group stays linked but gets a
+      new group id, and a video and its linked audio land on the active lane of
+      each kind. Cmd/Ctrl+D duplicates the selection, placing the copies
+      directly behind the originals on their own lanes without disturbing the
+      clipboard. The clipboard holds the clips inside the app; copying between
+      projects and through the system clipboard is out of
+      scope. — [#83](https://github.com/very-doge-wow/framework/issues/83)
 - [ ] Bug: Space sometimes needs several presses to start playback after an
       edit in the timeline. — [#81](https://github.com/very-doge-wow/framework/issues/81)
 - [ ] Prerender the timeline or a range marked with I and O (Enter renders),

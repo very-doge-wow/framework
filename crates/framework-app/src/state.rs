@@ -1,6 +1,7 @@
 use framework_core::{
-    Clip, ClipId, ExportProfile, Generator, MediaAsset, MediaId, Project, ProjectError,
-    ProjectSettings, SaveMode, Time, TrackId, TrackKind, Transform, Transition, TransitionKind,
+    Clip, ClipId, Clipboard, ExportProfile, Generator, MediaAsset, MediaId, PasteTarget, Project,
+    ProjectError, ProjectSettings, SaveMode, Time, TrackId, TrackKind, Transform, Transition,
+    TransitionKind,
 };
 use std::path::{Path, PathBuf};
 
@@ -45,6 +46,9 @@ pub struct EditorState {
     pub selected_clips: Vec<ClipId>,
     /// The transition selected on the timeline, by its incoming clip.
     pub selected_transition: Option<ClipId>,
+    /// The lanes a paste is laid onto: the video and the audio lane clicked
+    /// last, so a copied video and its linked audio both have a target.
+    pub active_lanes: PasteTarget,
     /// The type "Add default transition" adds, and the length of every new
     /// transition. Belongs to the user, not to the project.
     pub default_transition: Transition,
@@ -56,6 +60,8 @@ pub struct EditorState {
     /// Settings used for the next export (a copy of the preset, possibly edited).
     pub export_settings: ExportProfile,
     pub export_path: String,
+    /// Clips copied or cut from the timeline, pasted at the playhead.
+    clipboard: Clipboard,
     undo_stack: Vec<Project>,
     redo_stack: Vec<Project>,
     /// Project before an ongoing drag, committed as one undo step when it ends.
@@ -79,6 +85,7 @@ impl EditorState {
             selected_media: None,
             selected_clips: Vec::new(),
             selected_transition: None,
+            active_lanes: PasteTarget::default(),
             default_transition: Transition::new(TransitionKind::Dissolve),
             status: "Ready".into(),
             dirty: false,
@@ -88,6 +95,7 @@ impl EditorState {
             export_path: "export.mp4".into(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            clipboard: Clipboard::default(),
             gesture: None,
         };
         state.follow_project_picture();
@@ -262,6 +270,12 @@ impl EditorState {
         !self.redo_stack.is_empty()
     }
 
+    /// Number of undo steps on the stack, to check that an edit recorded one.
+    #[cfg(test)]
+    pub(crate) fn undo_depth(&self) -> usize {
+        self.undo_stack.len()
+    }
+
     pub fn undo(&mut self) -> bool {
         let Some(mut previous) = self.undo_stack.pop() else {
             return false;
@@ -333,9 +347,22 @@ impl EditorState {
         self.status = label.into();
     }
 
+    /// Makes a lane the active one of its kind (the target of a paste).
+    pub fn set_active_lane(&mut self, id: TrackId) {
+        match self.project.track(id).map(|t| t.kind) {
+            Some(TrackKind::Video) => self.active_lanes.video = Some(id),
+            Some(TrackKind::Audio) => self.active_lanes.audio = Some(id),
+            None => {}
+        }
+    }
+
     /// Selects a clip; `additive` toggles it in the current selection.
+    /// The clip's lane becomes the active one.
     pub fn select_clip(&mut self, id: ClipId, additive: bool) {
         self.selected_transition = None;
+        if let Some((t, _)) = self.project.locate(id) {
+            self.set_active_lane(self.project.tracks[t].id);
+        }
         if !additive {
             self.selected_clips = vec![id];
         } else if let Some(i) = self.selected_clips.iter().position(|c| *c == id) {
@@ -631,6 +658,88 @@ impl EditorState {
         .is_some()
     }
 
+    /// Copies the selected clips (with their groups) to the clipboard.
+    /// Returns how many clips were copied.
+    pub fn copy_selection(&mut self) -> usize {
+        let clipboard = Clipboard::copy_from(&self.project, &self.selected_clips);
+        let n = clipboard.clips().len();
+        if n == 0 {
+            self.status = "Nothing selected to copy".into();
+            return 0;
+        }
+        self.clipboard = clipboard;
+        self.status = format!("Copied {n} clip(s)");
+        n
+    }
+
+    /// Copies the selected clips and deletes them, as one undo step.
+    pub fn cut_selection(&mut self) -> bool {
+        if self.copy_selection() == 0 {
+            self.status = "Nothing selected to cut".into();
+            return false;
+        }
+        let ids = self.selected_clips.clone();
+        self.edit("Cut", |p| match p.remove_clips(&ids, false)? {
+            0 => Err(ProjectError::InvalidEdit("nothing selected")),
+            _ => Ok(()),
+        })
+        .is_some()
+    }
+
+    /// Pastes the clipboard at the playhead as one undo step; the pasted
+    /// clips become the selection.
+    pub fn paste(&mut self) -> bool {
+        if self.clipboard.is_empty() {
+            self.status = "Nothing to paste".into();
+            return false;
+        }
+        let clipboard = std::mem::take(&mut self.clipboard);
+        let at = self.playhead;
+        let lanes = self.active_lanes;
+        let pasted = self.edit("Pasted", |p| p.paste_clips(&clipboard, at, lanes));
+        self.clipboard = clipboard;
+        match pasted {
+            Some(ids) => {
+                self.selected_clips = ids;
+                self.selected_transition = None;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Duplicates the selected clips, placing the copies directly behind the
+    /// originals on their own lanes, as one undo step. The copies become the
+    /// selection. The clipboard is left alone, so a duplicate does not throw
+    /// away what was copied earlier.
+    pub fn duplicate_selection(&mut self) -> bool {
+        let clipboard = Clipboard::copy_from(&self.project, &self.selected_clips);
+        if clipboard.is_empty() {
+            self.status = "Nothing selected to duplicate".into();
+            return false;
+        }
+        // The copies start where the originals end, so they sit right behind
+        // them without a gap.
+        let at = clipboard.start() + clipboard.span();
+        // Onto the lanes they came from, not the active one.
+        let pasted = self.edit("Duplicated", |p| {
+            p.paste_clips(&clipboard, at, PasteTarget::default())
+        });
+        match pasted {
+            Some(ids) => {
+                self.selected_clips = ids;
+                self.selected_transition = None;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether there is anything on the clipboard to paste.
+    pub fn can_paste(&self) -> bool {
+        !self.clipboard.is_empty()
+    }
+
     /// Deletes only the selected clips, keeping the rest of their groups.
     pub fn delete_selected_only(&mut self) -> bool {
         let ids = self.selected_clips.clone();
@@ -679,8 +788,18 @@ impl EditorState {
     }
 
     pub fn remove_lane(&mut self, id: TrackId) -> bool {
-        self.edit("Deleted lane", |p| p.remove_track(id).map(|_| ()))
-            .is_some()
+        let removed = self
+            .edit("Deleted lane", |p| p.remove_track(id).map(|_| ()))
+            .is_some();
+        if removed {
+            if self.active_lanes.video == Some(id) {
+                self.active_lanes.video = None;
+            }
+            if self.active_lanes.audio == Some(id) {
+                self.active_lanes.audio = None;
+            }
+        }
+        removed
     }
 
     /// Moves a lane one step up (`up`) or down on screen.
@@ -1230,6 +1349,229 @@ mod tests {
             .add_clip(v1, Clip::new(m, s(3.0), s(0.0), s(2.0)))
             .unwrap();
         (EditorState::new(p), a, b)
+    }
+
+    #[test]
+    fn selecting_a_clip_makes_its_lane_the_active_one() {
+        let (mut st, a, _) = editable();
+        assert_eq!(st.active_lanes, PasteTarget::default(), "none at first");
+        let v1 = st.project.tracks[0].id;
+        st.select_clip(a, false);
+        assert_eq!(st.active_lanes.video, Some(v1), "the clip's own lane");
+        assert_eq!(st.active_lanes.audio, None, "the audio lane is untouched");
+
+        // Clicking an audio lane sets the audio target, keeping the video one.
+        let a1 = st
+            .project
+            .tracks
+            .iter()
+            .find(|t| t.kind == TrackKind::Audio)
+            .unwrap()
+            .id;
+        st.set_active_lane(a1);
+        assert_eq!(st.active_lanes.video, Some(v1), "still the video lane");
+        assert_eq!(st.active_lanes.audio, Some(a1));
+
+        // A lane that is not in the project is ignored.
+        st.set_active_lane(TrackId::new());
+        assert_eq!(st.active_lanes.video, Some(v1));
+        assert_eq!(st.active_lanes.audio, Some(a1));
+    }
+
+    #[test]
+    fn deleting_the_active_lane_clears_it() {
+        let (mut st, _, _) = editable();
+        let v2 = st.add_lane(TrackKind::Video).unwrap();
+        st.set_active_lane(v2);
+        assert_eq!(st.active_lanes.video, Some(v2));
+        assert!(st.remove_lane(v2));
+        assert_eq!(st.active_lanes.video, None, "gone with the lane");
+    }
+
+    #[test]
+    fn a_paste_lands_on_the_active_lane_and_overwrites() {
+        let (mut st, a, b) = editable();
+        let t = Time::from_seconds;
+        let v1 = st.project.tracks[0].id;
+        let v2 = st.add_lane(TrackKind::Video).unwrap();
+        // Copy the clip at [0,2) from V1, then aim at V2.
+        st.selected_clips = vec![a];
+        assert_eq!(st.copy_selection(), 1);
+        st.set_active_lane(v2);
+        st.set_playhead(t(10.0));
+        assert!(st.paste());
+        let pasted = st.selected_clips[0];
+        let (track, _) = st.project.locate(pasted).unwrap();
+        assert_eq!(st.project.tracks[track].id, v2, "the active lane");
+        assert_eq!(st.project.clip(pasted).unwrap().start, t(10.0));
+
+        // Pasting over the clip at [3,5) on V1 replaces it.
+        st.set_active_lane(v1);
+        st.set_playhead(t(3.0));
+        assert!(st.paste());
+        assert!(st.project.clip(b).is_none(), "overwritten");
+        let over = st.selected_clips[0];
+        assert_eq!(st.project.clip(over).unwrap().start, t(3.0));
+        let (track, _) = st.project.locate(over).unwrap();
+        assert_eq!(st.project.tracks[track].id, v1);
+    }
+
+    #[test]
+    fn copy_and_paste_is_one_undo_step_and_selects_the_paste() {
+        let (mut st, a, _) = editable();
+        let t = Time::from_seconds;
+        st.selected_clips = vec![a];
+        assert_eq!(st.copy_selection(), 1);
+        assert!(st.status.starts_with("Copied 1"));
+        assert!(st.can_paste());
+
+        // Pasting at the playhead, on a free spot of the same lane.
+        st.set_playhead(t(6.0));
+        let before = st.project.tracks.clone();
+        let steps = st.undo_depth();
+        assert!(st.paste());
+        assert_eq!(st.status, "Pasted");
+        assert_eq!(st.undo_depth(), steps + 1, "exactly one undo step");
+        // The pasted clip is the selection, and it is not the original.
+        assert_eq!(st.selected_clips.len(), 1);
+        let pasted = st.selected_clips[0];
+        assert_ne!(pasted, a);
+        assert_eq!(st.project.clip(pasted).unwrap().start, t(6.0));
+        // One undo takes the whole paste back; redo brings it back as it was.
+        // (Undo prunes the selection, as it does for every edit.)
+        assert!(st.undo());
+        assert_eq!(st.project.tracks, before);
+        assert!(st.project.clip(pasted).is_none());
+        assert!(st.redo());
+        assert_eq!(st.project.clip(pasted).unwrap().start, t(6.0));
+
+        // The clipboard survives a paste, so it can be pasted again.
+        assert!(st.can_paste());
+        st.set_playhead(t(10.0));
+        assert!(st.paste());
+    }
+
+    #[test]
+    fn cut_removes_the_originals_and_paste_still_works() {
+        let (mut st, a, _) = editable();
+        let t = Time::from_seconds;
+        st.selected_clips = vec![a];
+        assert!(st.cut_selection());
+        assert_eq!(st.status, "Cut");
+        assert!(st.project.clip(a).is_none(), "the original is gone");
+        assert!(st.can_paste());
+        // The cut clips are still on the clipboard afterwards.
+        st.set_playhead(t(8.0));
+        assert!(st.paste());
+        let pasted = st.selected_clips[0];
+        assert_eq!(st.project.clip(pasted).unwrap().start, t(8.0));
+    }
+
+    #[test]
+    fn duplicate_puts_the_copy_right_behind_the_original() {
+        let (mut st, a, b) = editable();
+        let t = Time::from_seconds;
+        let v1 = st.project.tracks[0].id;
+        // The clip at [0,2); its copy must start at 2 s, on the same lane.
+        st.selected_clips = vec![a];
+        let steps = st.undo_depth();
+        assert!(st.duplicate_selection());
+        assert_eq!(st.status, "Duplicated");
+        assert_eq!(st.undo_depth(), steps + 1, "one undo step");
+        assert_eq!(st.selected_clips.len(), 1, "the copy is selected");
+        let copy = st.selected_clips[0];
+        assert_ne!(copy, a);
+        let made = st.project.clip(copy).unwrap();
+        assert_eq!(made.start, t(2.0), "directly behind the original");
+        assert_eq!(made.duration, t(2.0));
+        let (track, _) = st.project.locate(copy).unwrap();
+        assert_eq!(st.project.tracks[track].id, v1, "its own lane");
+        // The original is untouched; the clip at [3,5) is trimmed where the
+        // copy covers it, keeping the part that is still free.
+        assert_eq!(st.project.clip(a).unwrap().start, t(0.0));
+        let trimmed = st.project.clip(b).unwrap();
+        assert_eq!((trimmed.start, trimmed.end()), (t(4.0), t(5.0)));
+        assert!(st.undo());
+        assert!(st.project.clip(copy).is_none());
+    }
+
+    #[test]
+    fn duplicate_keeps_the_clipboard_and_needs_a_selection() {
+        let (mut st, a, _) = editable();
+        // Something copied earlier must survive a duplicate.
+        st.selected_clips = vec![a];
+        assert_eq!(st.copy_selection(), 1);
+        assert!(st.duplicate_selection());
+        assert!(st.can_paste(), "the clipboard still holds the earlier copy");
+
+        st.selected_clips.clear();
+        let before = st.project.tracks.clone();
+        assert!(!st.duplicate_selection());
+        assert_eq!(st.status, "Nothing selected to duplicate");
+        assert_eq!(st.project.tracks, before);
+    }
+
+    #[test]
+    fn duplicating_a_group_keeps_it_together_behind_the_originals() {
+        use framework_core::MediaInfo;
+        let mut p = Project::new("d");
+        let m = p.add_media(MediaAsset::new(
+            "clip.mp4",
+            MediaInfo {
+                kind: MediaKind::Video,
+                duration: Some(Time::from_seconds(10.0)),
+                video: None,
+                audio: None,
+            },
+        ));
+        let t = Time::from_seconds;
+        let mut st = EditorState::new(p);
+        let clips = st.project.place_media_at(m, t(0.0)).unwrap();
+        st.selected_clips = clips.clone();
+        // Where the originals end is where the copies must start.
+        let behind = clips
+            .iter()
+            .map(|id| st.project.clip(*id).unwrap().end())
+            .max()
+            .unwrap();
+        let groups_before: Vec<_> = clips
+            .iter()
+            .filter_map(|id| st.project.clip(*id).unwrap().group)
+            .collect();
+        assert!(st.duplicate_selection());
+        assert_eq!(st.selected_clips.len(), clips.len(), "all of them copied");
+        for id in &st.selected_clips {
+            assert_eq!(st.project.clip(*id).unwrap().start, behind);
+        }
+        // A copied group stays linked to itself, but not to the original.
+        let groups: Vec<_> = st
+            .selected_clips
+            .iter()
+            .filter_map(|id| st.project.clip(*id).unwrap().group)
+            .collect();
+        assert_eq!(groups.len(), groups_before.len());
+        if let [first, rest @ ..] = groups.as_slice() {
+            assert!(rest.iter().all(|g| g == first), "linked to each other");
+            assert!(!groups_before.contains(first), "a new group");
+        }
+    }
+
+    #[test]
+    fn copy_cut_and_paste_report_when_there_is_nothing_to_do() {
+        let (mut st, _, _) = editable();
+        let before = st.project.tracks.clone();
+        // Nothing selected.
+        st.selected_clips.clear();
+        assert_eq!(st.copy_selection(), 0);
+        assert_eq!(st.status, "Nothing selected to copy");
+        assert!(!st.can_paste());
+        assert!(!st.cut_selection());
+        assert_eq!(st.status, "Nothing selected to cut");
+        // Nothing copied.
+        assert!(!st.paste());
+        assert_eq!(st.status, "Nothing to paste");
+        assert_eq!(st.project.tracks, before, "none of this changed anything");
+        assert!(!st.can_undo(), "and none of it is an undo step");
     }
 
     #[test]
