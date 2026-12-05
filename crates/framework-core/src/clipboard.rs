@@ -99,50 +99,74 @@ impl Project {
             return Err(ProjectError::InvalidEdit("nothing to paste"));
         }
         let at = at.max(Time::ZERO);
-        let backup = self.tracks.clone();
         // Grouped clips keep their link to each other under a fresh id.
         let mut groups: HashMap<GroupId, GroupId> = HashMap::new();
-        // One substitute lane per source lane, so clips that shared a lane
-        // still share one and keep their relative positions.
-        let mut lanes: HashMap<TrackId, TrackId> = HashMap::new();
-        let mut pasted = Vec::new();
-        for copied in clipboard.clips() {
+        let mut ready: Vec<(usize, TrackId, Clip)> = Vec::new();
+        for (i, copied) in clipboard.clips().iter().enumerate() {
             let mut clip = copied.clip.clone();
             clip.id = ClipId::new();
             clip.start = at + copied.offset;
             clip.group = clip.group.map(|g| *groups.entry(g).or_default());
-            let target = match lanes.get(&copied.track) {
-                Some(lane) => *lane,
-                None => self.paste_lane(copied, clip.start, clip.duration),
-            };
-            match self.add_clip(target, clip.clone()) {
-                Ok(id) => pasted.push(id),
-                Err(e) => {
-                    self.tracks = backup;
-                    return Err(e);
+            ready.push((i, copied.track, clip));
+        }
+        // Clips that shared a lane are placed together, so the lane is chosen
+        // for all of them at once and they keep their relative positions. The
+        // lanes are handled one after another: each one's clips are inserted
+        // before the next lane looks for a free one, so two source lanes never
+        // end up with the same substitute.
+        let mut sources: Vec<TrackId> = Vec::new();
+        for (_, track, _) in &ready {
+            if !sources.contains(track) {
+                sources.push(*track);
+            }
+        }
+        let backup = self.tracks.clone();
+        let mut pasted: Vec<(usize, ClipId)> = Vec::new();
+        for source in sources {
+            let clips: Vec<(usize, Clip)> = ready
+                .iter()
+                .filter(|(_, t, _)| *t == source)
+                .map(|(i, _, c)| (*i, c.clone()))
+                .collect();
+            let kind = clipboard.clips()[clips[0].0].kind;
+            let target = self.paste_lane(source, kind, &clips);
+            for (i, clip) in clips {
+                match self.add_clip(target, clip) {
+                    Ok(id) => pasted.push((i, id)),
+                    Err(e) => {
+                        self.tracks = backup;
+                        return Err(e);
+                    }
                 }
             }
-            lanes.entry(copied.track).or_insert(target);
         }
-        Ok(pasted)
+        // Back into the order the clips were copied in.
+        pasted.sort_by_key(|(i, _)| *i);
+        Ok(pasted.into_iter().map(|(_, id)| id).collect())
     }
 
-    /// The lane a copied clip is pasted onto: the one it came from while that
-    /// still exists, takes the clip and is free at the target, else an empty
-    /// lane of the same kind.
-    fn paste_lane(&mut self, copied: &CopiedClip, start: Time, duration: Time) -> TrackId {
-        let fits = self.track(copied.track).is_some_and(|t| {
-            let accepts = match copied.clip.media.and_then(|m| self.media(m)) {
-                Some(asset) => t.kind.accepts(asset.kind()),
-                // A generator clip has no media and only goes on video lanes.
-                None => t.kind == TrackKind::Video,
-            };
-            accepts && !t.clips.iter().any(|c| c.overlaps(start, start + duration))
+    /// The lane a set of copied clips from one source lane is pasted onto: the
+    /// lane they came from while it still exists, takes them and is free where
+    /// all of them land, else an empty lane of the same kind.
+    fn paste_lane(&mut self, source: TrackId, kind: TrackKind, clips: &[(usize, Clip)]) -> TrackId {
+        let fits = self.track(source).is_some_and(|t| {
+            clips.iter().all(|(_, clip)| {
+                let accepts = match clip.media.and_then(|m| self.media(m)) {
+                    Some(asset) => t.kind.accepts(asset.kind()),
+                    // A generator clip has no media and only goes on video lanes.
+                    None => t.kind == TrackKind::Video,
+                };
+                accepts
+                    && !t
+                        .clips
+                        .iter()
+                        .any(|c| c.overlaps(clip.start, clip.start + clip.duration))
+            })
         });
         if fits {
-            return copied.track;
+            return source;
         }
-        self.empty_lane(copied.kind)
+        self.empty_lane(kind)
     }
 }
 
@@ -357,6 +381,67 @@ mod tests {
         let (t, _) = p.locate(pasted[0]).unwrap();
         assert_eq!(p.tracks[t].kind, TrackKind::Video);
         assert!(p.clip(pasted[0]).unwrap().generator.is_some());
+    }
+
+    #[test]
+    fn clips_from_one_lane_move_together_when_any_of_them_is_in_the_way() {
+        let (mut p, video, _) = project();
+        let v1 = p.tracks[0].id;
+        // Two clips copied from V1, 8 s apart.
+        let a = p
+            .add_clip(v1, Clip::new(video, s(0.0), s(0.0), s(2.0)))
+            .unwrap();
+        let b = p
+            .add_clip(v1, Clip::new(video, s(8.0), s(0.0), s(2.0)))
+            .unwrap();
+        let clipboard = Clipboard::copy_from(&p, &[a, b]);
+        // Something sits where only the *second* pasted clip would land.
+        let blocker = p
+            .add_clip(v1, Clip::new(video, s(22.0), s(0.0), s(2.0)))
+            .unwrap();
+
+        // Pasting at 14 must not fail: the first clip alone would fit on V1,
+        // but its partner would hit the blocker, so both go to another lane
+        // and keep their 8 s distance.
+        let pasted = p.paste_clips(&clipboard, s(14.0)).unwrap();
+        assert_eq!(pasted.len(), 2);
+        let (ta, _) = p.locate(pasted[0]).unwrap();
+        let (tb, _) = p.locate(pasted[1]).unwrap();
+        assert_eq!(ta, tb, "clips that shared a lane still share one");
+        assert_ne!(p.tracks[ta].id, v1);
+        assert_eq!(p.clip(pasted[0]).unwrap().start, s(14.0));
+        assert_eq!(p.clip(pasted[1]).unwrap().start, s(22.0));
+        assert_eq!(p.clip(blocker).unwrap().start, s(22.0), "untouched");
+        for track in &p.tracks {
+            for w in track.clips.windows(2) {
+                assert!(w[0].end() <= w[1].start);
+            }
+        }
+    }
+
+    #[test]
+    fn two_blocked_source_lanes_get_different_substitutes() {
+        let (mut p, video, _) = project();
+        let v1 = p.tracks[0].id;
+        let v2 = p.add_track(TrackKind::Video);
+        let a = p
+            .add_clip(v1, Clip::new(video, s(0.0), s(0.0), s(2.0)))
+            .unwrap();
+        let b = p
+            .add_clip(v2, Clip::new(video, s(0.0), s(0.0), s(2.0)))
+            .unwrap();
+        let clipboard = Clipboard::copy_from(&p, &[a, b]);
+        // Pasting over both originals: each source lane is taken, so each
+        // needs its own empty lane rather than both taking the same one.
+        let pasted = p.paste_clips(&clipboard, s(1.0)).unwrap();
+        let (ta, _) = p.locate(pasted[0]).unwrap();
+        let (tb, _) = p.locate(pasted[1]).unwrap();
+        assert_ne!(ta, tb, "the two lanes did not collapse into one");
+        for track in &p.tracks {
+            for w in track.clips.windows(2) {
+                assert!(w[0].end() <= w[1].start);
+            }
+        }
     }
 
     #[test]
