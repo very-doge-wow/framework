@@ -363,7 +363,8 @@ impl Project {
     /// Moves clips in time like [`Self::move_clips`] on their own lanes, but a
     /// clip that lands partly on a neighbour of its lane is not refused: it is
     /// pushed back to touch the neighbour, and `transition` is added at that
-    /// cut with the length of the overlap. Grouped clips (a video and its
+    /// cut with the length of the overlap; a transition the clip already has
+    /// keeps its type and parameters and only takes the new length. Grouped clips (a video and its
     /// audio) may each overlap a neighbour if the overlap is the same. A clip
     /// that would cover a neighbour or lie on two, or overlaps that differ,
     /// fail like [`Self::move_clips`].
@@ -407,13 +408,19 @@ impl Project {
         }
         let backup = self.tracks.clone();
         self.move_clips(ids, delta + shift, 0)?;
-        let incoming: Vec<ClipId> = pushes.iter().map(|(_, id)| *id).collect();
-        let transition = Transition {
-            duration: Time::from_flicks(shift.flicks().abs()),
-            ..transition
-        };
-        self.set_transitions(&incoming, Some(transition))
-            .inspect_err(|_| self.tracks = backup)
+        let duration = Time::from_flicks(shift.flicks().abs());
+        for (_, id) in &pushes {
+            let kept = self.clip(*id).and_then(|c| c.transition_in);
+            let blend = Transition {
+                duration,
+                ..kept.unwrap_or(transition)
+            };
+            if let Err(e) = self.set_transitions(&[*id], Some(blend)) {
+                self.tracks = backup;
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 
     /// Deletes clips and everything grouped with them. With `ripple`, later
@@ -886,10 +893,25 @@ mod tests {
         assert_eq!(r.clip(b).unwrap().start, s(7.0));
         assert!(r.clip(b).unwrap().transition_in.is_none());
         // The transition's own parameters are those that were passed.
-        let wipe = Transition::new(TransitionKind::Zoom);
+        let zoom = Transition::new(TransitionKind::Zoom);
         let mut w = before.clone();
-        w.move_clips_blending(&[b], s(-2.5), wipe).unwrap();
-        assert_eq!(w.clip(b).unwrap().transition_in.unwrap().kind, wipe.kind);
+        w.move_clips_blending(&[b], s(-2.5), zoom).unwrap();
+        assert_eq!(w.clip(b).unwrap().transition_in.unwrap().kind, zoom.kind);
+        // A transition the clip already has keeps its type and only takes the
+        // length of the overlap.
+        let star = Transition {
+            kind: TransitionKind::Shape {
+                shape: crate::Shape::Star,
+                softness: 0.3,
+            },
+            duration: s(2.0),
+        };
+        let mut k = before.clone();
+        k.set_transitions(&[b], Some(star)).unwrap_err();
+        k.tracks[0].clips[1].transition_in = Some(star);
+        k.move_clips_blending(&[b], s(-2.5), dissolve).unwrap();
+        let t = k.clip(b).unwrap().transition_in.unwrap();
+        assert_eq!((t.kind, t.duration), (star.kind, s(0.5)));
         // Only an edge can be overlapped: a clip inside another, or one that
         // covers another, is refused without changes.
         let mut c = before.clone();
