@@ -2,6 +2,7 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": ["config:recommended", "helpers:pinGitHubActionDigests"],
   "rangeStrategy": "pin",
+  "minimumReleaseAge": "2 days",
   "semanticCommits": "enabled",
   "semanticCommitType": "build",
   "lockFileMaintenance": {
@@ -12,6 +13,11 @@
     {
       "matchManagers": ["github-actions"],
       "semanticCommitType": "ci"
+    },
+    {
+      "description": "The vcpkg baseline comes from a git ref, which has no release timestamp, so minimumReleaseAge could never be met and its updates would never come.",
+      "matchDatasources": ["git-refs"],
+      "minimumReleaseAgeBehaviour": "timestamp-optional"
     },
     {
       "description": "Crates that are not major updates come as one PR, so crates that must move together (egui and eframe) do. Majors stay separate.",
