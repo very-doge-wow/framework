@@ -84,6 +84,10 @@ publishes a tagged release.
         Transitions section, used by Cmd+T / "Add default transition" and as
         the length of every new transition; saved with the user settings, not
         in the project.
+  - [x] Dragging a clip onto the edge of its neighbour on the same lane
+        pushes it back to touch and adds the default transition, as long as
+        the overlap: one undo step, shown live while dragging. Dragging over
+        more than an edge is still refused.
   - [x] Clip fade in and fade out: draggable handles on each clip, "Fade
         in/out to playhead" and "Remove fades"; fades video opacity and audio
         volume in preview and export.

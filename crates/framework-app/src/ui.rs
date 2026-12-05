@@ -2232,9 +2232,11 @@ impl FrameworkApp {
                     .is_some_and(|(t, _)| before.tracks[t].kind == TrackKind::Video);
                 // Video lanes are drawn top-down from the highest track index.
                 let shift = if video { -rows } else { rows };
+                // Dropping a clip onto a neighbour on its own lane blends the two.
+                let blend = self.state.default_transition;
                 project.move_clips(&ids, delta, shift).or_else(|_| {
                     project = before.clone();
-                    project.move_clips(&ids, delta, 0)
+                    project.move_clips_blending(&ids, delta, blend)
                 })
             }
             DragKind::TrimStart => {
@@ -4702,6 +4704,55 @@ mod tests {
             panic!("no fade handles");
         };
         assert!(a.right() <= b.left() && (a.right() - r.center().x).abs() < 1.0);
+    }
+
+    #[test]
+    fn dragging_a_clip_onto_its_neighbour_adds_the_default_transition() {
+        use framework_core::{Direction, TransitionKind};
+        let (ctx, mut app) = app_with_project();
+        app.snapping = false;
+        frame(&mut app, &ctx, vec![]);
+        let id = image_clip(&app);
+        let r = rect_of(&app, id);
+        let start = app.state.project.clip(id).unwrap().start;
+        let previous = app.state.project.tracks[0].clips[0].id;
+        let previous_end = app.state.project.clip(previous).unwrap().end();
+        assert_eq!(start, previous_end);
+        // The default's type is used, but its length is the overlap: 0.25 s
+        // (20 px at 80 px per second) rather than the default of 0.5 s.
+        let push = Transition {
+            kind: TransitionKind::Push {
+                direction: Direction::Up,
+            },
+            duration: Time::from_seconds(0.5),
+        };
+        app.state.set_default_transition(push);
+        drag(&mut app, &ctx, r.center(), r.center() - vec2(20.0, 0.0));
+        let clip = app.state.project.clip(id).unwrap();
+        assert_eq!(clip.start, previous_end, "pushed back to touch");
+        let t = clip.transition_in.unwrap();
+        assert_eq!(t.kind, push.kind);
+        assert!(
+            (t.duration - Time::from_seconds(0.25)).flicks().abs()
+                < Time::from_seconds(0.05).flicks(),
+            "{:?}",
+            t.duration
+        );
+        assert_eq!(
+            app.state.default_transition, push,
+            "the default is unchanged"
+        );
+        // One undo step takes both the move and the transition back.
+        assert!(app.state.undo());
+        let clip = app.state.project.clip(id).unwrap();
+        assert_eq!(clip.start, start);
+        assert!(clip.transition_in.is_none());
+        // A drag that would cover the neighbour completely is still refused
+        // (the timeline stops at zero, so the clip would sit exactly on it).
+        let r = rect_of(&app, id);
+        let covered = app.state.project.clone();
+        drag(&mut app, &ctx, r.center(), r.center() - vec2(400.0, 0.0));
+        assert_eq!(app.state.project, covered);
     }
 
     #[test]
