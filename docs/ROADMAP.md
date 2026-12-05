@@ -55,6 +55,8 @@ publishes a tagged release.
       wheel), resizable panels, undo/redo for every edit. Cut/split/trim via
       context menus, keyboard shortcuts and draggable clip borders; Solo and
       Mute buttons on every lane. — [#3](https://github.com/very-doge-wow/framework/issues/3)
+- [ ] Copy, cut and paste clips on the timeline (Cmd/Ctrl+C, X, V; paste at
+      the playhead, groups and transitions kept). — [#83](https://github.com/very-doge-wow/framework/issues/83)
 - [ ] Bug: Space sometimes needs several presses to start playback after an
       edit in the timeline. — [#81](https://github.com/very-doge-wow/framework/issues/81)
 - [ ] Prerender the timeline or a range marked with I and O (Enter renders),
