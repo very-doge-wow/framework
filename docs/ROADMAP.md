@@ -55,6 +55,12 @@ publishes a tagged release.
       wheel), resizable panels, undo/redo for every edit. Cut/split/trim via
       context menus, keyboard shortcuts and draggable clip borders; Solo and
       Mute buttons on every lane. — [#3](https://github.com/very-doge-wow/framework/issues/3)
+- [ ] Bug: Space sometimes needs several presses to start playback after an
+      edit in the timeline. — [#81](https://github.com/very-doge-wow/framework/issues/81)
+- [ ] Prerender the timeline or a range marked with I and O (Enter renders),
+      with progress, shown on the ruler and in the preview when played from
+      the cache; the cache is invalidated by edits inside the range.
+      — [#82](https://github.com/very-doge-wow/framework/issues/82)
 - [ ] Timeline polish: ripple trim/insert, marquee selection, dragging media
       from the pool onto lanes, vertical lane scrolling. — [#3](https://github.com/very-doge-wow/framework/issues/3)
 - [ ] Compositing: per-clip transform (position, scale, rotation, crop,
