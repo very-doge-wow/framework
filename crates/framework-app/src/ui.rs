@@ -2660,7 +2660,7 @@ impl FrameworkApp {
         let selected = self.state.export_profile;
         let (profiles, builtin) = (&self.state.profiles, self.state.builtin_presets());
         let mut browsed = Vec::new();
-        let window = browser.window(egui::Window::new("Project settings"));
+        let window = browser.window("Project settings");
         let shown = window
             .open(&mut open)
             .collapsible(false)
@@ -2835,7 +2835,7 @@ impl FrameworkApp {
     fn export_dialog(&mut self, ctx: &egui::Context) {
         let mut open = self.export_window;
         let mut browsed = Vec::new();
-        let window = self.preset_browser.window(egui::Window::new("Export"));
+        let window = self.preset_browser.window("Export");
         let shown = window.open(&mut open).collapsible(false).show(ctx, |ui| {
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
@@ -4069,6 +4069,53 @@ mod tests {
         }
         assert!(!app.format_browser.open);
         assert!(width(&ctx) < wide - 600.0, "{} {wide}", width(&ctx));
+    }
+
+    #[test]
+    fn the_windows_start_small_and_grow_with_their_browser() {
+        let width = |ctx: &egui::Context| {
+            #[allow(deprecated)]
+            ctx.memory(|m| {
+                m.areas()
+                    .visible_layer_ids()
+                    .into_iter()
+                    .filter(|l| l.order == egui::Order::Middle)
+                    .filter_map(|l| m.area_rect(l.id))
+                    .map(|r| r.width())
+                    .fold(0.0, f32::max)
+            })
+        };
+        for export in [false, true] {
+            let (ctx, mut app) = app_with_project();
+            app.project_settings_window = !export;
+            app.export_window = export;
+            for _ in 0..6 {
+                frame(&mut app, &ctx, vec![]);
+            }
+            let small = width(&ctx);
+            assert!(small < 600.0, "export {export}: {small}");
+            let toggle = if export {
+                app.export_buttons[0]
+            } else {
+                app.settings_buttons[0]
+            }
+            .unwrap();
+            frame(&mut app, &ctx, click(toggle.center()));
+            for _ in 0..6 {
+                frame(&mut app, &ctx, vec![]);
+            }
+            let wide = width(&ctx);
+            assert!(wide > small + 600.0, "export {export}: expands to {wide}");
+            frame(&mut app, &ctx, click(toggle.center()));
+            for _ in 0..6 {
+                frame(&mut app, &ctx, vec![]);
+            }
+            let back = width(&ctx);
+            assert!(
+                (back - small).abs() < 1.0,
+                "export {export}: {back} {small}"
+            );
+        }
     }
 
     #[test]

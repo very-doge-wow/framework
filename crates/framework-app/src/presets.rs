@@ -2,7 +2,9 @@
 //! drawn inside the Export and the Project settings windows, to their right.
 
 use crate::theme;
-use egui::{Align2, Color32, FontId, Rect, RichText, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
+use egui::{
+    Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2, pos2, vec2,
+};
 use framework_core::{ExportProfile, VideoSettings};
 use std::ops::Range;
 
@@ -210,11 +212,12 @@ pub struct PresetBrowser {
     tiles: Vec<(usize, Rect)>,
     /// Section headers drawn in the last frame.
     headers: [Option<Rect>; 2],
-    /// Size of the window around the browser while it is collapsed.
-    collapsed_size: Option<Vec2>,
-    /// Set when the browser was just collapsed: the window then returns to
-    /// that size, which egui would otherwise keep at the larger one.
-    shrink: bool,
+    /// Part of the window's id: expanding or collapsing starts a new window,
+    /// because egui never shrinks a window below the size it remembers, which
+    /// would keep it as wide as the browser.
+    generation: u32,
+    /// Where the window was last drawn, so that the new one opens there.
+    window_pos: Option<Pos2>,
     /// The Save, Apply and Delete buttons drawn in the last frame.
     buttons: [Option<Rect>; 3],
 }
@@ -249,25 +252,23 @@ impl PresetBrowser {
     /// Collapses the browser.
     pub fn close(&mut self) {
         self.open = false;
-        self.shrink = true;
+        self.generation += 1;
     }
 
-    /// The window around the browser: resizable while the browser is
-    /// expanded, and at its collapsed size right after collapsing.
-    pub fn window<'a>(&mut self, window: egui::Window<'a>) -> egui::Window<'a> {
-        match self.collapsed_size {
-            Some(size) if std::mem::take(&mut self.shrink) => window.fixed_size(size),
-            _ => window.resizable(self.open),
+    /// The window `title` around the browser, as small as its contents while
+    /// the browser is collapsed and resizable while it is expanded.
+    pub fn window<'a>(&self, title: &'a str) -> egui::Window<'a> {
+        let id = egui::Id::new((title, self.generation));
+        let window = egui::Window::new(title).id(id).resizable(self.open);
+        match self.window_pos {
+            Some(pos) => window.default_pos(pos),
+            None => window,
         }
     }
 
-    /// Remembers the size of the window shown in the last frame while it is collapsed.
     pub fn remember_window(&mut self, rect: Option<Rect>) {
-        if let Some(rect) = rect
-            && !self.open
-            && !self.shrink
-        {
-            self.collapsed_size = Some(rect.size());
+        if let Some(rect) = rect {
+            self.window_pos = Some(rect.min);
         }
     }
 
