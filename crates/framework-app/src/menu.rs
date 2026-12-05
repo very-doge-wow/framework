@@ -106,7 +106,11 @@ pub fn menus() -> Vec<Menu> {
         item("Fade in to playhead", T(C::FadeIn), None),
         item("Fade out from playhead", T(C::FadeOut), None),
         item("Remove fades", T(C::RemoveFades), None),
-        item("Add cross dissolve", T(C::AddTransition(0)), cmd("T")),
+        item(
+            "Add default transition",
+            T(C::AddDefaultTransition),
+            cmd("T"),
+        ),
         item("Remove transitions", T(C::RemoveTransitions), None),
         Entry::Separator,
         item("Delete", T(C::Delete), plain("Del")),

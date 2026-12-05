@@ -240,6 +240,8 @@ pub struct Transition {
 
 impl Transition {
     pub const DEFAULT_DURATION: Time = Time::from_flicks(Time::FLICKS_PER_SECOND);
+    /// Longest duration the editor offers.
+    pub const MAX_DURATION: Time = Time::from_flicks(30 * Time::FLICKS_PER_SECOND);
 
     pub fn new(kind: TransitionKind) -> Self {
         Self {

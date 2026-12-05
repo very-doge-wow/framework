@@ -80,7 +80,9 @@ framework-app    egui/eframe desktop editor (wgpu renderer)
   Transitions are stored on the incoming clip and centred on the cut; while
   one runs, both clips are drawn into transparent scratch layers and mixed
   (dissolve, wipes, zoom) or moved (push, slide) before blending onto the
-  frame. Audio crossfades with equal-power gains in the mixer.
+  frame. Audio crossfades with equal-power gains in the mixer. The default
+  transition (type and length of new ones) is a user setting kept in
+  `EditorState`, saved with the export presets, not in the project.
 - `export` – renders a project: each composited frame is converted to YUV and
   encoded with libx264; audio
   from all unmuted tracks is mixed and encoded with FFmpeg's AAC encoder into

@@ -70,15 +70,20 @@ publishes a tagged release.
       — [#41](https://github.com/very-doge-wow/framework/issues/41)
 - [ ] Media management: import of video/image/audio, thumbnails, waveforms,
       relinking missing media, optional proxy generation. — [#5](https://github.com/very-doge-wow/framework/issues/5)
-- [ ] Transitions: cross dissolve, dip to colour, wipes, slide/push, zoom,
-      audio crossfade; draggable duration, editable in the inspector. — [#26](https://github.com/very-doge-wow/framework/issues/26)
+- [x] Transitions: cross dissolve, dip to colour, wipes, slide/push, zoom,
+      audio crossfade; draggable duration, editable in the inspector. Moving
+      transition parameters into the shared effect inspector is part of the
+      effects system (#19). — [#26](https://github.com/very-doge-wow/framework/issues/26)
   - [x] Transitions on cuts between touching clips: cross dissolve, dip to
         colour, directional wipe, shape wipes (circle, rectangle, diamond,
         triangle, star, heart), push, slide in, slide out, zoom;
         equal-power audio crossfade. Dragged from the Transitions section of
         the Effects browser onto a cut (or double-clicked, or Cmd+T), resized
         by dragging, edited in the inspector, same in preview and export.
-  - [ ] Configurable default transition and duration.
+  - [x] Configurable default transition and duration: set at the top of the
+        Transitions section, used by Cmd+T / "Add default transition" and as
+        the length of every new transition; saved with the user settings, not
+        in the project.
   - [x] Clip fade in and fade out: draggable handles on each clip, "Fade
         in/out to playhead" and "Remove fades"; fades video opacity and audio
         volume in preview and export.
