@@ -541,8 +541,11 @@ impl EditorState {
     /// Removes the selected transition, or those at either end of the selected clips.
     /// Where clips overlap, the overlap stays and plays as a cross dissolve.
     pub fn remove_transitions(&mut self) -> bool {
+        let stored =
+            |p: &Project, id: ClipId| p.clip(id).is_some_and(|c| c.transition_in.is_some());
         let ids: Vec<ClipId> = match self.selected_transition {
-            Some(id) => vec![id],
+            Some(id) if stored(&self.project, id) => vec![id],
+            Some(_) => Vec::new(),
             None => self
                 .project
                 .tracks
@@ -572,22 +575,28 @@ impl EditorState {
     /// Changes the transition at the start of clip `id` in place; undo is up
     /// to the caller's gesture. Returns whether anything changed.
     pub fn update_transition(&mut self, id: ClipId, f: impl FnOnce(&mut Transition)) -> bool {
-        let Some(mut next) = self.transition_at(id) else {
+        let Some(current) = self.transition_at(id) else {
             return false;
         };
         let Some((t, c)) = self.project.locate(id) else {
             return false;
         };
         let overlapped = self.project.tracks[t].is_overlapped(&self.project.tracks[t].clips[c]);
-        let clip = &mut self.project.tracks[t].clips[c];
+        let mut next = current;
         f(&mut next);
         next.duration = if overlapped {
-            clip.transition_in.map_or(next.duration, |t| t.duration)
+            current.duration
         } else {
             next.duration.max(Time::ZERO)
         };
-        let changed = clip.transition_in != Some(next);
-        clip.transition_in = Some(next);
+        // Nothing is stored for an overlap whose look is left as it plays.
+        if next == current
+            && (overlapped || self.project.tracks[t].clips[c].transition_in.is_some())
+        {
+            return false;
+        }
+        let changed = self.project.tracks[t].clips[c].transition_in != Some(next);
+        self.project.tracks[t].clips[c].transition_in = Some(next);
         if changed {
             self.dirty = true;
         }
@@ -1534,6 +1543,32 @@ mod tests {
             (shown.kind, shown.duration),
             (TransitionKind::Dissolve, s(0.5))
         );
+    }
+
+    #[test]
+    fn touching_an_implicit_overlap_changes_nothing() {
+        use framework_core::Clip;
+        let s = Time::from_seconds;
+        let (mut st, a, _) = editable();
+        let media = st.project.clip(a).unwrap().media.unwrap();
+        let v2 = st.add_lane(TrackKind::Video).unwrap();
+        let mut ids = Vec::new();
+        for start in [0.0, 3.0] {
+            let clip = Clip::new(media, s(start), Time::ZERO, s(2.0));
+            ids.push(st.project.add_clip(v2, clip).unwrap());
+        }
+        st.project.move_clips(&[ids[1]], s(-1.5), 0).unwrap();
+        let before = st.project.clone();
+        st.dirty = false;
+        // Dragging the strip only asks for another length, which the overlap fixes.
+        assert!(!st.update_transition(ids[1], |t| t.duration = s(2.0)));
+        assert_eq!(st.project, before);
+        assert!(!st.dirty);
+        // There is nothing stored to remove, and saying so is not a success.
+        st.selected_transition = Some(ids[1]);
+        assert!(!st.remove_transitions());
+        assert_eq!(st.project, before);
+        assert_eq!(st.selected_transition, Some(ids[1]));
     }
 
     #[test]
