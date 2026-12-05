@@ -20,6 +20,12 @@
       "minimumReleaseAgeBehaviour": "timestamp-optional"
     },
     {
+      "description": "The vcpkg baseline moves with every commit to the vcpkg repository, so it is proposed at most once a week. updateNotScheduled is off so that an open PR does not get a newer digest in between either.",
+      "matchDepNames": ["vcpkg"],
+      "schedule": ["before 6am on monday"],
+      "updateNotScheduled": false
+    },
+    {
       "description": "Crates that are not major updates come as one PR, so crates that must move together (egui and eframe) do. Majors stay separate.",
       "matchManagers": ["cargo"],
       "matchUpdateTypes": ["minor", "patch"],
