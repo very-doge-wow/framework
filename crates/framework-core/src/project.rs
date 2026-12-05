@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 /// Current on-disk project format version. Bump when the schema changes in a
 /// way that older readers cannot handle and add a migration in [`Project::from_json`].
-pub const PROJECT_FORMAT_VERSION: u32 = 7;
+pub const PROJECT_FORMAT_VERSION: u32 = 8;
 /// Version 3 added clip transforms; projects without them are still written as 2.
 const TRANSFORM_FORMAT_VERSION: u32 = 3;
 /// First format version with clip fades.
@@ -17,6 +17,8 @@ const TRANSITION_FORMAT_VERSION: u32 = 5;
 const GENERATOR_FORMAT_VERSION: u32 = 6;
 /// First format version with preview settings in the project settings.
 const PREVIEW_FORMAT_VERSION: u32 = 7;
+/// First format version with clips that overlap on a lane (as a transition).
+const OVERLAP_FORMAT_VERSION: u32 = 8;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProjectError {
@@ -367,7 +369,8 @@ pub struct Track {
     /// While any lane of a kind is soloed, only soloed lanes of that kind play.
     #[serde(default)]
     pub solo: bool,
-    /// Clips sorted by start time, never overlapping.
+    /// Clips sorted by start time. Only the edges of neighbours may overlap
+    /// (see [`Track::layout_is_valid`]); the overlap is their transition.
     pub clips: Vec<Clip>,
 }
 
@@ -390,6 +393,31 @@ impl Track {
 
     pub fn clip_at(&self, t: Time) -> Option<&Clip> {
         self.clips.iter().find(|c| c.contains(t))
+    }
+
+    /// Whether the clips are in a layout the lane can play: each clip starts
+    /// after the previous one and either after it ends or while it plays, in
+    /// which case it also ends after it (the overlap is a transition, see
+    /// [`Track::cuts`]); and a clip never overlaps the one after the next, so
+    /// the transitions on its two sides do not meet.
+    pub fn layout_is_valid(&self) -> bool {
+        let next = self.clips.windows(2).all(|w| {
+            let [a, b] = w else { return true };
+            b.start >= a.end() || (b.start > a.start && b.end() >= a.end())
+        });
+        let skip = self.clips.windows(3).all(|w| w[2].start >= w[0].end());
+        next && skip
+    }
+
+    /// How long the clip at `index` starts before the previous clip ends.
+    pub fn overlap_before(&self, index: usize) -> Time {
+        match (
+            index.checked_sub(1).and_then(|p| self.clips.get(p)),
+            self.clips.get(index),
+        ) {
+            (Some(prev), Some(clip)) => (prev.end() - clip.start).max(Time::ZERO),
+            _ => Time::ZERO,
+        }
     }
 
     pub(crate) fn insert_sorted(&mut self, clip: Clip) -> Result<(), ProjectError> {
@@ -533,7 +561,13 @@ impl Project {
     pub fn to_json(&self) -> Result<String, ProjectError> {
         let clips = || self.tracks.iter().flat_map(|t| &t.clips);
         let mut value = serde_json::to_value(self)?;
-        value["format_version"] = if !self.settings.preview.is_default() {
+        let overlapping = self
+            .tracks
+            .iter()
+            .any(|t| (0..t.clips.len()).any(|i| t.overlap_before(i) > Time::ZERO));
+        value["format_version"] = if overlapping {
+            OVERLAP_FORMAT_VERSION
+        } else if !self.settings.preview.is_default() {
             PREVIEW_FORMAT_VERSION
         } else if clips().any(|c| c.generator.is_some()) {
             GENERATOR_FORMAT_VERSION
@@ -774,6 +808,14 @@ mod tests {
         assert_eq!(version(&p), 7);
         assert_eq!(Project::from_json(&p.to_json().unwrap()).unwrap(), p);
         p.settings.preview.max_fps = None;
+        assert_eq!(version(&p), 4);
+        // Clips that overlap on a lane need a reader that knows they may.
+        p.move_clips(&[next], Time::from_seconds(-0.5), 0).unwrap();
+        assert_eq!(version(&p), 8);
+        let back = Project::from_json(&p.to_json().unwrap()).unwrap();
+        assert_eq!(back, p);
+        assert!(back.tracks[0].layout_is_valid());
+        p.move_clips(&[next], Time::from_seconds(0.5), 0).unwrap();
         assert_eq!(version(&p), 4);
     }
 

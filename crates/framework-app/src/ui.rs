@@ -1065,7 +1065,7 @@ impl FrameworkApp {
         track
             .clips
             .windows(2)
-            .filter(|w| w[0].end() == w[1].start)
+            .filter(|w| w[1].start <= w[0].end())
             .map(|w| (w[1].id, origin + self.state.time_to_x(w[1].start)))
             .filter(|(_, x)| (x - pos.x).abs() <= CUT_DROP_DISTANCE && *x >= origin)
             .min_by(|a, b| (a.1 - pos.x).abs().total_cmp(&(b.1 - pos.x).abs()))
@@ -1283,10 +1283,14 @@ impl FrameworkApp {
     /// Type, duration and parameters of the selected transition.
     fn transition_inspector(&mut self, ui: &mut egui::Ui, id: ClipId) {
         use framework_core::{Direction, Shape, TransitionKind as K};
-        let Some(current) = self.state.project.clip(id).and_then(|c| c.transition_in) else {
+        let Some(current) = self.state.transition_at(id) else {
             self.end_inspector_gesture();
             return;
         };
+        let overlapped = self.state.project.locate(id).is_some_and(|(t, c)| {
+            let track = &self.state.project.tracks[t];
+            track.is_overlapped(&track.clips[c])
+        });
         let mut next = current;
         let mut active = false;
         let mut remove = false;
@@ -1330,13 +1334,20 @@ impl FrameworkApp {
                         ui.end_row();
                         ui.label("Duration");
                         let mut secs = next.duration.as_seconds();
-                        let r = ui.add(
-                            egui::DragValue::new(&mut secs)
-                                .range(0.0..=Transition::MAX_DURATION.as_seconds())
-                                .speed(0.02)
-                                .fixed_decimals(2)
-                                .suffix(" s"),
-                        );
+                        // Where the clips overlap, the overlap is the duration:
+                        // drag a clip to change it.
+                        let r = ui
+                            .add_enabled(
+                                !overlapped,
+                                egui::DragValue::new(&mut secs)
+                                    .range(0.0..=Transition::MAX_DURATION.as_seconds())
+                                    .speed(0.02)
+                                    .fixed_decimals(2)
+                                    .suffix(" s"),
+                            )
+                            .on_disabled_hover_text(
+                                "The clips overlap by this much; move a clip to change it",
+                            );
                         active |= r.dragged() || r.has_focus();
                         controls.push(r.rect);
                         if r.changed() {
@@ -2262,12 +2273,10 @@ impl FrameworkApp {
                     .is_some_and(|(t, _)| before.tracks[t].kind == TrackKind::Video);
                 // Video lanes are drawn top-down from the highest track index.
                 let shift = if video { -rows } else { rows };
-                // Dropping a clip onto a neighbour on its own lane blends the two.
+                // A clip dropped onto the edge of a neighbour overlaps it, and
+                // the overlap is a transition.
                 let blend = self.state.default_transition;
-                project.move_clips(&ids, delta, shift).or_else(|_| {
-                    project = before.clone();
-                    project.move_clips_blending(&ids, delta, blend)
-                })
+                project.move_clips_with(&ids, delta, shift, Some(blend))
             }
             DragKind::TrimStart => {
                 let t = clip.start + dx;
@@ -5382,7 +5391,7 @@ mod tests {
     }
 
     #[test]
-    fn dragging_a_clip_onto_its_neighbour_adds_the_default_transition() {
+    fn dragging_a_clip_onto_its_neighbour_overlaps_it_with_the_default_transition() {
         use framework_core::{Direction, TransitionKind};
         let (ctx, mut app) = app_with_project();
         app.snapping = false;
@@ -5404,7 +5413,11 @@ mod tests {
         app.state.set_default_transition(push);
         drag(&mut app, &ctx, r.center(), r.center() - vec2(20.0, 0.0));
         let clip = app.state.project.clip(id).unwrap();
-        assert_eq!(clip.start, previous_end, "pushed back to touch");
+        let overlap = previous_end - clip.start;
+        assert!(
+            (overlap - Time::from_seconds(0.25)).flicks().abs() < Time::from_seconds(0.05).flicks(),
+            "stays where it was dropped, on the neighbour: {overlap:?}"
+        );
         let t = clip.transition_in.unwrap();
         assert_eq!(t.kind, push.kind);
         assert!(
@@ -5422,6 +5435,18 @@ mod tests {
         let clip = app.state.project.clip(id).unwrap();
         assert_eq!(clip.start, start);
         assert!(clip.transition_in.is_none());
+        // The overlap is the transition: it is drawn on the timeline and
+        // plays in the preview, and dragging away again removes the need for it.
+        drag(&mut app, &ctx, r.center(), r.center() - vec2(20.0, 0.0));
+        let overlapped = app.state.project.clip(id).unwrap().start;
+        let cuts = app.state.project.tracks[0].cuts().count();
+        assert_eq!(cuts, 1);
+        let r = rect_of(&app, id);
+        drag(&mut app, &ctx, r.center(), r.center() + vec2(40.0, 0.0));
+        assert!(app.state.project.clip(id).unwrap().start > previous_end);
+        assert_eq!(app.state.project.tracks[0].cuts().count(), 0);
+        assert!(overlapped < previous_end);
+        assert!(app.state.undo() && app.state.undo());
         // A drag that would cover the neighbour completely is still refused
         // (the timeline stops at zero, so the clip would sit exactly on it).
         let r = rect_of(&app, id);

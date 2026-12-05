@@ -457,7 +457,7 @@ impl EditorState {
                 track
                     .clips
                     .windows(2)
-                    .filter(|w| w[0].end() == w[1].start)
+                    .filter(|w| w[1].start <= w[0].end())
                     .filter(|w| {
                         selected.is_empty()
                             || selected.contains(&w[0].id)
@@ -525,7 +525,21 @@ impl EditorState {
         added
     }
 
+    /// The transition at the start of clip `id` as it plays: a clip that
+    /// overlaps the one before it has the length of the overlap, and a cross
+    /// dissolve unless it has a transition of its own.
+    pub fn transition_at(&self, id: ClipId) -> Option<Transition> {
+        let (t, c) = self.project.locate(id)?;
+        let track = &self.project.tracks[t];
+        track
+            .cuts()
+            .find(|cut| cut.incoming.id == id)
+            .map(|cut| cut.transition)
+            .or(track.clips[c].transition_in)
+    }
+
     /// Removes the selected transition, or those at either end of the selected clips.
+    /// Where clips overlap, the overlap stays and plays as a cross dissolve.
     pub fn remove_transitions(&mut self) -> bool {
         let ids: Vec<ClipId> = match self.selected_transition {
             Some(id) => vec![id],
@@ -558,15 +572,20 @@ impl EditorState {
     /// Changes the transition at the start of clip `id` in place; undo is up
     /// to the caller's gesture. Returns whether anything changed.
     pub fn update_transition(&mut self, id: ClipId, f: impl FnOnce(&mut Transition)) -> bool {
+        let Some(mut next) = self.transition_at(id) else {
+            return false;
+        };
         let Some((t, c)) = self.project.locate(id) else {
             return false;
         };
+        let overlapped = self.project.tracks[t].is_overlapped(&self.project.tracks[t].clips[c]);
         let clip = &mut self.project.tracks[t].clips[c];
-        let Some(mut next) = clip.transition_in else {
-            return false;
-        };
         f(&mut next);
-        next.duration = next.duration.max(Time::ZERO);
+        next.duration = if overlapped {
+            clip.transition_in.map_or(next.duration, |t| t.duration)
+        } else {
+            next.duration.max(Time::ZERO)
+        };
         let changed = clip.transition_in != Some(next);
         clip.transition_in = Some(next);
         if changed {
@@ -1466,6 +1485,55 @@ mod tests {
         assert_eq!(st.default_transition.kind, TransitionKind::Zoom);
         assert_eq!(st.default_transition.duration, Transition::MAX_DURATION);
         assert!(!st.add_default_transition(), "no cut in an empty project");
+    }
+
+    #[test]
+    fn a_transition_where_clips_overlap_takes_its_length_from_the_overlap() {
+        use framework_core::{Clip, TransitionKind};
+        let s = Time::from_seconds;
+        let (mut st, a, _) = editable();
+        let media = st.project.clip(a).unwrap().media.unwrap();
+        let v2 = st.add_lane(TrackKind::Video).unwrap();
+        let mut add = |start: f64| {
+            st.project
+                .add_clip(v2, Clip::new(media, s(start), Time::ZERO, s(2.0)))
+                .unwrap()
+        };
+        let (x, y) = (add(0.0), add(3.0));
+        st.project.move_clips(&[y], s(-1.5), 0).unwrap();
+        // y starts 0.5 s before x ends: the overlap plays as a cross dissolve
+        // with no transition stored, and it can be picked and edited.
+        assert!(st.project.clip(y).unwrap().transition_in.is_none());
+        let shown = st.transition_at(y).unwrap();
+        assert_eq!(
+            (shown.kind, shown.duration),
+            (TransitionKind::Dissolve, s(0.5))
+        );
+        assert!(st.transition_at(x).is_none());
+        // Cmd+T picks the overlap and changes its type, not its length.
+        st.selected_clips = vec![y];
+        st.set_playhead(s(1.7));
+        assert!(st.add_transition(TransitionKind::Zoom));
+        let t = st.project.clip(y).unwrap().transition_in.unwrap();
+        assert_eq!(t.kind, TransitionKind::Zoom);
+        assert_eq!(st.transition_at(y).unwrap().duration, s(0.5));
+        // The length is the overlap, whatever is asked for.
+        st.update_transition(y, |t| t.duration = s(1.0));
+        assert_eq!(st.transition_at(y).unwrap().duration, s(0.5));
+        assert_eq!(
+            st.project.tracks[st.project.locate(y).unwrap().0]
+                .cuts()
+                .count(),
+            1
+        );
+        // Removing the transition keeps the overlap, which plays as a dissolve.
+        assert!(st.remove_transitions());
+        assert!(st.project.clip(y).unwrap().transition_in.is_none());
+        let shown = st.transition_at(y).unwrap();
+        assert_eq!(
+            (shown.kind, shown.duration),
+            (TransitionKind::Dissolve, s(0.5))
+        );
     }
 
     #[test]

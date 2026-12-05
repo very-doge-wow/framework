@@ -34,7 +34,11 @@ framework-app    egui/eframe desktop editor (wgpu renderer)
   or the size and keep the other. Preview settings other than the defaults
   raise the file's format version to 7.
 - `Project` → `MediaAsset`s (probed metadata) and `Track`s (lanes) holding
-  non-overlapping `Clip`s (`start`, `source_in`, `duration`, `transform`).
+  `Clip`s (`start`, `source_in`, `duration`, `transform`) that do not overlap,
+  except at their edges: a clip may start while the previous one still plays
+  and end after it (`Track::layout_is_valid`), and that overlap is the
+  transition between them. A file with such an overlap is written as
+  format version 8.
   For video tracks, a higher index is composited on top. `Transform` holds
   the position (fraction of the frame), scale (1 = fit), rotation (degrees)
   and opacity. Clips may share a `GroupId`
@@ -83,9 +87,15 @@ framework-app    egui/eframe desktop editor (wgpu renderer)
   frame. Audio crossfades with equal-power gains in the mixer. The default
   transition (type and length of new ones) is a user setting kept in
   `EditorState`, saved with the export presets, not in the project. A clip
-  dragged onto the edge of its neighbour is pushed back to touch it and gets
-  the default transition with the length of the overlap
-  (`Project::move_clips_blending`).
+  dragged onto the edge of its neighbour stays where it is dropped and
+  overlaps it; `Track::cuts` turns the overlap into a transition of exactly
+  its length, centred in it, a cross dissolve unless the clip has a
+  transition of its own (whose length is then ignored and whose type is
+  kept; the overlap changes with the clip's position, not the inspector).
+  `Project::move_clips_with` stores the default transition's type on the
+  clip that starts inside the other. Clips that touch keep their centred
+  transition as before. A clip is never overlapped on both sides by
+  transitions that meet, and cannot be split inside an overlap.
 - `export` – renders a project: each composited frame is converted to YUV and
   encoded with libx264; audio
   from all unmuted tracks is mixed and encoded with FFmpeg's AAC encoder into
