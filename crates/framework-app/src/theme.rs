@@ -4,6 +4,8 @@ pub const ACCENT: Color32 = Color32::from_rgb(0x4c, 0x8d, 0xff);
 pub const BG: Color32 = Color32::from_rgb(0x14, 0x15, 0x18);
 pub const PANEL: Color32 = Color32::from_rgb(0x1b, 0x1d, 0x22);
 pub const LANE: Color32 = Color32::from_rgb(0x22, 0x25, 0x2b);
+/// The lane a paste lands on, a touch lighter than the others.
+pub const ACTIVE_LANE: Color32 = Color32::from_rgb(0x2b, 0x30, 0x3a);
 pub const VIDEO_CLIP: Color32 = Color32::from_rgb(0x3a, 0x6f, 0xd8);
 pub const IMAGE_CLIP: Color32 = Color32::from_rgb(0x8a, 0x5c, 0xd6);
 pub const GENERATOR_CLIP: Color32 = Color32::from_rgb(0xc0, 0x6a, 0x2f);

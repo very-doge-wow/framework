@@ -1,6 +1,7 @@
 use framework_core::{
-    Clip, ClipId, Clipboard, ExportProfile, Generator, MediaAsset, MediaId, Project, ProjectError,
-    ProjectSettings, SaveMode, Time, TrackId, TrackKind, Transform, Transition, TransitionKind,
+    Clip, ClipId, Clipboard, ExportProfile, Generator, MediaAsset, MediaId, PasteTarget, Project,
+    ProjectError, ProjectSettings, SaveMode, Time, TrackId, TrackKind, Transform, Transition,
+    TransitionKind,
 };
 use std::path::{Path, PathBuf};
 
@@ -45,6 +46,9 @@ pub struct EditorState {
     pub selected_clips: Vec<ClipId>,
     /// The transition selected on the timeline, by its incoming clip.
     pub selected_transition: Option<ClipId>,
+    /// The lanes a paste is laid onto: the video and the audio lane clicked
+    /// last, so a copied video and its linked audio both have a target.
+    pub active_lanes: PasteTarget,
     /// The type "Add default transition" adds, and the length of every new
     /// transition. Belongs to the user, not to the project.
     pub default_transition: Transition,
@@ -81,6 +85,7 @@ impl EditorState {
             selected_media: None,
             selected_clips: Vec::new(),
             selected_transition: None,
+            active_lanes: PasteTarget::default(),
             default_transition: Transition::new(TransitionKind::Dissolve),
             status: "Ready".into(),
             dirty: false,
@@ -342,9 +347,22 @@ impl EditorState {
         self.status = label.into();
     }
 
+    /// Makes a lane the active one of its kind (the target of a paste).
+    pub fn set_active_lane(&mut self, id: TrackId) {
+        match self.project.track(id).map(|t| t.kind) {
+            Some(TrackKind::Video) => self.active_lanes.video = Some(id),
+            Some(TrackKind::Audio) => self.active_lanes.audio = Some(id),
+            None => {}
+        }
+    }
+
     /// Selects a clip; `additive` toggles it in the current selection.
+    /// The clip's lane becomes the active one.
     pub fn select_clip(&mut self, id: ClipId, additive: bool) {
         self.selected_transition = None;
+        if let Some((t, _)) = self.project.locate(id) {
+            self.set_active_lane(self.project.tracks[t].id);
+        }
         if !additive {
             self.selected_clips = vec![id];
         } else if let Some(i) = self.selected_clips.iter().position(|c| *c == id) {
@@ -677,7 +695,8 @@ impl EditorState {
         }
         let clipboard = std::mem::take(&mut self.clipboard);
         let at = self.playhead;
-        let pasted = self.edit("Pasted", |p| p.paste_clips(&clipboard, at));
+        let lanes = self.active_lanes;
+        let pasted = self.edit("Pasted", |p| p.paste_clips(&clipboard, at, lanes));
         self.clipboard = clipboard;
         match pasted {
             Some(ids) => {
@@ -742,8 +761,18 @@ impl EditorState {
     }
 
     pub fn remove_lane(&mut self, id: TrackId) -> bool {
-        self.edit("Deleted lane", |p| p.remove_track(id).map(|_| ()))
-            .is_some()
+        let removed = self
+            .edit("Deleted lane", |p| p.remove_track(id).map(|_| ()))
+            .is_some();
+        if removed {
+            if self.active_lanes.video == Some(id) {
+                self.active_lanes.video = None;
+            }
+            if self.active_lanes.audio == Some(id) {
+                self.active_lanes.audio = None;
+            }
+        }
+        removed
     }
 
     /// Moves a lane one step up (`up`) or down on screen.
@@ -1293,6 +1322,71 @@ mod tests {
             .add_clip(v1, Clip::new(m, s(3.0), s(0.0), s(2.0)))
             .unwrap();
         (EditorState::new(p), a, b)
+    }
+
+    #[test]
+    fn selecting_a_clip_makes_its_lane_the_active_one() {
+        let (mut st, a, _) = editable();
+        assert_eq!(st.active_lanes, PasteTarget::default(), "none at first");
+        let v1 = st.project.tracks[0].id;
+        st.select_clip(a, false);
+        assert_eq!(st.active_lanes.video, Some(v1), "the clip's own lane");
+        assert_eq!(st.active_lanes.audio, None, "the audio lane is untouched");
+
+        // Clicking an audio lane sets the audio target, keeping the video one.
+        let a1 = st
+            .project
+            .tracks
+            .iter()
+            .find(|t| t.kind == TrackKind::Audio)
+            .unwrap()
+            .id;
+        st.set_active_lane(a1);
+        assert_eq!(st.active_lanes.video, Some(v1), "still the video lane");
+        assert_eq!(st.active_lanes.audio, Some(a1));
+
+        // A lane that is not in the project is ignored.
+        st.set_active_lane(TrackId::new());
+        assert_eq!(st.active_lanes.video, Some(v1));
+        assert_eq!(st.active_lanes.audio, Some(a1));
+    }
+
+    #[test]
+    fn deleting_the_active_lane_clears_it() {
+        let (mut st, _, _) = editable();
+        let v2 = st.add_lane(TrackKind::Video).unwrap();
+        st.set_active_lane(v2);
+        assert_eq!(st.active_lanes.video, Some(v2));
+        assert!(st.remove_lane(v2));
+        assert_eq!(st.active_lanes.video, None, "gone with the lane");
+    }
+
+    #[test]
+    fn a_paste_lands_on_the_active_lane_and_overwrites() {
+        let (mut st, a, b) = editable();
+        let t = Time::from_seconds;
+        let v1 = st.project.tracks[0].id;
+        let v2 = st.add_lane(TrackKind::Video).unwrap();
+        // Copy the clip at [0,2) from V1, then aim at V2.
+        st.selected_clips = vec![a];
+        assert_eq!(st.copy_selection(), 1);
+        st.set_active_lane(v2);
+        st.set_playhead(t(10.0));
+        assert!(st.paste());
+        let pasted = st.selected_clips[0];
+        let (track, _) = st.project.locate(pasted).unwrap();
+        assert_eq!(st.project.tracks[track].id, v2, "the active lane");
+        assert_eq!(st.project.clip(pasted).unwrap().start, t(10.0));
+
+        // Pasting over the clip at [3,5) on V1 replaces it.
+        st.set_active_lane(v1);
+        st.set_playhead(t(3.0));
+        assert!(st.paste());
+        assert!(st.project.clip(b).is_none(), "overwritten");
+        let over = st.selected_clips[0];
+        assert_eq!(st.project.clip(over).unwrap().start, t(3.0));
+        let (track, _) = st.project.locate(over).unwrap();
+        assert_eq!(st.project.tracks[track].id, v1);
     }
 
     #[test]

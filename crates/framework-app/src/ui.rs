@@ -1875,6 +1875,15 @@ impl FrameworkApp {
                 self.state.set_playhead(t);
                 self.state.selected_clips.clear();
                 self.state.selected_transition = None;
+                // Clicking empty space in a lane still makes it the active one,
+                // so a paste can be aimed at a lane without selecting a clip.
+                if let Some((track, _)) = self
+                    .lane_rects
+                    .iter()
+                    .find(|(_, r)| pos.y >= r.top() && pos.y <= r.bottom())
+                {
+                    self.state.set_active_lane(*track);
+                }
             }
         }
         if !down {
@@ -2000,6 +2009,7 @@ impl FrameworkApp {
         self.clip_rects.clear();
         self.lane_rects.clear();
         let mut select = None;
+        let mut activate = None;
         let mut start_drag = None;
         let lanes: Vec<(TrackId, Rect)> = rows.iter().map(|r| (r.0, r.2)).collect();
         let mut select_transition = None;
@@ -2013,8 +2023,11 @@ impl FrameworkApp {
             let visible =
                 Rect::from_min_max(Pos2::new(rect.left(), rect.top() + RULER_HEIGHT), rect.max);
             if visible.contains_rect(mute) {
-                ui.interact(header, ui.scope_id().with(("lane", track)), Sense::click())
-                    .context_menu(|ui| lane_menu(ui, track, kind, commands));
+                let head = ui.interact(header, ui.scope_id().with(("lane", track)), Sense::click());
+                if head.clicked() {
+                    activate = Some(track);
+                }
+                head.context_menu(|ui| lane_menu(ui, track, kind, commands));
                 let tip = match kind {
                     TrackKind::Video => "Mute: hide this lane",
                     TrackKind::Audio => "Mute: silence this lane",
@@ -2179,6 +2192,9 @@ impl FrameworkApp {
         if self.transition_drag.is_some() && !ui.input(|i| i.pointer.primary_down()) {
             self.transition_drag = None;
             self.state.end_gesture("Changed transition");
+        }
+        if let Some(track) = activate {
+            self.state.set_active_lane(track);
         }
         if let Some((id, additive)) = select {
             self.state.select_clip(id, additive);
@@ -2458,7 +2474,24 @@ impl FrameworkApp {
         for (index, lane) in self.lane_layout(rect) {
             let track = &project.tracks[index];
             let active = project.lane_active(track);
-            painter.rect_filled(lane, 4.0, theme::LANE);
+            let is_target = self.state.active_lanes.lane(track.kind) == Some(track.id);
+            painter.rect_filled(
+                lane,
+                4.0,
+                if is_target {
+                    theme::ACTIVE_LANE
+                } else {
+                    theme::LANE
+                },
+            );
+            if is_target {
+                // A bar down the left edge marks where a paste will land.
+                painter.rect_filled(
+                    Rect::from_min_size(lane.min, Vec2::new(3.0, lane.height())),
+                    2.0,
+                    theme::ACCENT,
+                );
+            }
             painter.text(
                 Pos2::new(rect.left() + 8.0, lane.top() + 5.0),
                 Align2::LEFT_TOP,
@@ -5806,6 +5839,50 @@ mod tests {
         let colors = group_colors(&app.state.project);
         assert_eq!(colors.len(), 1);
         assert_eq!(colors[&first], GROUP_PALETTE[0]);
+    }
+
+    #[test]
+    fn clicking_a_lane_makes_it_the_paste_target() {
+        let (ctx, mut app) = app_with_project();
+        frame(&mut app, &ctx, vec![]);
+        let video_clip = app.state.project.tracks[0].clips[0].id;
+        let v1 = app.state.project.tracks[0].id;
+
+        // Clicking a clip activates the lane it sits on.
+        let at = rect_of(&app, video_clip).center();
+        frame(&mut app, &ctx, click(at));
+        assert_eq!(app.state.selected_clips, vec![video_clip]);
+        assert_eq!(app.state.active_lanes.video, Some(v1));
+
+        // Clicking a lane header activates that lane, too.
+        let audio = *app
+            .lane_rects
+            .iter()
+            .find(|(t, _)| {
+                app.state
+                    .project
+                    .track(*t)
+                    .is_some_and(|t| t.kind == TrackKind::Audio)
+            })
+            .expect("an audio lane");
+        frame(&mut app, &ctx, click(audio.1.center()));
+        assert_eq!(app.state.active_lanes.audio, Some(audio.0));
+        // One lane of each kind stays active at the same time.
+        assert_eq!(app.state.active_lanes.video, Some(v1));
+
+        // Clicking empty space in a lane activates it without selecting a clip.
+        let v2 = app.state.add_lane(TrackKind::Video).unwrap();
+        frame(&mut app, &ctx, vec![]);
+        let empty = app
+            .lane_rects
+            .iter()
+            .find(|(t, _)| *t == v2)
+            .expect("the new lane")
+            .1;
+        let pos = pos2(empty.left() + HEADER_WIDTH + 300.0, empty.center().y);
+        frame(&mut app, &ctx, click(pos));
+        assert_eq!(app.state.active_lanes.video, Some(v2));
+        assert!(app.state.selected_clips.is_empty());
     }
 
     #[test]

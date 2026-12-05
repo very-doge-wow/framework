@@ -57,15 +57,17 @@ publishes a tagged release.
       Mute buttons on every lane. — [#3](https://github.com/very-doge-wow/framework/issues/3)
 - [x] Copy, cut and paste clips on the timeline (Cmd/Ctrl+C, X, V; paste at
       the playhead, groups and transitions kept): from the keyboard, the Edit
-      menu and the clip context menu, as one undo step. Pasted clips keep
-      their media or generator, source offset, length, transform, fades,
-      transition and detached audio, and their positions relative to each
-      other across lanes; a copied group stays linked but gets a new group id.
-      Clips return to the lane they came from, or to a new empty lane of the
-      right kind when that lane is gone, does not take the media or is
-      already occupied, so a paste never overlaps. The clipboard holds the
-      clips inside the app; copying between projects and through the system
-      clipboard is out of scope. — [#83](https://github.com/very-doge-wow/framework/issues/83)
+      menu and the clip context menu, as one undo step. The paste lands on the
+      active lane — clicking a clip, a lane header or empty space in a lane
+      makes that lane active, one per kind, marked on the timeline — and
+      overwrites what is already there, trimming or splitting the clips it
+      covers. Pasted clips keep their media or generator, source offset,
+      length, transform, fades, transition and detached audio, and their
+      positions relative to each other; a copied group stays linked but gets a
+      new group id, and a video and its linked audio land on the active lane of
+      each kind. The clipboard holds the clips inside the app; copying between
+      projects and through the system clipboard is out of
+      scope. — [#83](https://github.com/very-doge-wow/framework/issues/83)
 - [ ] Bug: Space sometimes needs several presses to start playback after an
       edit in the timeline. — [#81](https://github.com/very-doge-wow/framework/issues/81)
 - [ ] Prerender the timeline or a range marked with I and O (Enter renders),

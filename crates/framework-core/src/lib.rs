@@ -13,7 +13,7 @@ pub mod settings;
 pub mod time;
 pub mod transition;
 
-pub use clipboard::{Clipboard, CopiedClip};
+pub use clipboard::{Clipboard, CopiedClip, PasteTarget};
 pub use generator::{Generator, GeneratorCategory, GeneratorType, GradientKind, Point, Rgba};
 pub use package::{PROJECT_EXTENSION, PROJECT_MIME, SaveMode};
 pub use profile::{AudioCodec, AudioSettings, Container, ExportProfile, VideoCodec, VideoSettings};
