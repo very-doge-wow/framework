@@ -1,79 +1,8 @@
 //! Transport (play/pause/J-K-L shuttle) and preview-quality logic, independent of egui.
-use framework_core::{Project, ProjectSettings, Rational, Time};
+use framework_core::{Project, Rational, Time};
 
 /// Fastest shuttle speed reached by repeatedly pressing J or L.
 pub const MAX_SHUTTLE: f64 = 8.0;
-
-/// Preview resolution relative to the project resolution.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PreviewScale {
-    Full,
-    Half,
-    Quarter,
-}
-
-impl PreviewScale {
-    pub const ALL: [PreviewScale; 3] = [Self::Full, Self::Half, Self::Quarter];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Full => "Full",
-            Self::Half => "1/2",
-            Self::Quarter => "1/4",
-        }
-    }
-
-    fn divisor(self) -> u32 {
-        match self {
-            Self::Full => 1,
-            Self::Half => 2,
-            Self::Quarter => 4,
-        }
-    }
-}
-
-/// Frame-rate limits offered for the preview; `None` follows the project rate.
-pub const PREVIEW_FPS: [Option<u32>; 5] = [None, Some(30), Some(24), Some(15), Some(10)];
-
-pub fn fps_label(fps: Option<u32>) -> String {
-    fps.map_or_else(|| "Project fps".into(), |f| format!("{f} fps"))
-}
-
-/// User-selected preview quality; lower settings keep playback smooth on slow machines.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PreviewQuality {
-    pub scale: PreviewScale,
-    pub max_fps: Option<u32>,
-}
-
-impl Default for PreviewQuality {
-    fn default() -> Self {
-        Self {
-            scale: PreviewScale::Half,
-            max_fps: None,
-        }
-    }
-}
-
-impl PreviewQuality {
-    /// Preview render size in pixels (even, at least 2×2).
-    pub fn size(&self, settings: &ProjectSettings) -> (u32, u32) {
-        let d = self.scale.divisor();
-        (
-            (settings.width / d).max(2) & !1,
-            (settings.height / d).max(2) & !1,
-        )
-    }
-
-    /// Minimum timeline distance between two preview frames during playback.
-    pub fn frame_interval(&self, project_rate: Rational) -> Time {
-        let project = project_rate.frame_duration();
-        match self.max_fps {
-            Some(fps) => project.max(Time::from_seconds(1.0 / f64::from(fps.max(1)))),
-            None => project,
-        }
-    }
-}
 
 /// Playback speed: 0 is paused, negative plays backwards.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -203,27 +132,6 @@ mod tests {
         let mut t = Transport { speed: -1.0 };
         assert_eq!(t.advance(Time::from_seconds(0.1), 0.5, end), Time::ZERO);
         assert!(!t.is_playing());
-    }
-
-    #[test]
-    fn preview_quality_size_and_rate() {
-        let settings = ProjectSettings::default();
-        let mut q = PreviewQuality::default();
-        assert_eq!(q.size(&settings), (960, 540));
-        q.scale = PreviewScale::Quarter;
-        assert_eq!(q.size(&settings), (480, 270 & !1));
-        q.scale = PreviewScale::Full;
-        assert_eq!(q.size(&settings), (1920, 1080));
-        let rate = Rational::new(60, 1);
-        assert_eq!(q.frame_interval(rate), rate.frame_duration());
-        q.max_fps = Some(15);
-        assert_eq!(q.frame_interval(rate), Time::from_seconds(1.0 / 15.0));
-        assert_eq!(
-            PreviewScale::ALL.map(PreviewScale::label),
-            ["Full", "1/2", "1/4"]
-        );
-        assert_eq!(fps_label(None), "Project fps");
-        assert_eq!(fps_label(Some(24)), "24 fps");
     }
 
     #[test]

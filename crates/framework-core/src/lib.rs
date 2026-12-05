@@ -8,6 +8,7 @@ pub mod generator;
 pub mod package;
 pub mod profile;
 pub mod project;
+pub mod settings;
 pub mod time;
 pub mod transition;
 
@@ -16,8 +17,8 @@ pub use package::{PROJECT_EXTENSION, PROJECT_MIME, SaveMode};
 pub use profile::{AudioCodec, AudioSettings, Container, ExportProfile, VideoCodec, VideoSettings};
 pub use project::{
     AudioStreamInfo, Clip, ClipId, EmbeddedLocation, GroupId, MediaAsset, MediaId, MediaInfo,
-    MediaKind, Project, ProjectError, ProjectSettings, Track, TrackId, TrackKind, Transform,
-    VideoStreamInfo,
+    MediaKind, Project, ProjectError, Track, TrackId, TrackKind, Transform, VideoStreamInfo,
 };
+pub use settings::{ASPECT_RATIOS, PreviewScale, PreviewSettings, ProjectSettings, SHORT_SIDES};
 pub use time::{Rational, Time};
 pub use transition::{Cut, Direction, Shape, Transition, TransitionKind, crossfade_gains};

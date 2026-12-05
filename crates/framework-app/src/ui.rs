@@ -1,14 +1,18 @@
 use crate::audio_out::{AudioEngine, AudioOutput};
-use crate::playback::{self, PREVIEW_FPS, PreviewQuality, PreviewScale, Transport};
+use crate::playback::{self, Transport};
 mod generators;
 
+use crate::presets::BrowserAction;
 use crate::state::{EditorState, MAX_ZOOM, MIN_ZOOM};
 use crate::theme;
 use crate::worker::{ExportJob, ExportState, PreviewWorker};
-use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, Vec2};
+use egui::{
+    Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, Vec2, vec2,
+};
 use framework_core::{
-    ClipId, Generator, GeneratorType, MediaKind, PROJECT_EXTENSION, SaveMode, Time, TrackId,
-    TrackKind, Transition,
+    ASPECT_RATIOS, ClipId, Generator, GeneratorType, MediaKind, PROJECT_EXTENSION, PreviewScale,
+    PreviewSettings, SHORT_SIDES, SaveMode, Time, TrackId, TrackKind, Transition,
+    settings::{MAX_DIMENSION, MIN_DIMENSION},
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -90,7 +94,10 @@ pub struct FrameworkApp {
     project_revision: u64,
     export_job: Option<ExportJob>,
     pub export_window: bool,
+    /// Presets next to the Export window.
     pub preset_browser: crate::presets::PresetBrowser,
+    /// The same browser next to the Project settings window.
+    pub format_browser: crate::presets::PresetBrowser,
     /// An inspector edit is in progress (one undo step until the control is released).
     inspector_gesture: bool,
     /// The ongoing inspector gesture changes a generator.
@@ -147,7 +154,19 @@ pub struct FrameworkApp {
     audio_clock: Option<(Time, Instant)>,
     /// Project revision the audio engine is playing.
     audio_revision: u64,
-    pub preview_quality: PreviewQuality,
+    /// Size the preview renderer was started with, which follows the project settings.
+    preview_size: (u32, u32),
+    pub project_settings_window: bool,
+    /// The "Project settings…" button of the export dialog, for tests.
+    export_picture_button: Option<Rect>,
+    /// The "Presets" button of the export dialog, for tests.
+    export_buttons: [Option<Rect>; 1],
+    /// Controls of the project settings window, for tests.
+    settings_controls: Vec<Rect>,
+    /// The "Choose a format preset" and "Swap" buttons of that window, for tests.
+    settings_buttons: [Option<Rect>; 2],
+    /// The entries of the open picker, for tests.
+    settings_entries: Vec<Rect>,
     wake: egui::Context,
     #[cfg(target_os = "macos")]
     native_menu: Option<crate::menu::NativeMenu>,
@@ -169,6 +188,7 @@ impl FrameworkApp {
             export_job: None,
             export_window: false,
             preset_browser: Default::default(),
+            format_browser: Default::default(),
             inspector_gesture: false,
             generator_gesture: false,
             inspector_controls: Vec::new(),
@@ -203,7 +223,13 @@ impl FrameworkApp {
             audio_tried: false,
             audio_clock: None,
             audio_revision: 0,
-            preview_quality: PreviewQuality::default(),
+            preview_size: (0, 0),
+            project_settings_window: false,
+            export_picture_button: None,
+            export_buttons: [None],
+            settings_controls: Vec::new(),
+            settings_buttons: [None; 2],
+            settings_entries: Vec::new(),
             wake: ctx.clone(),
             #[cfg(target_os = "macos")]
             native_menu: None,
@@ -214,18 +240,20 @@ impl FrameworkApp {
     }
 
     fn spawn_preview(&mut self) {
-        let (w, h) = self.preview_quality.size(&self.state.project.settings);
+        let (w, h) = self.state.project.settings.preview_size();
         let wake = self.wake.clone();
         self.preview = Some(PreviewWorker::spawn(w, h, move || wake.request_repaint()));
+        self.preview_size = (w, h);
         self.preview_requested = None;
     }
 
-    /// Changes the preview quality, restarting the renderer when the size changes.
-    pub fn set_preview_quality(&mut self, quality: PreviewQuality) {
-        let settings = &self.state.project.settings;
-        let resize = quality.size(settings) != self.preview_quality.size(settings);
-        self.preview_quality = quality;
-        if resize {
+    /// Restarts the renderer when the project's preview size changed, whether
+    /// its settings were edited or another project was opened. Not while a
+    /// button is held, so dragging a size field restarts it once, not for
+    /// every pixel (a restart drops the decoders and the frame cache).
+    fn sync_preview_size(&mut self) {
+        let held = self.wake.input(|i| i.pointer.any_down());
+        if !held && self.state.project.settings.preview_size() != self.preview_size {
             self.spawn_preview();
         }
     }
@@ -358,8 +386,8 @@ impl FrameworkApp {
         self.timeline(ui);
         self.inspector(ui);
         self.preview_panel(ui);
+        self.project_settings_dialog(&ctx);
         self.export_dialog(&ctx);
-        self.preset_dialog(&ctx);
         self.unsaved_dialog(&ctx);
         self.handle_shortcuts(&ctx);
         let actions = std::mem::take(&mut self.actions);
@@ -379,6 +407,7 @@ impl FrameworkApp {
     }
 
     fn request_preview(&mut self) {
+        self.sync_preview_size();
         let key = (self.state.playhead, self.project_revision);
         if self.preview_requested == Some(key) {
             return;
@@ -388,9 +417,7 @@ impl FrameworkApp {
             && let Some((t, revision)) = self.preview_requested
             && revision == self.project_revision
         {
-            let interval = self
-                .preview_quality
-                .frame_interval(self.state.project.settings.frame_rate);
+            let interval = self.state.project.settings.preview_interval();
             // At shuttle speeds the playhead covers `speed` timeline seconds per second.
             let interval = interval.flicks() as f64 * self.transport.speed.abs().max(1.0);
             if ((self.state.playhead.flicks() - t.flicks()).abs() as f64) < interval {
@@ -727,30 +754,32 @@ impl FrameworkApp {
                 );
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let mut quality = self.preview_quality;
+                let settings = &self.state.project.settings;
+                let mut preview = settings.preview;
+                let (w, h) = settings.preview_size();
                 egui::ComboBox::from_id_salt("preview_fps")
-                    .selected_text(playback::fps_label(quality.max_fps))
+                    .selected_text(PreviewSettings::fps_label(preview.max_fps))
                     .show_ui(ui, |ui| {
-                        for fps in PREVIEW_FPS {
+                        for fps in PreviewSettings::FPS_LIMITS {
                             ui.selectable_value(
-                                &mut quality.max_fps,
+                                &mut preview.max_fps,
                                 fps,
-                                playback::fps_label(fps),
+                                PreviewSettings::fps_label(fps),
                             );
                         }
                     });
                 egui::ComboBox::from_id_salt("preview_scale")
-                    .selected_text(quality.scale.label())
+                    .selected_text(preview.scale.label())
                     .show_ui(ui, |ui| {
                         for scale in PreviewScale::ALL {
-                            ui.selectable_value(&mut quality.scale, scale, scale.label());
+                            ui.selectable_value(&mut preview.scale, scale, scale.label());
                         }
                     })
                     .response
-                    .on_hover_text("Preview resolution");
+                    .on_hover_text(format!("Preview resolution: {w} × {h} px"));
                 ui.label(egui::RichText::new("Preview").color(theme::TEXT_DIM));
-                if quality != self.preview_quality {
-                    self.set_preview_quality(quality);
+                if preview != self.state.project.settings.preview {
+                    self.state.change_settings(|s| s.preview = preview);
                 }
             });
         });
@@ -763,6 +792,7 @@ impl FrameworkApp {
             MenuAction::Ui(a) => self.actions.push(a),
             MenuAction::Timeline(c) => self.timeline_command(c),
             MenuAction::Export => self.export_window = true,
+            MenuAction::ProjectSettings => self.project_settings_window = true,
         }
     }
 
@@ -2588,80 +2618,293 @@ impl FrameworkApp {
         }
     }
 
-    fn preset_dialog(&mut self, ctx: &egui::Context) {
-        if !self.preset_browser.open {
-            return;
-        }
-        let builtin = self.state.builtin_presets();
-        for action in self.preset_browser.show(ctx, &self.state.profiles, builtin) {
-            self.preset_action(action);
-        }
+    /// A choice in the browser of the Export window.
+    pub fn preset_action(&mut self, action: BrowserAction) {
+        self.browser_action(action, false);
     }
 
-    pub fn preset_action(&mut self, action: crate::presets::BrowserAction) {
-        use crate::presets::BrowserAction;
+    /// A choice in a preset browser: `format` for the one of the Project settings.
+    fn browser_action(&mut self, action: BrowserAction, format: bool) {
         match action {
             BrowserAction::Apply(i) => self.state.choose_profile(i),
             BrowserAction::Save(name) => {
-                self.preset_browser.selected = self.state.save_preset(&name);
+                let selected = self.state.save_preset(&name);
+                let browser = if format {
+                    &mut self.format_browser
+                } else {
+                    &mut self.preset_browser
+                };
+                browser.selected = selected;
             }
             BrowserAction::Delete(i) => {
                 if self.state.delete_preset(i) {
                     self.preset_browser.deleted(i);
+                    self.format_browser.deleted(i);
                 }
             }
         }
     }
 
-    fn export_dialog(&mut self, ctx: &egui::Context) {
-        let mut open = self.export_window;
-        egui::Window::new("Export")
+    /// The project's picture format and preview: the target resolution and
+    /// frame rate that the preview and the export both follow, and how the
+    /// preview is rendered from them.
+    fn project_settings_dialog(&mut self, ctx: &egui::Context) {
+        if !self.project_settings_window {
+            return;
+        }
+        let mut open = true;
+        let original = self.state.project.settings.clone();
+        let mut settings = original.clone();
+        self.settings_controls.clear();
+        self.settings_entries.clear();
+        let (controls, entries) = (&mut self.settings_controls, &mut self.settings_entries);
+        let (browser, buttons) = (&mut self.format_browser, &mut self.settings_buttons);
+        let selected = self.state.export_profile;
+        let (profiles, builtin) = (&self.state.profiles, self.state.builtin_presets());
+        let mut browsed = Vec::new();
+        let window = browser.window("Project settings");
+        let shown = window
             .open(&mut open)
             .collapsible(false)
-            .resizable(false)
             .show(ctx, |ui| {
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                ui.label(egui::RichText::new("Target").strong());
                 ui.horizontal(|ui| {
-                    ui.label("Preset");
-                    ui.label(egui::RichText::new(&self.state.selected_profile().name).strong());
-                    if ui.button("Choose or save presets…").clicked() {
-                        self.preset_browser.open_at(self.state.export_profile);
+                    picture_frame(ui, &settings);
+                    ui.vertical(|ui| {
+                        ui.label(format!(
+                            "{} × {} px · {}",
+                            settings.width,
+                            settings.height,
+                            settings.aspect_label()
+                        ));
+                        buttons[0] = Some(browser.toggle(ui, selected));
+                    });
+                });
+                ui.add_space(4.0);
+                egui::Grid::new("project-target")
+                    .num_columns(2)
+                    .spacing([12.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("Aspect ratio");
+                        let current = settings.aspect_label();
+                        let known = ASPECT_RATIOS.iter().any(|(label, ..)| *label == current);
+                        let text = if known {
+                            current.clone()
+                        } else {
+                            format!("Custom ({current})")
+                        };
+                        let combo = egui::ComboBox::from_id_salt("settings-aspect")
+                            .selected_text(text)
+                            .show_ui(ui, |ui| {
+                                for (label, w, h) in ASPECT_RATIOS {
+                                    let r = ui.selectable_label(current == label, label);
+                                    entries.push(r.rect);
+                                    if r.clicked() {
+                                        settings.set_aspect(w, h);
+                                    }
+                                }
+                            });
+                        controls.push(combo.response.rect);
+                        ui.end_row();
+                        ui.label("Resolution");
+                        ui.horizontal(|ui| {
+                            let short = settings.width.min(settings.height);
+                            let named = SHORT_SIDES.iter().find(|(_, s)| *s == short);
+                            let combo = egui::ComboBox::from_id_salt("settings-resolution")
+                                .selected_text(named.map_or("Custom", |(label, _)| *label))
+                                .show_ui(ui, |ui| {
+                                    for (label, side) in SHORT_SIDES {
+                                        let r = ui.selectable_label(short == side, label);
+                                        entries.push(r.rect);
+                                        if r.clicked() {
+                                            settings.set_short_side(side);
+                                        }
+                                    }
+                                });
+                            controls.push(combo.response.rect);
+                            let width = ui.add(
+                                egui::DragValue::new(&mut settings.width)
+                                    .range(MIN_DIMENSION..=MAX_DIMENSION)
+                                    .speed(2.0)
+                                    .suffix(" px"),
+                            );
+                            controls.push(width.rect);
+                            width.on_hover_text("width");
+                            let swap = ui
+                                .button("Swap")
+                                .on_hover_text("Swap width and height: landscape becomes portrait");
+                            buttons[1] = Some(swap.rect);
+                            if swap.clicked() {
+                                settings.swap_orientation();
+                            }
+                            let height = ui.add(
+                                egui::DragValue::new(&mut settings.height)
+                                    .range(MIN_DIMENSION..=MAX_DIMENSION)
+                                    .speed(2.0)
+                                    .suffix(" px"),
+                            );
+                            controls.push(height.rect);
+                            height.on_hover_text("height");
+                        });
+                        ui.end_row();
+                        ui.label("Frame rate");
+                        frame_rate_editor(ui, &mut settings.frame_rate);
+                        ui.end_row();
+                    });
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("Preview").strong());
+                egui::Grid::new("project-preview")
+                    .num_columns(2)
+                    .spacing([12.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("Resolution");
+                        let shown = settings.clone();
+                        let size_of = |scale: PreviewScale| {
+                            let mut t = shown.clone();
+                            t.preview.scale = scale;
+                            let (w, h) = t.preview_size();
+                            format!("{} ({w} × {h} px)", scale.label())
+                        };
+                        let text = size_of(settings.preview.scale);
+                        let combo = egui::ComboBox::from_id_salt("settings-preview-scale")
+                            .selected_text(text)
+                            .show_ui(ui, |ui| {
+                                for scale in PreviewScale::ALL {
+                                    let label = size_of(scale);
+                                    let r = ui.selectable_label(
+                                        settings.preview.scale == scale,
+                                        label,
+                                    );
+                                    entries.push(r.rect);
+                                    if r.clicked() {
+                                        settings.preview.scale = scale;
+                                    }
+                                }
+                            });
+                        controls.push(combo.response.rect);
+                        ui.end_row();
+                        ui.label("Frame rate");
+                        let combo = egui::ComboBox::from_id_salt("settings-preview-fps")
+                            .selected_text(PreviewSettings::fps_label(settings.preview.max_fps))
+                            .show_ui(ui, |ui| {
+                                for fps in PreviewSettings::FPS_LIMITS {
+                                    let r = ui.selectable_label(
+                                        settings.preview.max_fps == fps,
+                                        PreviewSettings::fps_label(fps),
+                                    );
+                                    entries.push(r.rect);
+                                    if r.clicked() {
+                                        settings.preview.max_fps = fps;
+                                    }
+                                }
+                            });
+                        controls.push(combo.response.rect);
+                        ui.end_row();
+                    });
+                ui.label(
+                    egui::RichText::new(
+                        "The preview has the aspect ratio of the target and is saved with the project.",
+                    )
+                    .small()
+                    .color(theme::TEXT_DIM),
+                );
+                    });
+                    if browser.open {
+                        ui.separator();
+                        browsed = browser.panel(ui, profiles, builtin);
                     }
                 });
-                export_settings_editor(ui, &mut self.state.export_settings.video);
-                self.state.sync_custom_profile();
-                ui.label(egui::RichText::new("H.264 / AAC · MP4").color(theme::TEXT_DIM));
-                ui.horizontal(|ui| {
-                    ui.text_edit_singleline(&mut self.state.export_path);
-                    if ui.button("Browse…").clicked() {
-                        self.actions.push(UiAction::ChooseExportPath);
+            });
+        self.format_browser
+            .remember_window(shown.map(|r| r.response.rect));
+        let applied = browsed.iter().any(|a| matches!(a, BrowserAction::Apply(_)));
+        for action in browsed {
+            self.browser_action(action, true);
+        }
+        // What the controls changed this frame; a preset that was applied
+        // meanwhile must not be overwritten by the settings they started from.
+        if settings != original && !applied {
+            self.state.change_settings(|s| *s = settings);
+        }
+        if applied {
+            self.format_browser.close();
+        }
+        self.project_settings_window = open;
+    }
+
+    fn export_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = self.export_window;
+        let mut browsed = Vec::new();
+        let window = self.preset_browser.window("Export");
+        let shown = window.open(&mut open).collapsible(false).show(ctx, |ui| {
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Preset");
+                        ui.label(egui::RichText::new(&self.state.selected_profile().name).strong());
+                        self.export_buttons[0] =
+                            Some(self.preset_browser.toggle(ui, self.state.export_profile));
+                    });
+                    let (clicked, button) = export_settings_editor(
+                        ui,
+                        &mut self.state.export_settings.video,
+                        &self.state.project.settings,
+                    );
+                    self.export_picture_button = Some(button);
+                    if clicked {
+                        self.project_settings_window = true;
+                    }
+                    self.state.sync_custom_profile();
+                    ui.label(egui::RichText::new("H.264 / AAC · MP4").color(theme::TEXT_DIM));
+                    ui.horizontal(|ui| {
+                        ui.text_edit_singleline(&mut self.state.export_path);
+                        if ui.button("Browse…").clicked() {
+                            self.actions.push(UiAction::ChooseExportPath);
+                        }
+                    });
+                    match self.export_job.as_ref().map(ExportJob::state) {
+                        Some(ExportState::Running(p)) => {
+                            ui.add(egui::ProgressBar::new(p.fraction()).show_percentage());
+                            if ui.button("Cancel").clicked() {
+                                self.actions.push(UiAction::CancelExport);
+                            }
+                        }
+                        other => {
+                            match other {
+                                Some(ExportState::Done(path)) => {
+                                    ui.label(format!("Exported {}", path.display()));
+                                }
+                                Some(ExportState::Failed(e)) => {
+                                    ui.colored_label(theme::PLAYHEAD, e);
+                                }
+                                _ => {}
+                            }
+                            if ui
+                                .add(egui::Button::new("Export").fill(theme::ACCENT))
+                                .clicked()
+                            {
+                                self.actions.push(UiAction::StartExport);
+                            }
+                        }
                     }
                 });
-                match self.export_job.as_ref().map(ExportJob::state) {
-                    Some(ExportState::Running(p)) => {
-                        ui.add(egui::ProgressBar::new(p.fraction()).show_percentage());
-                        if ui.button("Cancel").clicked() {
-                            self.actions.push(UiAction::CancelExport);
-                        }
-                    }
-                    other => {
-                        match other {
-                            Some(ExportState::Done(path)) => {
-                                ui.label(format!("Exported {}", path.display()));
-                            }
-                            Some(ExportState::Failed(e)) => {
-                                ui.colored_label(theme::PLAYHEAD, e);
-                            }
-                            _ => {}
-                        }
-                        if ui
-                            .add(egui::Button::new("Export").fill(theme::ACCENT))
-                            .clicked()
-                        {
-                            self.actions.push(UiAction::StartExport);
-                        }
-                    }
+                if self.preset_browser.open {
+                    ui.separator();
+                    let builtin = self.state.builtin_presets();
+                    browsed = self.preset_browser.panel(ui, &self.state.profiles, builtin);
                 }
             });
+        });
+        self.preset_browser
+            .remember_window(shown.map(|r| r.response.rect));
+        if browsed.iter().any(|a| matches!(a, BrowserAction::Apply(_))) {
+            self.preset_browser.close();
+        }
+        for action in browsed {
+            self.browser_action(action, false);
+        }
         self.export_window = open;
     }
 }
@@ -2671,47 +2914,32 @@ impl FrameworkApp {
 const PRESETS_KEY: &str = "export_presets";
 const DEFAULT_TRANSITION_KEY: &str = "default_transition";
 
-/// Free resolution, frame rate and bitrate fields of the export dialog.
-fn export_settings_editor(ui: &mut egui::Ui, video: &mut framework_core::VideoSettings) {
+/// Picture format (read-only: it is the project's) and bitrate of the export dialog.
+fn export_settings_editor(
+    ui: &mut egui::Ui,
+    video: &mut framework_core::VideoSettings,
+    settings: &framework_core::ProjectSettings,
+) -> (bool, Rect) {
+    let mut button = (false, Rect::NOTHING);
     egui::Grid::new("export-settings")
         .num_columns(2)
         .spacing([12.0, 6.0])
         .show(ui, |ui| {
-            ui.label("Resolution");
+            ui.label("Picture");
             ui.horizontal(|ui| {
-                for (value, label) in [(&mut video.width, "width"), (&mut video.height, "height")] {
-                    ui.add(
-                        egui::DragValue::new(value)
-                            .range(16..=8192)
-                            .speed(2.0)
-                            .suffix(" px"),
-                    )
-                    .on_hover_text(label);
-                }
-            });
-            ui.end_row();
-            ui.label("Frame rate");
-            let mut fps = video.frame_rate.as_f64();
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::DragValue::new(&mut fps)
-                        .range(1.0..=240.0)
-                        .max_decimals(3)
-                        .suffix(" fps"),
+                let encoded = encodable_size(settings);
+                ui.label(format!(
+                    "{} × {} px ({}) · {} fps",
+                    encoded.0,
+                    encoded.1,
+                    settings.aspect_label(),
+                    settings.frame_rate
+                ));
+                let r = ui.button("Project settings…").on_hover_text(
+                    "The picture format is a setting of the project, so the preview shows what is exported",
                 );
-                egui::ComboBox::from_id_salt("fps-presets")
-                    .selected_text("Presets")
-                    .show_ui(ui, |ui| {
-                        for preset in [23.976, 24.0, 25.0, 29.97, 30.0, 50.0, 59.94, 60.0] {
-                            if ui.selectable_label(false, format!("{preset}")).clicked() {
-                                fps = preset;
-                            }
-                        }
-                    });
+                button = (r.clicked(), r.rect);
             });
-            if (fps - video.frame_rate.as_f64()).abs() > 1e-6 {
-                video.frame_rate = rate_from_fps(fps);
-            }
             ui.end_row();
             ui.label("Video bitrate");
             ui.add(
@@ -2722,6 +2950,57 @@ fn export_settings_editor(ui: &mut egui::Ui, video: &mut framework_core::VideoSe
             );
             ui.end_row();
         });
+    button
+}
+
+/// The picture format drawn to scale, so its shape is visible at a glance.
+fn picture_frame(ui: &mut egui::Ui, settings: &framework_core::ProjectSettings) {
+    let area = vec2(72.0, 56.0);
+    let (rect, _) = ui.allocate_exact_size(area, Sense::hover());
+    let ratio = settings.width.max(1) as f32 / settings.height.max(1) as f32;
+    let size = if ratio > area.x / area.y {
+        vec2(area.x, area.x / ratio)
+    } else {
+        vec2(area.y * ratio, area.y)
+    };
+    let frame = Rect::from_center_size(rect.center(), size);
+    ui.painter().rect_filled(frame, 3.0, theme::BG);
+    ui.painter().rect_stroke(
+        frame,
+        3.0,
+        Stroke::new(1.0, theme::TEXT_DIM),
+        StrokeKind::Inside,
+    );
+}
+
+/// The size that is exported: even dimensions, as H.264 with 4:2:0 chroma requires.
+fn encodable_size(settings: &framework_core::ProjectSettings) -> (u32, u32) {
+    ((settings.width & !1).max(2), (settings.height & !1).max(2))
+}
+
+/// Drag value and common presets for a frame rate.
+fn frame_rate_editor(ui: &mut egui::Ui, rate: &mut framework_core::Rational) {
+    let mut fps = rate.as_f64();
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::DragValue::new(&mut fps)
+                .range(1.0..=240.0)
+                .max_decimals(3)
+                .suffix(" fps"),
+        );
+        egui::ComboBox::from_id_salt("fps-presets")
+            .selected_text("Presets")
+            .show_ui(ui, |ui| {
+                for preset in [23.976, 24.0, 25.0, 29.97, 30.0, 50.0, 59.94, 60.0] {
+                    if ui.selectable_label(false, format!("{preset}")).clicked() {
+                        fps = preset;
+                    }
+                }
+            });
+    });
+    if (fps - rate.as_f64()).abs() > 1e-6 {
+        *rate = rate_from_fps(fps);
+    }
 }
 
 /// The profile with even dimensions, as H.264 with 4:2:0 chroma requires.
@@ -3607,6 +3886,401 @@ mod tests {
         assert_eq!(app.state.selected_profile().name, "Custom");
     }
 
+    /// Runs frames until the preview texture has `size`, or panics.
+    fn wait_for_preview(app: &mut FrameworkApp, ctx: &egui::Context, size: [usize; 2]) {
+        for _ in 0..300 {
+            frame(app, ctx, vec![]);
+            if app.preview_texture.as_ref().map(|t| t.resolution()) == Some(size) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!(
+            "no {size:?} preview, have {:?}",
+            app.preview_texture.as_ref().map(|t| t.resolution())
+        );
+    }
+
+    /// Clicks the settings control `control`, then its entry `entry`.
+    fn choose(app: &mut FrameworkApp, ctx: &egui::Context, control: usize, entry: usize) {
+        frame(app, ctx, vec![]);
+        let at = app.settings_controls[control].center();
+        frame(app, ctx, click(at));
+        frame(app, ctx, vec![]);
+        let at = app.settings_entries[entry].center();
+        frame(app, ctx, click(at));
+        frame(app, ctx, vec![]);
+    }
+
+    #[test]
+    fn the_preview_has_the_aspect_ratio_of_the_project() {
+        let (ctx, mut app) = app_with_project();
+        wait_for_preview(&mut app, &ctx, [960, 540]);
+        // A vertical project previews vertically instead of letterboxed 16:9.
+        app.state.change_settings(|s| s.set_aspect(9, 16));
+        wait_for_preview(&mut app, &ctx, [540, 960]);
+        app.state.change_settings(|s| s.set_aspect(1, 1));
+        wait_for_preview(&mut app, &ctx, [540, 540]);
+        // Opening a project with another format resizes it as well.
+        let mut other = framework_core::Project::new("other");
+        other.settings.set_aspect(4, 3);
+        other.settings.preview.scale = PreviewScale::Quarter;
+        let path = app.state.project_path.clone().unwrap();
+        other.save(&path).unwrap();
+        assert!(app.open_project(&path));
+        wait_for_preview(&mut app, &ctx, [360, 270]);
+    }
+
+    #[test]
+    fn dragging_a_size_restarts_the_preview_once_when_released() {
+        let (ctx, mut app) = app_with_project();
+        wait_for_preview(&mut app, &ctx, [960, 540]);
+        let at = pos2(10.0, 10.0);
+        frame(
+            &mut app,
+            &ctx,
+            vec![
+                Event::PointerMoved(at),
+                pointer(at, PointerButton::Primary, true),
+            ],
+        );
+        for width in [1900, 1800, 1700] {
+            app.state.change_settings(|s| s.width = width);
+            frame(&mut app, &ctx, vec![]);
+            assert_eq!(app.preview_size, (960, 540), "no restart while held");
+        }
+        frame(
+            &mut app,
+            &ctx,
+            vec![pointer(at, PointerButton::Primary, false)],
+        );
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.preview_size, (850, 540));
+        wait_for_preview(&mut app, &ctx, [850, 540]);
+    }
+
+    #[test]
+    fn project_settings_dialog_edits_the_picture_and_the_preview() {
+        let (ctx, mut app) = app_with_project();
+        app.state.dirty = false;
+        app.menu_action(crate::menu::MenuAction::ProjectSettings);
+        assert!(app.project_settings_window);
+        frame(&mut app, &ctx, vec![]);
+        assert!(!app.state.dirty, "opening the dialog changes nothing");
+        // Controls: 0 aspect, 1 resolution, 2 width, 3 height, 4 preview size, 5 preview fps.
+        assert_eq!(app.settings_controls.len(), 6);
+        choose(&mut app, &ctx, 0, 1);
+        let s = &app.state.project.settings;
+        assert_eq!((s.width, s.height), (1080, 1920));
+        assert!(app.state.dirty, "the project is marked as changed");
+        // The export follows: the preset with this picture format is selected.
+        assert_eq!(app.state.selected_profile().id, "vertical-1080p30");
+        choose(&mut app, &ctx, 1, 1);
+        let s = &app.state.project.settings;
+        assert_eq!((s.width, s.height), (720, 1280));
+        assert_eq!(app.state.selected_profile().id, "vertical-720p30");
+        choose(&mut app, &ctx, 4, 2);
+        assert_eq!(
+            app.state.project.settings.preview.scale,
+            PreviewScale::Quarter
+        );
+        choose(&mut app, &ctx, 5, 3);
+        assert_eq!(app.state.project.settings.preview.max_fps, Some(15));
+        // Dragging the width gives a size without a preset: custom export
+        // settings that still follow the project.
+        let from = app.settings_controls[2].center();
+        drag(&mut app, &ctx, from, from + vec2(30.0, 0.0));
+        let s = app.state.project.settings.clone();
+        assert!(s.width > 720);
+        assert_eq!(app.state.selected_profile().name, "Custom");
+        let v = &app.state.selected_profile().video;
+        assert_eq!(
+            (v.width, v.height, v.frame_rate),
+            (s.width, s.height, s.frame_rate)
+        );
+        // Closing the window keeps the changes.
+        app.project_settings_window = false;
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.state.project.settings, s);
+    }
+
+    #[test]
+    fn the_preset_browser_grows_with_its_window() {
+        let (ctx, mut app) = app_with_project();
+        app.project_settings_window = true;
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let browse = app.settings_buttons[0].unwrap();
+        frame(&mut app, &ctx, click(browse.center()));
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let apply = app.format_browser.button_rect(1).unwrap();
+        let size = |app: &FrameworkApp| {
+            let first = app.format_browser.tile_rect(0).unwrap();
+            let last = app.format_browser.button_rect(1).unwrap();
+            (last.right() - first.left(), last.bottom() - first.top())
+        };
+        let before = size(&app);
+        // Dragging the bottom right corner of the window makes it larger.
+        let corner = apply.right_bottom() + vec2(10.0, 12.0);
+        let to = corner + vec2(120.0, 90.0);
+        let mut events = click(corner);
+        events.truncate(2);
+        events.push(Event::PointerMoved(corner));
+        frame(&mut app, &ctx, events);
+        frame(&mut app, &ctx, vec![Event::PointerMoved(to)]);
+        frame(&mut app, &ctx, vec![Event::PointerMoved(to)]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![Event::PointerButton {
+                pos: to,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let after = size(&app);
+        assert!(
+            (after.0 - before.0 - 120.0).abs() < 2.0 && (after.1 - before.1 - 90.0).abs() < 2.0,
+            "the list takes the room the window gains: {before:?} {after:?}"
+        );
+        // Collapsing the browser gives the room back, whatever the window was dragged to.
+        let width = |ctx: &egui::Context| {
+            #[allow(deprecated)]
+            ctx.memory(|m| {
+                m.areas()
+                    .visible_layer_ids()
+                    .into_iter()
+                    .filter(|l| l.order == egui::Order::Middle)
+                    .filter_map(|l| m.area_rect(l.id))
+                    .map(|r| r.width())
+                    .fold(0.0, f32::max)
+            })
+        };
+        let wide = width(&ctx);
+        let browse = app.settings_buttons[0].unwrap();
+        frame(&mut app, &ctx, click(browse.center()));
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(!app.format_browser.open);
+        assert!(width(&ctx) < wide - 600.0, "{} {wide}", width(&ctx));
+    }
+
+    #[test]
+    fn the_windows_start_small_and_grow_with_their_browser() {
+        let width = |ctx: &egui::Context| {
+            #[allow(deprecated)]
+            ctx.memory(|m| {
+                m.areas()
+                    .visible_layer_ids()
+                    .into_iter()
+                    .filter(|l| l.order == egui::Order::Middle)
+                    .filter_map(|l| m.area_rect(l.id))
+                    .map(|r| r.width())
+                    .fold(0.0, f32::max)
+            })
+        };
+        for export in [false, true] {
+            let (ctx, mut app) = app_with_project();
+            app.project_settings_window = !export;
+            app.export_window = export;
+            for _ in 0..6 {
+                frame(&mut app, &ctx, vec![]);
+            }
+            let small = width(&ctx);
+            assert!(small < 600.0, "export {export}: {small}");
+            let toggle = if export {
+                app.export_buttons[0]
+            } else {
+                app.settings_buttons[0]
+            }
+            .unwrap();
+            frame(&mut app, &ctx, click(toggle.center()));
+            for _ in 0..6 {
+                frame(&mut app, &ctx, vec![]);
+            }
+            let wide = width(&ctx);
+            assert!(wide > small + 600.0, "export {export}: expands to {wide}");
+            frame(&mut app, &ctx, click(toggle.center()));
+            for _ in 0..6 {
+                frame(&mut app, &ctx, vec![]);
+            }
+            let back = width(&ctx);
+            assert!(
+                (back - small).abs() < 1.0,
+                "export {export}: {back} {small}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_format_browser_and_swap_button_set_the_picture() {
+        let (ctx, mut app) = app_with_project();
+        app.menu_action(crate::menu::MenuAction::ProjectSettings);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        let [Some(browse), Some(swap)] = app.settings_buttons else {
+            panic!("buttons drawn");
+        };
+        // Swapping turns 16:9 into 9:16 and the export follows.
+        frame(&mut app, &ctx, click(swap.center()));
+        let s = &app.state.project.settings;
+        assert_eq!((s.width, s.height), (1080, 1920));
+        assert_eq!(app.state.selected_profile().id, "vertical-1080p30");
+        assert!(app.state.dirty);
+        let at = app.settings_buttons[1].unwrap().center();
+        frame(&mut app, &ctx, click(at));
+        assert_eq!(app.state.project.settings.aspect(), (16, 9));
+        // A custom size can be swapped, too.
+        app.state
+            .change_settings(|s| (s.width, s.height) = (1000, 600));
+        frame(&mut app, &ctx, vec![]);
+        let at = app.settings_buttons[1].unwrap().center();
+        frame(&mut app, &ctx, click(at));
+        let s = &app.state.project.settings;
+        assert_eq!((s.width, s.height), (600, 1000));
+        app.state.change_settings(|s| s.set_aspect(16, 9));
+
+        // The browser expands to the right of the window and applies a preset
+        // to the project, which keeps its preview settings.
+        app.state.change_settings(|s| s.preview.max_fps = Some(15));
+        assert!(!app.format_browser.open);
+        frame(&mut app, &ctx, click(browse.center()));
+        assert!(app.format_browser.open);
+        for _ in 0..6 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let vertical = app
+            .state
+            .profiles
+            .iter()
+            .position(|p| p.id == "vertical-720p30")
+            .unwrap();
+        app.format_browser.filter.orientation = Some(crate::presets::Orientation::Portrait);
+        app.format_browser.filter.query = "720".into();
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let tile = app.format_browser.tile_rect(vertical).expect("tile shown");
+        assert!(tile.left() > browse.right(), "the browser is to the right");
+        frame(&mut app, &ctx, click(tile.center()));
+        assert_eq!(app.format_browser.selected, Some(vertical));
+        // Apply sets the preset, closes the browser and stays set (the window
+        // must not write its earlier values back over it).
+        frame(&mut app, &ctx, vec![]);
+        let apply = app.format_browser.button_rect(1).expect("apply drawn");
+        frame(&mut app, &ctx, click(apply.center()));
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(!app.format_browser.open, "Apply closes the browser");
+        let s = &app.state.project.settings;
+        assert_eq!((s.width, s.height), (720, 1280));
+        assert_eq!(s.preview.max_fps, Some(15));
+        assert!(!app.preset_browser.open, "the export has its own browser");
+        assert_eq!(app.state.selected_profile().id, "vertical-720p30");
+
+        // Presets are saved and deleted from the same panel.
+        let browse = app.settings_buttons[0].unwrap();
+        frame(&mut app, &ctx, click(browse.center()));
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(app.format_browser.open);
+        let builtin = app.state.builtin_presets();
+        assert!(app.state.user_presets().is_empty());
+        app.format_browser.new_name = "Reel".into();
+        frame(&mut app, &ctx, vec![]);
+        let save = app.format_browser.button_rect(0).expect("save drawn");
+        frame(&mut app, &ctx, click(save.center()));
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.state.user_presets().len(), 1);
+        assert_eq!(app.state.user_presets()[0].video.width, 720);
+        assert_eq!(app.format_browser.selected, Some(builtin));
+        assert!(app.format_browser.new_name.is_empty());
+        let delete = app.format_browser.button_rect(2).expect("delete drawn");
+        frame(&mut app, &ctx, click(delete.center()));
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.state.user_presets().is_empty());
+        assert_eq!(app.format_browser.selected, None);
+        // A built-in preset cannot be deleted: the button does nothing.
+        app.format_browser.selected = Some(0);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        let before = app.state.profiles.len();
+        let delete = app.format_browser.button_rect(2).unwrap();
+        frame(&mut app, &ctx, click(delete.center()));
+        assert_eq!(app.state.profiles.len(), before);
+        // Collapsing it again.
+        frame(&mut app, &ctx, click(browse.center()));
+        assert!(!app.format_browser.open);
+    }
+
+    #[test]
+    fn the_export_window_expands_the_same_browser() {
+        let (ctx, mut app) = app_with_project();
+        app.export_window = true;
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        let button = app.export_buttons[0].expect("button drawn");
+        assert!(!app.preset_browser.open && !app.format_browser.open);
+        frame(&mut app, &ctx, click(button.center()));
+        assert!(app.preset_browser.open);
+        assert!(!app.format_browser.open);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        let tile = app.preset_browser.tile_rect(0).expect("tile shown");
+        assert!(tile.left() > button.right());
+        // A preset saved in either browser is listed in both, and deleting it
+        // keeps both highlights on the right preset.
+        let builtin = app.state.builtin_presets();
+        app.browser_action(crate::presets::BrowserAction::Save("Mine".into()), true);
+        assert_eq!(app.format_browser.selected, Some(builtin));
+        app.preset_browser.selected = Some(builtin + 1);
+        app.browser_action(crate::presets::BrowserAction::Delete(builtin), false);
+        assert_eq!(app.format_browser.selected, None);
+        assert_eq!(app.preset_browser.selected, Some(builtin));
+    }
+
+    #[test]
+    fn the_export_dialog_shows_the_picture_and_opens_the_project_settings() {
+        let (ctx, mut app) = app_with_project();
+        app.state.change_settings(|s| s.set_aspect(1, 1));
+        assert_eq!(
+            encodable_size(&framework_core::ProjectSettings {
+                width: 1001,
+                height: 1,
+                ..Default::default()
+            }),
+            (1000, 2)
+        );
+        app.export_window = true;
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        let button = app.export_picture_button.unwrap();
+        assert!(!app.project_settings_window);
+        frame(&mut app, &ctx, click(button.center()));
+        assert!(app.project_settings_window);
+        // The export always has the project's picture format, whatever preset
+        // is chosen, because choosing one sets the project's.
+        let before = app.state.project.settings.clone();
+        app.state.choose_profile(1);
+        let v = &app.state.selected_profile().video;
+        let s = &app.state.project.settings;
+        assert_eq!(
+            (v.width, v.height, v.frame_rate),
+            (s.width, s.height, s.frame_rate)
+        );
+        assert_ne!(*s, before);
+        assert_eq!(encodable(app.state.selected_profile()).video.width, s.width);
+    }
+
     #[test]
     fn frame_rates_become_exact_rationals() {
         use framework_core::Rational;
@@ -4108,17 +4782,14 @@ mod tests {
     fn transport_bar_and_preview_quality() {
         let (ctx, mut app) = app_with_project();
         frame(&mut app, &ctx, vec![]);
-        app.set_preview_quality(PreviewQuality {
-            scale: PreviewScale::Quarter,
-            max_fps: Some(10),
+        app.state.change_settings(|s| {
+            s.preview.scale = PreviewScale::Quarter;
+            s.preview.max_fps = Some(10);
         });
-        assert_eq!(app.preview_quality.scale, PreviewScale::Quarter);
-        app.set_preview_quality(PreviewQuality {
-            scale: PreviewScale::Quarter,
-            max_fps: None,
-        });
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.preview_size, app.state.project.settings.preview_size());
+        assert_eq!(app.preview_size, (480, 270));
         // Throttled preview requests while playing at 10 fps.
-        app.preview_quality.max_fps = Some(10);
         app.transport_action(Transport::toggle);
         for _ in 0..5 {
             frame(&mut app, &ctx, vec![]);
@@ -4130,7 +4801,11 @@ mod tests {
         for x in (300..700).step_by(24) {
             frame(&mut app, &ctx, click(pos2(x as f32, 500.0)));
         }
+        // Changed settings are unsaved changes: New asks first.
+        assert!(app.state.dirty);
         app.perform(UiAction::New, &ctx);
+        assert_eq!(app.pending, Some(UiAction::New));
+        app.perform(UiAction::DiscardChanges, &ctx);
         assert!(!app.transport.is_playing());
     }
 

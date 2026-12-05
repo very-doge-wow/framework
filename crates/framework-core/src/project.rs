@@ -1,4 +1,5 @@
 use crate::generator::Generator;
+use crate::settings::ProjectSettings;
 use crate::time::{Rational, Time};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -6,7 +7,7 @@ use uuid::Uuid;
 
 /// Current on-disk project format version. Bump when the schema changes in a
 /// way that older readers cannot handle and add a migration in [`Project::from_json`].
-pub const PROJECT_FORMAT_VERSION: u32 = 6;
+pub const PROJECT_FORMAT_VERSION: u32 = 7;
 /// Version 3 added clip transforms; projects without them are still written as 2.
 const TRANSFORM_FORMAT_VERSION: u32 = 3;
 /// First format version with clip fades.
@@ -14,6 +15,8 @@ const FADE_FORMAT_VERSION: u32 = 4;
 const TRANSITION_FORMAT_VERSION: u32 = 5;
 /// First format version with generator clips.
 const GENERATOR_FORMAT_VERSION: u32 = 6;
+/// First format version with preview settings in the project settings.
+const PREVIEW_FORMAT_VERSION: u32 = 7;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProjectError {
@@ -404,25 +407,6 @@ impl Track {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ProjectSettings {
-    pub width: u32,
-    pub height: u32,
-    pub frame_rate: Rational,
-    pub sample_rate: u32,
-}
-
-impl Default for ProjectSettings {
-    fn default() -> Self {
-        Self {
-            width: 1920,
-            height: 1080,
-            frame_rate: Rational::new(30, 1),
-            sample_rate: 48_000,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Project {
     pub format_version: u32,
     pub name: String,
@@ -549,7 +533,9 @@ impl Project {
     pub fn to_json(&self) -> Result<String, ProjectError> {
         let clips = || self.tracks.iter().flat_map(|t| &t.clips);
         let mut value = serde_json::to_value(self)?;
-        value["format_version"] = if clips().any(|c| c.generator.is_some()) {
+        value["format_version"] = if !self.settings.preview.is_default() {
+            PREVIEW_FORMAT_VERSION
+        } else if clips().any(|c| c.generator.is_some()) {
             GENERATOR_FORMAT_VERSION
         } else if clips().any(|c| c.transition_in.is_some()) {
             TRANSITION_FORMAT_VERSION
@@ -594,7 +580,7 @@ mod tests {
         let mut clip = Clip::new(MediaId::new(), s(10.0), Time::ZERO, s(4.0));
         assert!(!clip.has_fades());
         assert_eq!(clip.fade_gain(s(10.0)), 1.0);
-        assert!(!serde_json::to_string(&clip).unwrap().contains("fade"));
+        assert!(!serde_json::to_string(&clip).unwrap().contains("fade_"));
         clip.fade_in = s(1.0);
         clip.fade_out = s(2.0);
         assert_eq!(clip.fades(), (s(1.0), s(2.0)));
@@ -780,6 +766,15 @@ mod tests {
         p.set_transitions(&[next], None).unwrap();
         assert_eq!(version(&p), 4);
         assert_eq!(Project::from_json(&p.to_json().unwrap()).unwrap(), p);
+        // The picture format was always part of the file: a vertical project
+        // does not need a newer reader, preview settings do.
+        p.settings.set_aspect(9, 16);
+        assert_eq!(version(&p), 4);
+        p.settings.preview.max_fps = Some(15);
+        assert_eq!(version(&p), 7);
+        assert_eq!(Project::from_json(&p.to_json().unwrap()).unwrap(), p);
+        p.settings.preview.max_fps = None;
+        assert_eq!(version(&p), 4);
     }
 
     #[test]

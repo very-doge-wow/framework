@@ -7,6 +7,7 @@ pub enum MenuAction {
     Ui(UiAction),
     Timeline(TimelineCommand),
     Export,
+    ProjectSettings,
 }
 
 /// A keyboard shortcut as shown in menus (`command` is Cmd on macOS, Ctrl elsewhere).
@@ -71,7 +72,7 @@ fn item(label: &'static str, action: MenuAction, shortcut: Option<Shortcut>) -> 
 
 /// The menu bar. Quit lives in the app menu on macOS and in File elsewhere.
 pub fn menus() -> Vec<Menu> {
-    use MenuAction::{Export, Timeline as T, Ui};
+    use MenuAction::{Export, ProjectSettings, Timeline as T, Ui};
     use TimelineCommand as C;
     let cmd = |key| Some(Shortcut::new(true, false, false, key));
     let plain = |key| Some(Shortcut::new(false, false, false, key));
@@ -84,6 +85,7 @@ pub fn menus() -> Vec<Menu> {
         item("Collect and save…", Ui(UiAction::CollectAndSave), None),
         Entry::Separator,
         item("Import media…", Ui(UiAction::Import), cmd("I")),
+        item("Project settings…", ProjectSettings, None),
         item("Export…", Export, None),
     ];
     if !cfg!(target_os = "macos") {
@@ -284,6 +286,7 @@ mod tests {
         for action in [
             MenuAction::Ui(UiAction::Save),
             MenuAction::Export,
+            MenuAction::ProjectSettings,
             MenuAction::Timeline(TimelineCommand::Undo),
             MenuAction::Timeline(TimelineCommand::RemoveFromGroup),
             MenuAction::Timeline(TimelineCommand::SelectGroups),
