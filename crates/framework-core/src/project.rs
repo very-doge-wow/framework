@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 /// Current on-disk project format version. Bump when the schema changes in a
 /// way that older readers cannot handle and add a migration in [`Project::from_json`].
-pub const PROJECT_FORMAT_VERSION: u32 = 6;
+pub const PROJECT_FORMAT_VERSION: u32 = 7;
 /// Version 3 added clip transforms; projects without them are still written as 2.
 const TRANSFORM_FORMAT_VERSION: u32 = 3;
 /// First format version with clip fades.
@@ -14,6 +14,8 @@ const FADE_FORMAT_VERSION: u32 = 4;
 const TRANSITION_FORMAT_VERSION: u32 = 5;
 /// First format version with generator clips.
 const GENERATOR_FORMAT_VERSION: u32 = 6;
+/// First format version with clips scaled to different widths and heights.
+const STRETCH_FORMAT_VERSION: u32 = 7;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProjectError {
@@ -196,8 +198,11 @@ pub struct Transform {
     pub x: f64,
     /// Vertical offset of the picture centre, as a fraction of the output height (down is positive).
     pub y: f64,
-    /// Size relative to fitting the whole picture into the frame.
+    /// Width relative to fitting the whole picture into the frame.
     pub scale: f64,
+    /// Height relative to the width: the picture is `scale` times the fitted
+    /// size wide and `scale * aspect` times that tall. 1 keeps its proportions.
+    pub aspect: f64,
     /// 0 is invisible, 1 is opaque.
     pub opacity: f64,
     /// Clockwise rotation around the picture centre, in degrees.
@@ -209,23 +214,56 @@ impl Transform {
         x: 0.0,
         y: 0.0,
         scale: 1.0,
+        aspect: 1.0,
         opacity: 1.0,
         rotation: 0.0,
     };
     pub const MIN_SCALE: f64 = 0.01;
     pub const MAX_SCALE: f64 = 4.0;
 
+    /// Height relative to fitting the whole picture into the frame.
+    pub fn height_scale(&self) -> f64 {
+        self.scale * self.aspect
+    }
+
+    /// Sets the width to `factor` times the fitted size. With
+    /// `keep_proportions` the height follows, otherwise it stays as it is.
+    pub fn set_width_scale(&mut self, factor: f64, keep_proportions: bool) {
+        let height = self.height_scale();
+        self.scale = factor;
+        if !keep_proportions {
+            self.aspect = height / factor;
+        }
+        *self = self.clamped();
+    }
+
+    /// Sets the height to `factor` times the fitted size. With
+    /// `keep_proportions` the width follows, otherwise it stays as it is.
+    pub fn set_height_scale(&mut self, factor: f64, keep_proportions: bool) {
+        if keep_proportions {
+            self.scale = factor / self.aspect;
+        } else {
+            self.aspect = factor / self.scale;
+        }
+        *self = self.clamped();
+    }
+
     pub fn is_identity(&self) -> bool {
         *self == Self::IDENTITY
     }
 
-    /// The same transform with every value in its valid range.
+    /// The same transform with every value in its valid range: both the
+    /// width and the height scale are between [`Self::MIN_SCALE`] and
+    /// [`Self::MAX_SCALE`].
     pub fn clamped(self) -> Self {
         let finite = |v: f64, d: f64| if v.is_finite() { v } else { d };
+        let scale = finite(self.scale, 1.0).clamp(Self::MIN_SCALE, Self::MAX_SCALE);
+        let height = (scale * finite(self.aspect, 1.0)).clamp(Self::MIN_SCALE, Self::MAX_SCALE);
         Self {
             x: finite(self.x, 0.0).clamp(-2.0, 2.0),
             y: finite(self.y, 0.0).clamp(-2.0, 2.0),
-            scale: finite(self.scale, 1.0).clamp(Self::MIN_SCALE, Self::MAX_SCALE),
+            scale,
+            aspect: height / scale,
             opacity: finite(self.opacity, 1.0).clamp(0.0, 1.0),
             rotation: finite(self.rotation, 0.0).clamp(-3600.0, 3600.0),
         }
@@ -549,7 +587,9 @@ impl Project {
     pub fn to_json(&self) -> Result<String, ProjectError> {
         let clips = || self.tracks.iter().flat_map(|t| &t.clips);
         let mut value = serde_json::to_value(self)?;
-        value["format_version"] = if clips().any(|c| c.generator.is_some()) {
+        value["format_version"] = if clips().any(|c| c.transform.aspect != 1.0) {
+            STRETCH_FORMAT_VERSION
+        } else if clips().any(|c| c.generator.is_some()) {
             GENERATOR_FORMAT_VERSION
         } else if clips().any(|c| c.transition_in.is_some()) {
             TRANSITION_FORMAT_VERSION
@@ -637,6 +677,7 @@ mod tests {
             x: f64::NAN,
             y: -9.0,
             scale: 99.0,
+            aspect: 0.0,
             opacity: -1.0,
             rotation: f64::INFINITY,
         }
@@ -647,6 +688,7 @@ mod tests {
                 x: 0.0,
                 y: -2.0,
                 scale: Transform::MAX_SCALE,
+                aspect: Transform::MIN_SCALE / Transform::MAX_SCALE,
                 opacity: 0.0,
                 rotation: 0.0,
             }
@@ -720,6 +762,62 @@ mod tests {
         p.append_media(v1, m).unwrap();
         let back = Project::from_json(&p.to_json().unwrap()).unwrap();
         assert_eq!(p, back);
+    }
+
+    #[test]
+    fn width_and_height_scale_separately_or_together() {
+        let size = |t: &Transform| (t.scale, t.height_scale());
+        let mut t = Transform::IDENTITY;
+        // Locked: the other side follows.
+        t.set_width_scale(2.0, true);
+        assert_eq!(size(&t), (2.0, 2.0));
+        t.set_height_scale(1.0, true);
+        assert_eq!(size(&t), (1.0, 1.0));
+        // Unlocked: only the edited side changes.
+        t.set_width_scale(2.0, false);
+        assert_eq!(size(&t), (2.0, 1.0));
+        t.set_height_scale(0.5, false);
+        assert_eq!(size(&t), (2.0, 0.5));
+        // A locked edit keeps the stretch that is there.
+        t.set_width_scale(1.0, true);
+        assert_eq!(size(&t), (1.0, 0.25));
+        t.set_height_scale(0.5, true);
+        assert_eq!(size(&t), (2.0, 0.5));
+        // Both sides stay within the valid range, whichever is edited.
+        t.set_width_scale(100.0, true);
+        let (w, h) = size(&t);
+        assert_eq!(w, Transform::MAX_SCALE);
+        assert!((h - 1.0).abs() < 1e-9, "{h}");
+        t.set_height_scale(100.0, false);
+        assert_eq!(size(&t).1, Transform::MAX_SCALE);
+        t.set_height_scale(0.0, false);
+        assert_eq!(size(&t).1, Transform::MIN_SCALE);
+        t.set_width_scale(0.0, false);
+        assert_eq!(size(&t), (Transform::MIN_SCALE, Transform::MIN_SCALE));
+        // Old files have no aspect: the picture keeps its proportions.
+        let old: Transform = serde_json::from_str(r#"{"scale": 0.5}"#).unwrap();
+        assert_eq!(old.aspect, 1.0);
+    }
+
+    #[test]
+    fn stretched_clips_raise_the_format_version() {
+        let mut p = Project::new("s");
+        let v1 = p.tracks[0].id;
+        let id = p
+            .add_clip(
+                v1,
+                Clip::generated(Generator::SOLID, Time::ZERO, Time::from_seconds(1.0)),
+            )
+            .unwrap();
+        let version = |p: &Project| {
+            let v: serde_json::Value = serde_json::from_str(&p.to_json().unwrap()).unwrap();
+            v["format_version"].as_u64().unwrap()
+        };
+        assert_eq!(version(&p), 6);
+        let (t, c) = p.locate(id).unwrap();
+        p.tracks[t].clips[c].transform.set_width_scale(2.0, false);
+        assert_eq!(version(&p), 7);
+        assert_eq!(Project::from_json(&p.to_json().unwrap()).unwrap(), p);
     }
 
     #[test]

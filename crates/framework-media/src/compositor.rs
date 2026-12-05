@@ -301,7 +301,7 @@ impl Compositor {
             Err(_) if invisible => return Ok(()),
             Err(e) => return Err(e),
         };
-        let unit = fitter.picture_size(src, orientation, pixel_aspect, 1.0);
+        let unit = fitter.picture_size(src, orientation, pixel_aspect, (1.0, 1.0));
         self.boxes.push(LayerBox {
             clip: clip.id,
             width: f64::from(unit.0) / f64::from(width),
@@ -310,7 +310,12 @@ impl Compositor {
         if invisible {
             return Ok(());
         }
-        let size = fitter.picture_size(src, orientation, pixel_aspect, transform.scale);
+        let size = fitter.picture_size(
+            src,
+            orientation,
+            pixel_aspect,
+            (transform.scale, transform.height_scale()),
+        );
         let placement = Placement::new((width, height), size, &transform);
         if let Some(region) = placement.region() {
             let (picture, px, py) =
@@ -337,11 +342,12 @@ impl Compositor {
         opacity: f64,
     ) {
         let generator = generator.clamped();
-        let size = if transform.scale == 1.0 {
+        let scale = (transform.scale, transform.height_scale());
+        let size = if scale == (1.0, 1.0) {
             (self.width, self.height)
         } else {
-            let even = |v: u32| ((f64::from(v) * transform.scale).round().max(2.0) as u32) & !1;
-            (even(self.width), even(self.height))
+            let even = |v: u32, s: f64| ((f64::from(v) * s).round().max(2.0) as u32) & !1;
+            (even(self.width, scale.0), even(self.height, scale.1))
         };
         self.boxes.push(LayerBox {
             clip: id,

@@ -732,6 +732,27 @@ fn generators_honour_transform_opacity_and_stacking() {
     let zoomed = r.render(&p, Time::from_seconds(1.0)).unwrap();
     assert_eq!(rgb(&zoomed, 2, 2), [200, 0, 0]);
     assert_eq!(zoomed, r.render(&p, Time::from_seconds(1.0)).unwrap());
+    // Width and height scale on their own: half as wide, full height, is a
+    // centred red column over the blue below.
+    let mut stretched = Transform::IDENTITY;
+    stretched.set_width_scale(0.5, false);
+    p.tracks[t].clips[c].transform = stretched;
+    let img = r.render(&p, Time::from_seconds(1.0)).unwrap();
+    assert_eq!(rgb(&img, 16, 2), [200, 0, 0]);
+    assert_eq!(rgb(&img, 16, 30), [200, 0, 0]);
+    assert_eq!(rgb(&img, 4, 16), [0, 0, 200]);
+    assert_eq!(rgb(&img, 28, 16), [0, 0, 200]);
+    // Half as tall, full width: a band.
+    let mut band = Transform::IDENTITY;
+    band.set_height_scale(0.5, false);
+    p.tracks[t].clips[c].transform = band;
+    let img = r.render(&p, Time::from_seconds(1.0)).unwrap();
+    assert_eq!(rgb(&img, 2, 16), [200, 0, 0]);
+    assert_eq!(rgb(&img, 16, 2), [0, 0, 200]);
+    assert_eq!(rgb(&img, 16, 30), [0, 0, 200]);
+    // The handles' box is the fitted size at scale 1, whatever the stretch.
+    assert_eq!(img.layers[1].clip, top);
+    assert_eq!((img.layers[1].width, img.layers[1].height), (1.0, 1.0));
     // Removing the clip frees its cached picture.
     p.remove_clips(&[top], false).unwrap();
     let img = r.render(&p, Time::from_seconds(1.0)).unwrap();
