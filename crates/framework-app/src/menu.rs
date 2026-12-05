@@ -99,6 +99,10 @@ pub fn menus() -> Vec<Menu> {
             Some(Shortcut::new(true, true, false, "Z")),
         ),
         Entry::Separator,
+        item("Cut", T(C::Cut), cmd("X")),
+        item("Copy", T(C::Copy), cmd("C")),
+        item("Paste", T(C::Paste), cmd("V")),
+        Entry::Separator,
         item("Split at playhead", T(C::Split), plain("S")),
         item("Trim start to playhead", T(C::TrimStart), plain("Q")),
         item("Trim end to playhead", T(C::TrimEnd), plain("W")),
@@ -250,12 +254,15 @@ fn accelerator(s: Shortcut) -> Option<muda::accelerator::Accelerator> {
     use muda::accelerator::{Accelerator, Code, Modifiers};
     let code = match s.key {
         "A" => Code::KeyA,
+        "C" => Code::KeyC,
         "G" => Code::KeyG,
         "I" => Code::KeyI,
         "O" => Code::KeyO,
         "Q" => Code::KeyQ,
         "S" => Code::KeyS,
         "T" => Code::KeyT,
+        "V" => Code::KeyV,
+        "X" => Code::KeyX,
         "Z" => Code::KeyZ,
         _ => return None,
     };
@@ -290,8 +297,31 @@ mod tests {
             MenuAction::Timeline(TimelineCommand::Undo),
             MenuAction::Timeline(TimelineCommand::RemoveFromGroup),
             MenuAction::Timeline(TimelineCommand::SelectGroups),
+            MenuAction::Timeline(TimelineCommand::Cut),
+            MenuAction::Timeline(TimelineCommand::Copy),
+            MenuAction::Timeline(TimelineCommand::Paste),
         ] {
             assert!(all.contains(&action), "{action:?}");
+        }
+        // The clipboard entries show their shortcuts, and on macOS those
+        // become native key equivalents (every Cmd shortcut needs a `Code`).
+        let shortcuts: Vec<Shortcut> = menus()
+            .into_iter()
+            .flat_map(|m| m.entries)
+            .filter_map(|e| match e {
+                Entry::Item(i) => i.shortcut,
+                Entry::Separator => None,
+            })
+            .collect();
+        for key in ["C", "X", "V"] {
+            assert!(
+                shortcuts.iter().any(|s| s.command && s.key == key),
+                "Cmd {key}"
+            );
+        }
+        #[cfg(target_os = "macos")]
+        for s in shortcuts.iter().filter(|s| s.command) {
+            assert!(accelerator(*s).is_some(), "no key code for {}", s.key);
         }
         let quit = all.contains(&MenuAction::Ui(UiAction::Quit));
         assert_eq!(quit, !cfg!(target_os = "macos"));

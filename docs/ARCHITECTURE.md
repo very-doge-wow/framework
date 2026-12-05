@@ -57,6 +57,17 @@ framework-app    egui/eframe desktop editor (wgpu renderer)
   Each either succeeds completely or leaves the project unchanged; the app
   wraps them in `EditorState::edit`, which records one undo step per edit
   (drags are one step via `begin_gesture`/`end_gesture`).
+- `clipboard` – the clips copied or cut from the timeline (`Clipboard`) and
+  `Project::paste_clips`, which puts them back with the earliest one at the
+  playhead. Clips keep everything they were copied with and their positions
+  relative to each other, across lanes and with gaps; a copied group stays
+  linked under a new `GroupId`, so a paste is independent of its original. A
+  transition belongs to a cut, so it only comes along when both clips of that
+  cut are copied. Clips return to the lane they came from, or to an empty lane
+  of the right kind when that one is gone, does not accept the media or is
+  already taken at the target, so a paste never overlaps existing clips. The
+  clipboard holds the clips inside the app (they reference the project's
+  media), so it is not the system clipboard.
 - Project files are versioned JSON (`format_version`); newer versions are
   rejected with a clear error, migrations go in `Project::from_json`.
 - `ExportProfile`: container/codec/resolution/frame rate/bitrate plus the
@@ -135,7 +146,11 @@ by preview and export) and adds rotation, crop and keyframes.
   Windows/Linux and installed as the native macOS menu bar (`NativeMenu`,
   muda). Only Cmd shortcuts become native key equivalents so plain keys
   keep reaching text fields; Quit is our own item to keep the unsaved-changes
-  prompt.
+  prompt. Cut, Copy and Paste are forwarded to a focused text field the way
+  Undo and Select all are, so text editing keeps its own clipboard. From the
+  keyboard these arrive as `egui::Event::Copy`/`Cut`/`Paste` rather than key
+  presses (egui-winit converts them), and the timeline only takes them when
+  no text field wants them.
 - `canvas` – the outline, corner, rotation and move handles drawn over the
   preview for the selected clips, and the transform a handle drag produces.
 - `playback` – transport (play/pause, J/K/L shuttle), edit points and

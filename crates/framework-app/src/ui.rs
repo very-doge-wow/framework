@@ -667,6 +667,27 @@ impl FrameworkApp {
                         edits.push(c);
                     }
                 }
+                // egui-winit turns Cmd/Ctrl+C/X/V into these events instead of
+                // key presses, so the clipboard shortcuts arrive here. They are
+                // taken out of the queue so a selected label does not copy
+                // along; text fields keep theirs, because `typing` is set then.
+                i.events.retain(|e| match e {
+                    egui::Event::Copy => {
+                        edits.push(C::Copy);
+                        false
+                    }
+                    egui::Event::Cut => {
+                        edits.push(C::Cut);
+                        false
+                    }
+                    // The pasted text is ignored: the clips come from the
+                    // app's own clipboard, which references the project's media.
+                    egui::Event::Paste(_) => {
+                        edits.push(C::Paste);
+                        false
+                    }
+                    _ => true,
+                });
             }
             if i.consume_key(egui::Modifiers::COMMAND, egui::Key::S) {
                 self.actions.push(UiAction::Save);
@@ -811,6 +832,9 @@ impl FrameworkApp {
             MenuAction::Timeline(TimelineCommand::Undo) => Some((egui::Key::Z, false)),
             MenuAction::Timeline(TimelineCommand::Redo) => Some((egui::Key::Z, true)),
             MenuAction::Timeline(TimelineCommand::SelectAll) => Some((egui::Key::A, false)),
+            MenuAction::Timeline(TimelineCommand::Cut) => Some((egui::Key::X, false)),
+            MenuAction::Timeline(TimelineCommand::Copy) => Some((egui::Key::C, false)),
+            MenuAction::Timeline(TimelineCommand::Paste) => Some((egui::Key::V, false)),
             _ => None,
         };
         match (action, text_key) {
@@ -2326,6 +2350,15 @@ impl FrameworkApp {
             TimelineCommand::DeleteOnly => {
                 st.delete_selected_only();
             }
+            TimelineCommand::Copy => {
+                st.copy_selection();
+            }
+            TimelineCommand::Cut => {
+                st.cut_selection();
+            }
+            TimelineCommand::Paste => {
+                st.paste();
+            }
             TimelineCommand::RemoveFromGroup => {
                 st.remove_selection_from_group();
             }
@@ -3232,6 +3265,12 @@ pub enum TimelineCommand {
     Ungroup,
     /// Delete the selected clips but not the rest of their groups.
     DeleteOnly,
+    /// Copy the selected clips (with their groups) to the clipboard.
+    Copy,
+    /// Copy the selected clips and delete them.
+    Cut,
+    /// Paste the clipboard at the playhead.
+    Paste,
     /// Take the selected clips out of their groups.
     RemoveFromGroup,
     SelectAll,
@@ -3562,6 +3601,9 @@ fn paint_fades(
 fn clip_menu(ui: &mut egui::Ui, commands: &mut Vec<TimelineCommand>) {
     use TimelineCommand as C;
     let items = [
+        ("Cut", shortcut_label(true, false, "X"), C::Cut),
+        ("Copy", shortcut_label(true, false, "C"), C::Copy),
+        ("Paste", shortcut_label(true, false, "V"), C::Paste),
         (
             "Split at playhead",
             shortcut_label(false, false, "S"),
@@ -3601,7 +3643,7 @@ fn clip_menu(ui: &mut egui::Ui, commands: &mut Vec<TimelineCommand>) {
         ("Select all clips in group", String::new(), C::SelectGroups),
     ];
     for (i, (label, shortcut, command)) in items.into_iter().enumerate() {
-        if i == 3 || i == 6 || i == 9 {
+        if i == 3 || i == 6 || i == 9 || i == 12 {
             ui.separator();
         }
         if menu_item(ui, label, shortcut) {
@@ -5764,6 +5806,86 @@ mod tests {
         let colors = group_colors(&app.state.project);
         assert_eq!(colors.len(), 1);
         assert_eq!(colors[&first], GROUP_PALETTE[0]);
+    }
+
+    #[test]
+    fn clipboard_shortcuts_copy_cut_and_paste_clips() {
+        let (ctx, mut app) = app_with_project();
+        frame(&mut app, &ctx, vec![]);
+        let clip = app.state.project.tracks[0].clips[0].id;
+        app.state.selected_clips = vec![clip];
+
+        // egui-winit sends Copy/Cut/Paste instead of key presses for the
+        // clipboard shortcuts, so those are what the timeline reacts to.
+        frame(&mut app, &ctx, vec![Event::Copy]);
+        assert!(
+            app.state.status.starts_with("Copied"),
+            "{}",
+            app.state.status
+        );
+
+        app.state.set_playhead(Time::from_seconds(30.0));
+        let clips = |app: &FrameworkApp| {
+            app.state
+                .project
+                .tracks
+                .iter()
+                .map(|t| t.clips.len())
+                .sum::<usize>()
+        };
+        let before = clips(&app);
+        frame(&mut app, &ctx, vec![Event::Paste(String::new())]);
+        assert_eq!(clips(&app), before + 1, "{}", app.state.status);
+        assert_eq!(app.state.status, "Pasted");
+
+        // Cut takes the selection off the timeline and keeps it pastable.
+        let pasted = app.state.selected_clips.clone();
+        frame(&mut app, &ctx, vec![Event::Cut]);
+        assert_eq!(clips(&app), before);
+        assert!(
+            pasted
+                .iter()
+                .all(|id| app.state.project.clip(*id).is_none())
+        );
+        frame(&mut app, &ctx, vec![Event::Paste(String::new())]);
+        assert_eq!(clips(&app), before + 1);
+    }
+
+    #[test]
+    fn a_text_field_keeps_its_own_clipboard_shortcuts() {
+        let (ctx, mut app) = app_with_project();
+        frame(&mut app, &ctx, vec![]);
+        app.state.selected_clips = vec![app.state.project.tracks[0].clips[0].id];
+        // While a text field has the focus the timeline must not copy.
+        let id = egui::Id::unique("clipboard-text-field");
+        egui::text_edit::TextEditState::default().store(&ctx, id);
+        ctx.memory_mut(|m| m.request_focus(id));
+        app.state.status = "Ready".into();
+        frame(&mut app, &ctx, vec![Event::Copy]);
+        assert_eq!(app.state.status, "Ready", "the timeline ignored the copy");
+        assert!(!app.state.can_paste());
+        ctx.memory_mut(|m| m.surrender_focus(id));
+
+        // The native Edit menu hands Cut/Copy/Paste to a focused text field,
+        // the way it already does for Undo and Select all.
+        use crate::menu::MenuAction;
+        egui::text_edit::TextEditState::default().store(&ctx, id);
+        ctx.memory_mut(|m| m.request_focus(id));
+        for command in [
+            TimelineCommand::Cut,
+            TimelineCommand::Copy,
+            TimelineCommand::Paste,
+        ] {
+            app.text_keys.clear();
+            app.native_menu_action(&ctx, MenuAction::Timeline(command));
+            assert_eq!(app.text_keys.len(), 1, "{command:?} went to the text field");
+        }
+        app.text_keys.clear();
+        // Without that focus the same entries edit the timeline.
+        ctx.memory_mut(|m| m.surrender_focus(id));
+        app.native_menu_action(&ctx, MenuAction::Timeline(TimelineCommand::Copy));
+        assert!(app.text_keys.is_empty());
+        assert!(app.state.can_paste());
     }
 
     #[test]

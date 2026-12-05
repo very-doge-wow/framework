@@ -1,5 +1,5 @@
 use framework_core::{
-    Clip, ClipId, ExportProfile, Generator, MediaAsset, MediaId, Project, ProjectError,
+    Clip, ClipId, Clipboard, ExportProfile, Generator, MediaAsset, MediaId, Project, ProjectError,
     ProjectSettings, SaveMode, Time, TrackId, TrackKind, Transform, Transition, TransitionKind,
 };
 use std::path::{Path, PathBuf};
@@ -56,6 +56,8 @@ pub struct EditorState {
     /// Settings used for the next export (a copy of the preset, possibly edited).
     pub export_settings: ExportProfile,
     pub export_path: String,
+    /// Clips copied or cut from the timeline, pasted at the playhead.
+    clipboard: Clipboard,
     undo_stack: Vec<Project>,
     redo_stack: Vec<Project>,
     /// Project before an ongoing drag, committed as one undo step when it ends.
@@ -88,6 +90,7 @@ impl EditorState {
             export_path: "export.mp4".into(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            clipboard: Clipboard::default(),
             gesture: None,
         };
         state.follow_project_picture();
@@ -260,6 +263,12 @@ impl EditorState {
 
     pub fn can_redo(&self) -> bool {
         !self.redo_stack.is_empty()
+    }
+
+    /// Number of undo steps on the stack, to check that an edit recorded one.
+    #[cfg(test)]
+    pub(crate) fn undo_depth(&self) -> usize {
+        self.undo_stack.len()
     }
 
     pub fn undo(&mut self) -> bool {
@@ -629,6 +638,60 @@ impl EditorState {
             _ => Ok(()),
         })
         .is_some()
+    }
+
+    /// Copies the selected clips (with their groups) to the clipboard.
+    /// Returns how many clips were copied.
+    pub fn copy_selection(&mut self) -> usize {
+        let clipboard = Clipboard::copy_from(&self.project, &self.selected_clips);
+        let n = clipboard.clips().len();
+        if n == 0 {
+            self.status = "Nothing selected to copy".into();
+            return 0;
+        }
+        self.clipboard = clipboard;
+        self.status = format!("Copied {n} clip(s)");
+        n
+    }
+
+    /// Copies the selected clips and deletes them, as one undo step.
+    pub fn cut_selection(&mut self) -> bool {
+        if self.copy_selection() == 0 {
+            self.status = "Nothing selected to cut".into();
+            return false;
+        }
+        let ids = self.selected_clips.clone();
+        self.edit("Cut", |p| match p.remove_clips(&ids, false)? {
+            0 => Err(ProjectError::InvalidEdit("nothing selected")),
+            _ => Ok(()),
+        })
+        .is_some()
+    }
+
+    /// Pastes the clipboard at the playhead as one undo step; the pasted
+    /// clips become the selection.
+    pub fn paste(&mut self) -> bool {
+        if self.clipboard.is_empty() {
+            self.status = "Nothing to paste".into();
+            return false;
+        }
+        let clipboard = std::mem::take(&mut self.clipboard);
+        let at = self.playhead;
+        let pasted = self.edit("Pasted", |p| p.paste_clips(&clipboard, at));
+        self.clipboard = clipboard;
+        match pasted {
+            Some(ids) => {
+                self.selected_clips = ids;
+                self.selected_transition = None;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether there is anything on the clipboard to paste.
+    pub fn can_paste(&self) -> bool {
+        !self.clipboard.is_empty()
     }
 
     /// Deletes only the selected clips, keeping the rest of their groups.
@@ -1230,6 +1293,75 @@ mod tests {
             .add_clip(v1, Clip::new(m, s(3.0), s(0.0), s(2.0)))
             .unwrap();
         (EditorState::new(p), a, b)
+    }
+
+    #[test]
+    fn copy_and_paste_is_one_undo_step_and_selects_the_paste() {
+        let (mut st, a, _) = editable();
+        let t = Time::from_seconds;
+        st.selected_clips = vec![a];
+        assert_eq!(st.copy_selection(), 1);
+        assert!(st.status.starts_with("Copied 1"));
+        assert!(st.can_paste());
+
+        // Pasting at the playhead, on a free spot of the same lane.
+        st.set_playhead(t(6.0));
+        let before = st.project.tracks.clone();
+        let steps = st.undo_depth();
+        assert!(st.paste());
+        assert_eq!(st.status, "Pasted");
+        assert_eq!(st.undo_depth(), steps + 1, "exactly one undo step");
+        // The pasted clip is the selection, and it is not the original.
+        assert_eq!(st.selected_clips.len(), 1);
+        let pasted = st.selected_clips[0];
+        assert_ne!(pasted, a);
+        assert_eq!(st.project.clip(pasted).unwrap().start, t(6.0));
+        // One undo takes the whole paste back; redo brings it back as it was.
+        // (Undo prunes the selection, as it does for every edit.)
+        assert!(st.undo());
+        assert_eq!(st.project.tracks, before);
+        assert!(st.project.clip(pasted).is_none());
+        assert!(st.redo());
+        assert_eq!(st.project.clip(pasted).unwrap().start, t(6.0));
+
+        // The clipboard survives a paste, so it can be pasted again.
+        assert!(st.can_paste());
+        st.set_playhead(t(10.0));
+        assert!(st.paste());
+    }
+
+    #[test]
+    fn cut_removes_the_originals_and_paste_still_works() {
+        let (mut st, a, _) = editable();
+        let t = Time::from_seconds;
+        st.selected_clips = vec![a];
+        assert!(st.cut_selection());
+        assert_eq!(st.status, "Cut");
+        assert!(st.project.clip(a).is_none(), "the original is gone");
+        assert!(st.can_paste());
+        // The cut clips are still on the clipboard afterwards.
+        st.set_playhead(t(8.0));
+        assert!(st.paste());
+        let pasted = st.selected_clips[0];
+        assert_eq!(st.project.clip(pasted).unwrap().start, t(8.0));
+    }
+
+    #[test]
+    fn copy_cut_and_paste_report_when_there_is_nothing_to_do() {
+        let (mut st, _, _) = editable();
+        let before = st.project.tracks.clone();
+        // Nothing selected.
+        st.selected_clips.clear();
+        assert_eq!(st.copy_selection(), 0);
+        assert_eq!(st.status, "Nothing selected to copy");
+        assert!(!st.can_paste());
+        assert!(!st.cut_selection());
+        assert_eq!(st.status, "Nothing selected to cut");
+        // Nothing copied.
+        assert!(!st.paste());
+        assert_eq!(st.status, "Nothing to paste");
+        assert_eq!(st.project.tracks, before, "none of this changed anything");
+        assert!(!st.can_undo(), "and none of it is an undo step");
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! This crate is deliberately free of FFmpeg and GUI dependencies so it can be
 //! unit-tested quickly and shared by every frontend.
 
+pub mod clipboard;
 pub mod edit;
 pub mod generator;
 pub mod package;
@@ -12,6 +13,7 @@ pub mod settings;
 pub mod time;
 pub mod transition;
 
+pub use clipboard::{Clipboard, CopiedClip};
 pub use generator::{Generator, GeneratorCategory, GeneratorType, GradientKind, Point, Rgba};
 pub use package::{PROJECT_EXTENSION, PROJECT_MIME, SaveMode};
 pub use profile::{AudioCodec, AudioSettings, Container, ExportProfile, VideoCodec, VideoSettings};
