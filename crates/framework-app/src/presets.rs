@@ -1,4 +1,5 @@
-//! Preset browser: a window of tiles for choosing, saving and deleting export presets.
+//! Preset browser: tiles for choosing, saving and deleting export presets. It is
+//! drawn inside the Export and the Project settings windows, to their right.
 
 use crate::theme;
 use egui::{Align2, Color32, FontId, Rect, RichText, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
@@ -191,15 +192,13 @@ pub enum BrowserAction {
 
 const TILE: Vec2 = vec2(156.0, 150.0);
 
-fn window_id() -> egui::Id {
-    egui::Id::unique("export_presets_window")
-}
+/// Size of the browser next to its window: four tiles per row.
+pub const PANEL: Vec2 = vec2(700.0, 560.0);
 
 #[derive(Debug, Default)]
 pub struct PresetBrowser {
+    /// Whether the browser is expanded next to its window.
     pub open: bool,
-    /// Window title: what the chosen preset is for.
-    pub title: &'static str,
     pub filter: PresetFilter,
     /// Index into the profile list of the highlighted tile.
     pub selected: Option<usize>,
@@ -213,16 +212,30 @@ pub struct PresetBrowser {
 }
 
 impl PresetBrowser {
+    /// Expands the browser with preset `selected` highlighted.
     pub fn open_at(&mut self, selected: Option<usize>) {
-        self.open_as("Export presets", selected);
+        self.open = true;
+        self.selected = selected;
     }
 
-    /// Opens the window with another title; the presets are the same, a
-    /// preset sets the picture format of the project and so of the export.
-    pub fn open_as(&mut self, title: &'static str, selected: Option<usize>) {
-        self.open = true;
-        self.title = title;
-        self.selected = selected;
+    /// The button that expands and collapses the browser; returns its rectangle.
+    pub fn toggle(&mut self, ui: &mut egui::Ui, selected: Option<usize>) -> Rect {
+        let label = if self.open {
+            "« Presets"
+        } else {
+            "Presets »"
+        };
+        let r = ui
+            .button(label)
+            .on_hover_text("Choose, save and delete presets");
+        if r.clicked() {
+            if self.open {
+                self.open = false;
+            } else {
+                self.open_at(selected);
+            }
+        }
+        r.rect
     }
 
     pub fn tile_rect(&self, index: usize) -> Option<Rect> {
@@ -241,28 +254,26 @@ impl PresetBrowser {
         };
     }
 
-    /// Shows the window; `profiles[..builtin]` are the built-in presets.
-    pub fn show(
+    /// Shows the browser in `ui` at its fixed size; `profiles[..builtin]` are
+    /// the built-in presets. The size is fixed so that the list fills exactly
+    /// the space left and the window around it does not grow.
+    pub fn panel(
         &mut self,
-        ctx: &egui::Context,
+        ui: &mut egui::Ui,
         profiles: &[ExportProfile],
         builtin: usize,
     ) -> Vec<BrowserAction> {
         let mut actions = Vec::new();
-        let mut open = self.open;
         self.tiles.clear();
-        egui::Window::new(self.title)
-            .id(window_id())
-            .open(&mut open)
-            .collapsible(false)
-            .default_size([700.0, 720.0])
-            .pivot(Align2::CENTER_CENTER)
-            .default_pos(ctx.content_rect().center())
-            .show(ctx, |ui| {
+        let rect = Rect::from_min_size(ui.cursor().min, PANEL);
+        ui.allocate_rect(rect, Sense::hover());
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+            |ui| {
                 self.filter_bar(ui, profiles);
                 ui.separator();
-                // The footer is reserved first so the list fills exactly the space
-                // left; sizing the list from `available_height` made the window grow.
                 let selection = self.visible_selection(profiles, builtin);
                 egui::Panel::bottom("preset_footer")
                     .resizable(false)
@@ -274,11 +285,8 @@ impl PresetBrowser {
                         self.section(ui, false, profiles, 0..builtin, &mut actions);
                         self.section(ui, true, profiles, builtin..profiles.len(), &mut actions);
                     });
-            });
-        if actions.iter().any(|a| matches!(a, BrowserAction::Apply(_))) {
-            open = false;
-        }
-        self.open = open;
+            },
+        );
         actions
     }
 
@@ -611,7 +619,7 @@ mod tests {
             ..Default::default()
         };
         let mut actions = Vec::new();
-        let mut out = ctx.run_ui(input, |ui| actions = b.show(ui.ctx(), profiles, 2));
+        let mut out = ctx.run_ui(input, |ui| actions = b.panel(ui, profiles, 2));
         out.textures_delta.clear();
         actions
     }
@@ -669,7 +677,8 @@ mod tests {
             press(first, PointerButton::Primary),
         );
         assert_eq!(second, vec![BrowserAction::Apply(0)]);
-        assert!(!b.open);
+        // The browser stays next to its window, so presets can be tried one after the other.
+        assert!(b.open);
     }
 
     #[test]
@@ -714,23 +723,56 @@ mod tests {
     }
 
     #[test]
-    fn window_keeps_its_size() {
+    fn panel_has_a_fixed_size() {
         let ctx = egui::Context::default();
         let profiles = ExportProfile::builtin();
         let mut b = PresetBrowser::default();
         b.open_at(None);
-        let height = |ctx: &egui::Context| {
-            ctx.memory(|m| m.area_rect(window_id()))
-                .expect("window")
-                .height()
-        };
-        for _ in 0..3 {
-            run(&ctx, &mut b, &profiles, vec![]);
-        }
-        let first = height(&ctx);
+        let mut sizes = Vec::new();
         for _ in 0..30 {
-            run(&ctx, &mut b, &profiles, vec![]);
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 900.0))),
+                time: Some(ctx.input(|i| i.time) + 0.05),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let before = ui.min_rect();
+                b.panel(ui, &profiles, 2);
+                sizes.push(ui.min_rect().union(before).size());
+            });
+            out.textures_delta.clear();
         }
-        assert_eq!(height(&ctx), first);
+        assert!(sizes.iter().all(|s| *s == sizes[0]), "{sizes:?}");
+        assert!(sizes[0].x >= PANEL.x && sizes[0].y >= PANEL.y);
+        assert!(
+            sizes[0].y < PANEL.y + 40.0,
+            "the list does not grow the window"
+        );
+    }
+
+    #[test]
+    fn the_toggle_expands_and_collapses() {
+        let ctx = egui::Context::default();
+        let mut b = PresetBrowser::default();
+        let mut button = Rect::NOTHING;
+        let mut frame = |b: &mut PresetBrowser, events: Vec<Event>| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 900.0))),
+                events,
+                time: Some(ctx.input(|i| i.time) + 0.05),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| button = b.toggle(ui, Some(3)));
+            out.textures_delta.clear();
+            button
+        };
+        let at = frame(&mut b, vec![]).center();
+        assert!(!b.open);
+        frame(&mut b, press(at, PointerButton::Primary));
+        assert!(b.open);
+        assert_eq!(b.selected, Some(3));
+        let at = frame(&mut b, vec![]).center();
+        frame(&mut b, press(at, PointerButton::Primary));
+        assert!(!b.open);
     }
 }

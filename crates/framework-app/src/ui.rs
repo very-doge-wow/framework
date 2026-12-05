@@ -93,7 +93,10 @@ pub struct FrameworkApp {
     project_revision: u64,
     export_job: Option<ExportJob>,
     pub export_window: bool,
+    /// Presets next to the Export window.
     pub preset_browser: crate::presets::PresetBrowser,
+    /// The same browser next to the Project settings window.
+    pub format_browser: crate::presets::PresetBrowser,
     /// An inspector edit is in progress (one undo step until the control is released).
     inspector_gesture: bool,
     /// The ongoing inspector gesture changes a generator.
@@ -155,6 +158,8 @@ pub struct FrameworkApp {
     pub project_settings_window: bool,
     /// The "Project settings…" button of the export dialog, for tests.
     export_picture_button: Option<Rect>,
+    /// The "Presets" button of the export dialog, for tests.
+    export_buttons: [Option<Rect>; 1],
     /// Controls of the project settings window, for tests.
     settings_controls: Vec<Rect>,
     /// The "Choose a format preset" and "Swap" buttons of that window, for tests.
@@ -182,6 +187,7 @@ impl FrameworkApp {
             export_job: None,
             export_window: false,
             preset_browser: Default::default(),
+            format_browser: Default::default(),
             inspector_gesture: false,
             generator_gesture: false,
             inspector_controls: Vec::new(),
@@ -219,6 +225,7 @@ impl FrameworkApp {
             preview_size: (0, 0),
             project_settings_window: false,
             export_picture_button: None,
+            export_buttons: [None],
             settings_controls: Vec::new(),
             settings_buttons: [None; 2],
             settings_entries: Vec::new(),
@@ -380,7 +387,6 @@ impl FrameworkApp {
         self.preview_panel(ui);
         self.project_settings_dialog(&ctx);
         self.export_dialog(&ctx);
-        self.preset_dialog(&ctx);
         self.unsaved_dialog(&ctx);
         self.handle_shortcuts(&ctx);
         let actions = std::mem::take(&mut self.actions);
@@ -2609,26 +2615,29 @@ impl FrameworkApp {
         }
     }
 
-    fn preset_dialog(&mut self, ctx: &egui::Context) {
-        if !self.preset_browser.open {
-            return;
-        }
-        let builtin = self.state.builtin_presets();
-        for action in self.preset_browser.show(ctx, &self.state.profiles, builtin) {
-            self.preset_action(action);
-        }
+    /// A choice in the browser of the Export window.
+    pub fn preset_action(&mut self, action: crate::presets::BrowserAction) {
+        self.browser_action(action, false);
     }
 
-    pub fn preset_action(&mut self, action: crate::presets::BrowserAction) {
+    /// A choice in a preset browser: `format` for the one of the Project settings.
+    fn browser_action(&mut self, action: crate::presets::BrowserAction, format: bool) {
         use crate::presets::BrowserAction;
         match action {
             BrowserAction::Apply(i) => self.state.choose_profile(i),
             BrowserAction::Save(name) => {
-                self.preset_browser.selected = self.state.save_preset(&name);
+                let selected = self.state.save_preset(&name);
+                let browser = if format {
+                    &mut self.format_browser
+                } else {
+                    &mut self.preset_browser
+                };
+                browser.selected = selected;
             }
             BrowserAction::Delete(i) => {
                 if self.state.delete_preset(i) {
                     self.preset_browser.deleted(i);
+                    self.format_browser.deleted(i);
                 }
             }
         }
@@ -2646,13 +2655,17 @@ impl FrameworkApp {
         self.settings_controls.clear();
         self.settings_entries.clear();
         let (controls, entries) = (&mut self.settings_controls, &mut self.settings_entries);
-        let (browser, buttons) = (&mut self.preset_browser, &mut self.settings_buttons);
+        let (browser, buttons) = (&mut self.format_browser, &mut self.settings_buttons);
         let selected = self.state.export_profile;
+        let (profiles, builtin) = (&self.state.profiles, self.state.builtin_presets());
+        let mut browsed = Vec::new();
         egui::Window::new("Project settings")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
                 ui.label(egui::RichText::new("Target").strong());
                 ui.horizontal(|ui| {
                     picture_frame(ui, &settings);
@@ -2663,13 +2676,7 @@ impl FrameworkApp {
                             settings.height,
                             settings.aspect_label()
                         ));
-                        let r = ui
-                            .button("Choose a format preset…")
-                            .on_hover_text("The presets of the export, which also set the project's picture format");
-                        buttons[0] = Some(r.rect);
-                        if r.clicked() {
-                            browser.open_as("Format presets", selected);
-                        }
+                        buttons[0] = Some(browser.toggle(ui, selected));
                     });
                 });
                 ui.add_space(4.0);
@@ -2800,7 +2807,16 @@ impl FrameworkApp {
                     .small()
                     .color(theme::TEXT_DIM),
                 );
+                    });
+                    if browser.open {
+                        ui.separator();
+                        browsed = browser.panel(ui, profiles, builtin);
+                    }
+                });
             });
+        for action in browsed {
+            self.browser_action(action, true);
+        }
         if settings != self.state.project.settings {
             self.state.change_settings(|s| *s = settings);
         }
@@ -2809,61 +2825,75 @@ impl FrameworkApp {
 
     fn export_dialog(&mut self, ctx: &egui::Context) {
         let mut open = self.export_window;
+        let mut browsed = Vec::new();
         egui::Window::new("Export")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Preset");
-                    ui.label(egui::RichText::new(&self.state.selected_profile().name).strong());
-                    if ui.button("Choose or save presets…").clicked() {
-                        self.preset_browser.open_at(self.state.export_profile);
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Preset");
+                            ui.label(
+                                egui::RichText::new(&self.state.selected_profile().name).strong(),
+                            );
+                            self.export_buttons[0] =
+                                Some(self.preset_browser.toggle(ui, self.state.export_profile));
+                        });
+                        let (clicked, button) = export_settings_editor(
+                            ui,
+                            &mut self.state.export_settings.video,
+                            &self.state.project.settings,
+                        );
+                        self.export_picture_button = Some(button);
+                        if clicked {
+                            self.project_settings_window = true;
+                        }
+                        self.state.sync_custom_profile();
+                        ui.label(egui::RichText::new("H.264 / AAC · MP4").color(theme::TEXT_DIM));
+                        ui.horizontal(|ui| {
+                            ui.text_edit_singleline(&mut self.state.export_path);
+                            if ui.button("Browse…").clicked() {
+                                self.actions.push(UiAction::ChooseExportPath);
+                            }
+                        });
+                        match self.export_job.as_ref().map(ExportJob::state) {
+                            Some(ExportState::Running(p)) => {
+                                ui.add(egui::ProgressBar::new(p.fraction()).show_percentage());
+                                if ui.button("Cancel").clicked() {
+                                    self.actions.push(UiAction::CancelExport);
+                                }
+                            }
+                            other => {
+                                match other {
+                                    Some(ExportState::Done(path)) => {
+                                        ui.label(format!("Exported {}", path.display()));
+                                    }
+                                    Some(ExportState::Failed(e)) => {
+                                        ui.colored_label(theme::PLAYHEAD, e);
+                                    }
+                                    _ => {}
+                                }
+                                if ui
+                                    .add(egui::Button::new("Export").fill(theme::ACCENT))
+                                    .clicked()
+                                {
+                                    self.actions.push(UiAction::StartExport);
+                                }
+                            }
+                        }
+                    });
+                    if self.preset_browser.open {
+                        ui.separator();
+                        let builtin = self.state.builtin_presets();
+                        browsed = self.preset_browser.panel(ui, &self.state.profiles, builtin);
                     }
                 });
-                let (clicked, button) = export_settings_editor(
-                    ui,
-                    &mut self.state.export_settings.video,
-                    &self.state.project.settings,
-                );
-                self.export_picture_button = Some(button);
-                if clicked {
-                    self.project_settings_window = true;
-                }
-                self.state.sync_custom_profile();
-                ui.label(egui::RichText::new("H.264 / AAC · MP4").color(theme::TEXT_DIM));
-                ui.horizontal(|ui| {
-                    ui.text_edit_singleline(&mut self.state.export_path);
-                    if ui.button("Browse…").clicked() {
-                        self.actions.push(UiAction::ChooseExportPath);
-                    }
-                });
-                match self.export_job.as_ref().map(ExportJob::state) {
-                    Some(ExportState::Running(p)) => {
-                        ui.add(egui::ProgressBar::new(p.fraction()).show_percentage());
-                        if ui.button("Cancel").clicked() {
-                            self.actions.push(UiAction::CancelExport);
-                        }
-                    }
-                    other => {
-                        match other {
-                            Some(ExportState::Done(path)) => {
-                                ui.label(format!("Exported {}", path.display()));
-                            }
-                            Some(ExportState::Failed(e)) => {
-                                ui.colored_label(theme::PLAYHEAD, e);
-                            }
-                            _ => {}
-                        }
-                        if ui
-                            .add(egui::Button::new("Export").fill(theme::ACCENT))
-                            .clicked()
-                        {
-                            self.actions.push(UiAction::StartExport);
-                        }
-                    }
-                }
             });
+        for action in browsed {
+            self.browser_action(action, false);
+        }
         self.export_window = open;
     }
 }
@@ -3991,34 +4021,67 @@ mod tests {
         assert_eq!((s.width, s.height), (600, 1000));
         app.state.change_settings(|s| s.set_aspect(16, 9));
 
-        // The preset browser opens with its own title and applies a preset to
-        // the project, which keeps its preview settings.
+        // The browser expands to the right of the window and applies a preset
+        // to the project, which keeps its preview settings.
         app.state.change_settings(|s| s.preview.max_fps = Some(15));
-        assert!(!app.preset_browser.open);
+        assert!(!app.format_browser.open);
         frame(&mut app, &ctx, click(browse.center()));
-        assert!(app.preset_browser.open);
-        assert_eq!(app.preset_browser.title, "Format presets");
-        frame(&mut app, &ctx, vec![]);
+        assert!(app.format_browser.open);
+        for _ in 0..6 {
+            frame(&mut app, &ctx, vec![]);
+        }
         let vertical = app
             .state
             .profiles
             .iter()
             .position(|p| p.id == "vertical-720p30")
             .unwrap();
-        let tile = app.preset_browser.tile_rect(vertical).expect("tile shown");
+        app.format_browser.filter.orientation = Some(crate::presets::Orientation::Portrait);
+        app.format_browser.filter.query = "720".into();
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let tile = app.format_browser.tile_rect(vertical).expect("tile shown");
+        assert!(tile.left() > browse.right(), "the browser is to the right");
         frame(&mut app, &ctx, click(tile.center()));
-        assert_eq!(app.preset_browser.selected, Some(vertical));
-        app.preset_action(crate::presets::BrowserAction::Apply(vertical));
+        assert_eq!(app.format_browser.selected, Some(vertical));
+        // Applying keeps the browser open for the next try.
+        app.browser_action(crate::presets::BrowserAction::Apply(vertical), true);
         let s = &app.state.project.settings;
         assert_eq!((s.width, s.height), (720, 1280));
         assert_eq!(s.preview.max_fps, Some(15));
-        // The export dialog opens the same window with its own title.
-        app.preset_browser.open = false;
+        assert!(app.format_browser.open);
+        assert!(!app.preset_browser.open, "the export has its own browser");
+        // Collapsing it again.
+        let browse = app.settings_buttons[0].unwrap();
+        frame(&mut app, &ctx, click(browse.center()));
+        assert!(!app.format_browser.open);
+    }
+
+    #[test]
+    fn the_export_window_expands_the_same_browser() {
+        let (ctx, mut app) = app_with_project();
         app.export_window = true;
         frame(&mut app, &ctx, vec![]);
         frame(&mut app, &ctx, vec![]);
-        app.preset_browser.open_at(None);
-        assert_eq!(app.preset_browser.title, "Export presets");
+        let button = app.export_buttons[0].expect("button drawn");
+        assert!(!app.preset_browser.open && !app.format_browser.open);
+        frame(&mut app, &ctx, click(button.center()));
+        assert!(app.preset_browser.open);
+        assert!(!app.format_browser.open);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        let tile = app.preset_browser.tile_rect(0).expect("tile shown");
+        assert!(tile.left() > button.right());
+        // A preset saved in either browser is listed in both, and deleting it
+        // keeps both highlights on the right preset.
+        let builtin = app.state.builtin_presets();
+        app.browser_action(crate::presets::BrowserAction::Save("Mine".into()), true);
+        assert_eq!(app.format_browser.selected, Some(builtin));
+        app.preset_browser.selected = Some(builtin + 1);
+        app.browser_action(crate::presets::BrowserAction::Delete(builtin), false);
+        assert_eq!(app.format_browser.selected, None);
+        assert_eq!(app.preset_browser.selected, Some(builtin));
     }
 
     #[test]
