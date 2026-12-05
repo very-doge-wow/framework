@@ -74,7 +74,10 @@ framework-app    egui/eframe desktop editor (wgpu renderer)
   (dissolve, wipes, zoom) or moved (push, slide) before blending onto the
   frame. Audio crossfades with equal-power gains in the mixer. The default
   transition (type and length of new ones) is a user setting kept in
-  `EditorState`, saved with the export presets, not in the project.
+  `EditorState`, saved with the export presets, not in the project. A clip
+  dragged onto the edge of its neighbour is pushed back to touch it and gets
+  the default transition with the length of the overlap
+  (`Project::move_clips_blending`).
 - `export` – renders a project: each composited frame is converted to YUV and
   encoded with libx264; audio
   from all unmuted tracks is mixed and encoded with FFmpeg's AAC encoder into

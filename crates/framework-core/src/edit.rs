@@ -2,7 +2,7 @@
 //! leaves the project unchanged.
 use crate::{
     Clip, ClipId, Generator, GroupId, MediaId, MediaKind, Project, ProjectError, Time, Track,
-    TrackId, TrackKind,
+    TrackId, TrackKind, Transition,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -358,6 +358,62 @@ impl Project {
             }
         }
         Ok(())
+    }
+
+    /// Moves clips in time like [`Self::move_clips`] on their own lanes, but a
+    /// clip that lands partly on a neighbour of its lane is not refused: it is
+    /// pushed back to touch the neighbour, and `transition` is added at that
+    /// cut with the length of the overlap. Grouped clips (a video and its
+    /// audio) may each overlap a neighbour if the overlap is the same. A clip
+    /// that would cover a neighbour or lie on two, or overlaps that differ,
+    /// fail like [`Self::move_clips`].
+    pub fn move_clips_blending(
+        &mut self,
+        ids: &[ClipId],
+        delta: Time,
+        transition: Transition,
+    ) -> Result<(), ProjectError> {
+        let all = self.with_groups(ids);
+        // For each overlapping clip: how far it is pushed (negative: back to
+        // before the neighbour) and which clip of the pair comes second.
+        let mut pushes = Vec::new();
+        for id in &all {
+            let (t, c) = self.locate(*id).ok_or(ProjectError::UnknownClip(*id))?;
+            let clip = &self.tracks[t].clips[c];
+            let (start, end) = (clip.start + delta, clip.end() + delta);
+            let mut hit = self.tracks[t]
+                .clips
+                .iter()
+                .filter(|o| !all.contains(&o.id) && o.overlaps(start, end));
+            let Some(other) = hit.next() else {
+                continue;
+            };
+            if hit.next().is_some() {
+                return Err(ProjectError::Overlap);
+            }
+            pushes.push(if other.start < start && end > other.end() {
+                (other.end() - start, *id)
+            } else if start < other.start && end < other.end() {
+                (other.start - end, other.id)
+            } else {
+                return Err(ProjectError::Overlap);
+            });
+        }
+        let Some(&(shift, _)) = pushes.first() else {
+            return self.move_clips(ids, delta, 0);
+        };
+        if pushes.iter().any(|(s, _)| *s != shift) {
+            return Err(ProjectError::Overlap);
+        }
+        let backup = self.tracks.clone();
+        self.move_clips(ids, delta + shift, 0)?;
+        let incoming: Vec<ClipId> = pushes.iter().map(|(_, id)| *id).collect();
+        let transition = Transition {
+            duration: Time::from_flicks(shift.flicks().abs()),
+            ..transition
+        };
+        self.set_transitions(&incoming, Some(transition))
+            .inspect_err(|_| self.tracks = backup)
     }
 
     /// Deletes clips and everything grouped with them. With `ripple`, later
@@ -801,6 +857,97 @@ mod tests {
         assert_eq!(p.locate(b).unwrap().0, 0);
         assert_eq!(p.ungroup_clips(&[a]), 2);
         assert!(p.group_clips(&[a]).is_err());
+    }
+
+    #[test]
+    fn dragging_onto_a_neighbour_adds_a_transition_of_the_overlap() {
+        use crate::TransitionKind;
+        let dissolve = Transition::new(TransitionKind::Dissolve);
+        // Lane 1: a covers [0, 4) s, b covers [6, 8) s.
+        let (before, a, b) = project();
+        // b dragged back to [3.5, 5.5) lands on the end of a: it is pushed
+        // forward to touch a, with a transition as long as the overlap.
+        let mut p = before.clone();
+        p.move_clips_blending(&[b], s(-2.5), dissolve).unwrap();
+        assert_eq!(p.clip(b).unwrap().start, s(4.0));
+        let t = p.clip(b).unwrap().transition_in.unwrap();
+        assert_eq!((t.kind, t.duration), (TransitionKind::Dissolve, s(0.5)));
+        assert_eq!(p.tracks[0].cuts().count(), 1);
+        // a dragged forward to [2.5, 6.5) lands on the start of b: it is pushed
+        // back, and b is the clip that carries the transition.
+        let mut q = before.clone();
+        q.move_clips_blending(&[a], s(2.5), dissolve).unwrap();
+        assert_eq!(q.clip(a).unwrap().end(), s(6.0));
+        assert_eq!(q.clip(b).unwrap().transition_in.unwrap().duration, s(0.5));
+        assert!(q.clip(a).unwrap().transition_in.is_none());
+        // A move that touches nothing is a plain move, with no transition.
+        let mut r = before.clone();
+        r.move_clips_blending(&[b], s(1.0), dissolve).unwrap();
+        assert_eq!(r.clip(b).unwrap().start, s(7.0));
+        assert!(r.clip(b).unwrap().transition_in.is_none());
+        // The transition's own parameters are those that were passed.
+        let wipe = Transition::new(TransitionKind::Zoom);
+        let mut w = before.clone();
+        w.move_clips_blending(&[b], s(-2.5), wipe).unwrap();
+        assert_eq!(w.clip(b).unwrap().transition_in.unwrap().kind, wipe.kind);
+        // Only an edge can be overlapped: a clip inside another, or one that
+        // covers another, is refused without changes.
+        let mut c = before.clone();
+        for (id, delta) in [(b, s(-5.5)), (a, s(5.5)), (a, s(-1.0)), (b, s(-7.0))] {
+            assert!(c.move_clips_blending(&[id], delta, dissolve).is_err());
+            assert_eq!(c, before);
+        }
+        // A clip that would land on two neighbours fails as a whole.
+        let v1 = c.tracks[0].id;
+        let image = c.clip(b).unwrap().media.unwrap();
+        c.add_clip(v1, Clip::new(image, s(4.5), s(0.0), s(1.0)))
+            .unwrap();
+        let busy = c.clone();
+        assert!(c.move_clips_blending(&[a], s(2.2), dissolve).is_err());
+        assert_eq!(c, busy);
+        // So does one whose push would run into a third clip: b dragged to
+        // [3.5, 5.5) is pushed to [4, 6), where `third` is.
+        let (mut d, _, b) = project();
+        let v1 = d.tracks[0].id;
+        let image = d.clip(b).unwrap().media.unwrap();
+        d.add_clip(v1, Clip::new(image, s(5.5), s(0.0), s(0.5)))
+            .unwrap();
+        let before_push = d.clone();
+        assert!(d.move_clips_blending(&[b], s(-2.5), dissolve).is_err());
+        assert_eq!(d, before_push);
+    }
+
+    #[test]
+    fn grouped_clips_blend_together_only_by_the_same_overlap() {
+        use crate::TransitionKind;
+        let dissolve = Transition::new(TransitionKind::Dissolve);
+        let (mut p, a, b) = project();
+        let media = p.clip(a).unwrap().media.unwrap();
+        // Lane 2 has x [0, 3) s and y [5, 6) s, grouped with b on lane 1.
+        let v2 = p.insert_track(TrackKind::Video, 1);
+        let x = p
+            .add_clip(v2, Clip::new(media, s(0.0), s(0.0), s(3.0)))
+            .unwrap();
+        let y = p
+            .add_clip(v2, Clip::new(media, s(5.0), s(0.0), s(1.0)))
+            .unwrap();
+        p.group_clips(&[b, y]).unwrap();
+        let before = p.clone();
+        // Dragged back 2.5 s, b overlaps a by 0.5 s and y overlaps x by 0.5 s.
+        p.move_clips_blending(&[b], s(-2.5), dissolve).unwrap();
+        for id in [b, y] {
+            let t = p.clip(id).unwrap().transition_in.unwrap();
+            assert_eq!(t.duration, s(0.5));
+        }
+        assert_eq!(p.clip(b).unwrap().start, s(4.0));
+        assert_eq!(p.clip(y).unwrap().start, s(3.0));
+        assert_eq!(p.clip(x).unwrap().end(), s(3.0));
+        // Overlaps that differ cannot be honoured together.
+        let mut q = before.clone();
+        q.tracks[1].clips[0].duration = s(3.25);
+        let unequal = q.clone();
+        assert!(q.move_clips_blending(&[b], s(-2.5), dissolve).is_err());
+        assert_eq!(q, unequal);
     }
 
     #[test]
