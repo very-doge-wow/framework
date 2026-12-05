@@ -99,6 +99,8 @@ pub struct FrameworkApp {
     inspector_controls: Vec<Rect>,
     /// Type picker and length of the default transition, for tests.
     default_transition_controls: Vec<Rect>,
+    /// The entries of the open type picker, for tests.
+    default_transition_entries: Vec<Rect>,
     /// Clips drawn in the latest preview frame, for the canvas handles.
     preview_layers: Vec<framework_media::LayerBox>,
     /// Where the preview frame was drawn on screen, and the area around it.
@@ -171,6 +173,7 @@ impl FrameworkApp {
             generator_gesture: false,
             inspector_controls: Vec::new(),
             default_transition_controls: Vec::new(),
+            default_transition_entries: Vec::new(),
             preview_layers: Vec::new(),
             preview_view: None,
             canvas_drag: None,
@@ -984,14 +987,19 @@ impl FrameworkApp {
     fn default_transition_row(&mut self, ui: &mut egui::Ui) {
         let mut next = self.state.default_transition;
         self.default_transition_controls.clear();
-        let controls = &mut self.default_transition_controls;
+        self.default_transition_entries.clear();
+        let (controls, entries) = (
+            &mut self.default_transition_controls,
+            &mut self.default_transition_entries,
+        );
         ui.horizontal_wrapped(|ui| {
             ui.label("Default");
             let picker = egui::ComboBox::from_id_salt("default-transition")
                 .selected_text(next.kind.label())
                 .show_ui(ui, |ui| {
                     for kind in BROWSER_TRANSITIONS {
-                        ui.selectable_value(&mut next.kind, kind, kind.label());
+                        let r = ui.selectable_value(&mut next.kind, kind, kind.label());
+                        entries.push(r.rect);
                     }
                 });
             controls.push(picker.response.rect);
@@ -4332,6 +4340,16 @@ mod tests {
         frame(&mut app, &ctx, click(rows[0].center()));
         frame(&mut app, &ctx, vec![]);
         assert!(egui::Popup::is_any_open(&ctx));
+        // Picking an entry makes it the default and closes the list.
+        assert_eq!(
+            app.default_transition_entries.len(),
+            BROWSER_TRANSITIONS.len()
+        );
+        let entry = app.default_transition_entries[2];
+        frame(&mut app, &ctx, click(entry.center()));
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.state.default_transition.kind, BROWSER_TRANSITIONS[2]);
+        assert!(!egui::Popup::is_any_open(&ctx), "picking closes the list");
         assert!(!app.state.dirty, "a setting is not a project edit");
     }
 
