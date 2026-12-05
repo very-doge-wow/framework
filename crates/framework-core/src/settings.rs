@@ -177,6 +177,11 @@ impl ProjectSettings {
         }
     }
 
+    /// Turns the picture on its side: width and height trade places.
+    pub fn swap_orientation(&mut self) {
+        std::mem::swap(&mut self.width, &mut self.height);
+    }
+
     /// Size of the preview picture in pixels (even, at least 2 × 2), the
     /// target resolution scaled down.
     pub fn preview_size(&self) -> (u32, u32) {
@@ -246,6 +251,20 @@ mod tests {
         s.set_short_side(16);
         s.set_aspect(1, 1000);
         assert_eq!((s.width, s.height), (16, MAX_DIMENSION));
+    }
+
+    #[test]
+    fn swapping_turns_the_picture_on_its_side() {
+        let mut s = ProjectSettings::default();
+        s.swap_orientation();
+        assert_eq!((s.width, s.height), (1080, 1920));
+        assert_eq!(s.aspect(), (9, 16));
+        s.width = 1000;
+        s.swap_orientation();
+        assert_eq!((s.width, s.height), (1920, 1000));
+        s.swap_orientation();
+        s.swap_orientation();
+        assert_eq!((s.width, s.height), (1920, 1000));
     }
 
     #[test]

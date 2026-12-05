@@ -5,7 +5,9 @@ mod generators;
 use crate::state::{EditorState, MAX_ZOOM, MIN_ZOOM};
 use crate::theme;
 use crate::worker::{ExportJob, ExportState, PreviewWorker};
-use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, Vec2};
+use egui::{
+    Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, Vec2, vec2,
+};
 use framework_core::{
     ASPECT_RATIOS, ClipId, Generator, GeneratorType, MediaKind, PROJECT_EXTENSION, PreviewScale,
     PreviewSettings, SHORT_SIDES, SaveMode, Time, TrackId, TrackKind, Transition,
@@ -155,6 +157,8 @@ pub struct FrameworkApp {
     export_picture_button: Option<Rect>,
     /// Controls of the project settings window, for tests.
     settings_controls: Vec<Rect>,
+    /// The "Choose a format preset" and "Swap" buttons of that window, for tests.
+    settings_buttons: [Option<Rect>; 2],
     /// The entries of the open picker, for tests.
     settings_entries: Vec<Rect>,
     wake: egui::Context,
@@ -216,6 +220,7 @@ impl FrameworkApp {
             project_settings_window: false,
             export_picture_button: None,
             settings_controls: Vec::new(),
+            settings_buttons: [None; 2],
             settings_entries: Vec::new(),
             wake: ctx.clone(),
             #[cfg(target_os = "macos")]
@@ -2641,12 +2646,33 @@ impl FrameworkApp {
         self.settings_controls.clear();
         self.settings_entries.clear();
         let (controls, entries) = (&mut self.settings_controls, &mut self.settings_entries);
+        let (browser, buttons) = (&mut self.preset_browser, &mut self.settings_buttons);
+        let selected = self.state.export_profile;
         egui::Window::new("Project settings")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
                 ui.label(egui::RichText::new("Target").strong());
+                ui.horizontal(|ui| {
+                    picture_frame(ui, &settings);
+                    ui.vertical(|ui| {
+                        ui.label(format!(
+                            "{} × {} px · {}",
+                            settings.width,
+                            settings.height,
+                            settings.aspect_label()
+                        ));
+                        let r = ui
+                            .button("Choose a format preset…")
+                            .on_hover_text("The presets of the export, which also set the project's picture format");
+                        buttons[0] = Some(r.rect);
+                        if r.clicked() {
+                            browser.open_as("Format presets", selected);
+                        }
+                    });
+                });
+                ui.add_space(4.0);
                 egui::Grid::new("project-target")
                     .num_columns(2)
                     .spacing([12.0, 6.0])
@@ -2688,19 +2714,29 @@ impl FrameworkApp {
                                     }
                                 });
                             controls.push(combo.response.rect);
-                            for (value, label) in [
-                                (&mut settings.width, "width"),
-                                (&mut settings.height, "height"),
-                            ] {
-                                let r = ui.add(
-                                    egui::DragValue::new(value)
-                                        .range(MIN_DIMENSION..=MAX_DIMENSION)
-                                        .speed(2.0)
-                                        .suffix(" px"),
-                                );
-                                controls.push(r.rect);
-                                r.on_hover_text(label);
+                            let width = ui.add(
+                                egui::DragValue::new(&mut settings.width)
+                                    .range(MIN_DIMENSION..=MAX_DIMENSION)
+                                    .speed(2.0)
+                                    .suffix(" px"),
+                            );
+                            controls.push(width.rect);
+                            width.on_hover_text("width");
+                            let swap = ui
+                                .button("Swap")
+                                .on_hover_text("Swap width and height: landscape becomes portrait");
+                            buttons[1] = Some(swap.rect);
+                            if swap.clicked() {
+                                settings.swap_orientation();
                             }
+                            let height = ui.add(
+                                egui::DragValue::new(&mut settings.height)
+                                    .range(MIN_DIMENSION..=MAX_DIMENSION)
+                                    .speed(2.0)
+                                    .suffix(" px"),
+                            );
+                            controls.push(height.rect);
+                            height.on_hover_text("height");
                         });
                         ui.end_row();
                         ui.label("Frame rate");
@@ -2874,6 +2910,26 @@ fn export_settings_editor(
             ui.end_row();
         });
     button
+}
+
+/// The picture format drawn to scale, so its shape is visible at a glance.
+fn picture_frame(ui: &mut egui::Ui, settings: &framework_core::ProjectSettings) {
+    let area = vec2(72.0, 56.0);
+    let (rect, _) = ui.allocate_exact_size(area, Sense::hover());
+    let ratio = settings.width.max(1) as f32 / settings.height.max(1) as f32;
+    let size = if ratio > area.x / area.y {
+        vec2(area.x, area.x / ratio)
+    } else {
+        vec2(area.y * ratio, area.y)
+    };
+    let frame = Rect::from_center_size(rect.center(), size);
+    ui.painter().rect_filled(frame, 3.0, theme::BG);
+    ui.painter().rect_stroke(
+        frame,
+        3.0,
+        Stroke::new(1.0, theme::TEXT_DIM),
+        StrokeKind::Inside,
+    );
 }
 
 /// The size that is exported: even dimensions, as H.264 with 4:2:0 chroma requires.
@@ -3905,6 +3961,64 @@ mod tests {
         app.project_settings_window = false;
         frame(&mut app, &ctx, vec![]);
         assert_eq!(app.state.project.settings, s);
+    }
+
+    #[test]
+    fn the_format_browser_and_swap_button_set_the_picture() {
+        let (ctx, mut app) = app_with_project();
+        app.menu_action(crate::menu::MenuAction::ProjectSettings);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        let [Some(browse), Some(swap)] = app.settings_buttons else {
+            panic!("buttons drawn");
+        };
+        // Swapping turns 16:9 into 9:16 and the export follows.
+        frame(&mut app, &ctx, click(swap.center()));
+        let s = &app.state.project.settings;
+        assert_eq!((s.width, s.height), (1080, 1920));
+        assert_eq!(app.state.selected_profile().id, "vertical-1080p30");
+        assert!(app.state.dirty);
+        let at = app.settings_buttons[1].unwrap().center();
+        frame(&mut app, &ctx, click(at));
+        assert_eq!(app.state.project.settings.aspect(), (16, 9));
+        // A custom size can be swapped, too.
+        app.state
+            .change_settings(|s| (s.width, s.height) = (1000, 600));
+        frame(&mut app, &ctx, vec![]);
+        let at = app.settings_buttons[1].unwrap().center();
+        frame(&mut app, &ctx, click(at));
+        let s = &app.state.project.settings;
+        assert_eq!((s.width, s.height), (600, 1000));
+        app.state.change_settings(|s| s.set_aspect(16, 9));
+
+        // The preset browser opens with its own title and applies a preset to
+        // the project, which keeps its preview settings.
+        app.state.change_settings(|s| s.preview.max_fps = Some(15));
+        assert!(!app.preset_browser.open);
+        frame(&mut app, &ctx, click(browse.center()));
+        assert!(app.preset_browser.open);
+        assert_eq!(app.preset_browser.title, "Format presets");
+        frame(&mut app, &ctx, vec![]);
+        let vertical = app
+            .state
+            .profiles
+            .iter()
+            .position(|p| p.id == "vertical-720p30")
+            .unwrap();
+        let tile = app.preset_browser.tile_rect(vertical).expect("tile shown");
+        frame(&mut app, &ctx, click(tile.center()));
+        assert_eq!(app.preset_browser.selected, Some(vertical));
+        app.preset_action(crate::presets::BrowserAction::Apply(vertical));
+        let s = &app.state.project.settings;
+        assert_eq!((s.width, s.height), (720, 1280));
+        assert_eq!(s.preview.max_fps, Some(15));
+        // The export dialog opens the same window with its own title.
+        app.preset_browser.open = false;
+        app.export_window = true;
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        app.preset_browser.open_at(None);
+        assert_eq!(app.preset_browser.title, "Export presets");
     }
 
     #[test]

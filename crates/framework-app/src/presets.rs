@@ -198,6 +198,8 @@ fn window_id() -> egui::Id {
 #[derive(Debug, Default)]
 pub struct PresetBrowser {
     pub open: bool,
+    /// Window title: what the chosen preset is for.
+    pub title: &'static str,
     pub filter: PresetFilter,
     /// Index into the profile list of the highlighted tile.
     pub selected: Option<usize>,
@@ -212,7 +214,14 @@ pub struct PresetBrowser {
 
 impl PresetBrowser {
     pub fn open_at(&mut self, selected: Option<usize>) {
+        self.open_as("Export presets", selected);
+    }
+
+    /// Opens the window with another title; the presets are the same, a
+    /// preset sets the picture format of the project and so of the export.
+    pub fn open_as(&mut self, title: &'static str, selected: Option<usize>) {
         self.open = true;
+        self.title = title;
         self.selected = selected;
     }
 
@@ -242,7 +251,7 @@ impl PresetBrowser {
         let mut actions = Vec::new();
         let mut open = self.open;
         self.tiles.clear();
-        egui::Window::new("Export presets")
+        egui::Window::new(self.title)
             .id(window_id())
             .open(&mut open)
             .collapsible(false)

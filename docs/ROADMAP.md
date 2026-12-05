@@ -122,7 +122,11 @@ publishes a tagged release.
       has the aspect ratio of the target instead of always 16:9, and the
       export, in the app and on the command line, uses the project's picture
       format, so what the preview shows is what is rendered. Choosing an
-      export preset sets the project's picture. — [#56](https://github.com/very-doge-wow/framework/issues/56)
+      export preset sets the project's picture. The settings window shows
+      the picture to scale, has the same preset browser as the export
+      (search, orientation, resolution and frame-rate filters) and a Swap
+      button for width and height, next to all the individual settings.
+      — [#56](https://github.com/very-doge-wow/framework/issues/56)
 - [x] `.fwk` project file: Save (references) and Collect and save (embedded
       media). — [#22](https://github.com/very-doge-wow/framework/issues/22)
 - [ ] Open `.fwk` projects by double-click: OS file association on macOS,
