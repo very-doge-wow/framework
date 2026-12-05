@@ -4871,6 +4871,53 @@ mod tests {
     }
 
     #[test]
+    fn an_overlap_is_a_transition_whose_length_follows_the_clips() {
+        use framework_core::TransitionKind;
+        let (ctx, mut app) = app_with_project();
+        app.snapping = false;
+        frame(&mut app, &ctx, vec![]);
+        let id = image_clip(&app);
+        let previous = app.state.project.tracks[0].clips[0].id;
+        let r = rect_of(&app, id);
+        // 40 px at 80 px per second: 0.5 s onto the previous clip.
+        drag(&mut app, &ctx, r.center(), r.center() - vec2(40.0, 0.0));
+        let length = |app: &FrameworkApp| {
+            let cut = app.state.project.tracks[0].cuts().next().unwrap();
+            cut.end - cut.start
+        };
+        let overlap = length(&app);
+        assert!((overlap.as_seconds() - 0.5).abs() < 0.05, "{overlap:?}");
+        // The overlap is listed as a transition and can be selected.
+        frame(&mut app, &ctx, vec![]);
+        let r = rect_of(&app, id);
+        let strip = egui::pos2(r.left() + 4.0, r.bottom() - 4.0);
+        frame(&mut app, &ctx, click(strip));
+        assert_eq!(app.state.selected_transition, Some(id));
+        frame(&mut app, &ctx, vec![]);
+        assert!(!app.inspector_controls.is_empty());
+        // Its type can be changed; its length stays that of the overlap.
+        app.timeline_command(TimelineCommand::AddTransition(4));
+        let shown = app.state.transition_at(id).unwrap();
+        assert!(matches!(shown.kind, TransitionKind::Shape { .. }));
+        assert_eq!(length(&app), overlap);
+        // Dragging its strip does not resize it.
+        frame(&mut app, &ctx, vec![]);
+        let r = rect_of(&app, id);
+        let grab = egui::pos2(r.left() + 4.0, r.bottom() - 4.0);
+        drag(&mut app, &ctx, grab, grab + vec2(20.0, 0.0));
+        assert_eq!(length(&app), overlap);
+        assert!(app.state.project.clip(previous).is_some());
+        // Moving the clip changes it, and one undo step takes that back.
+        app.state.selected_transition = None;
+        frame(&mut app, &ctx, vec![]);
+        let r = rect_of(&app, id);
+        drag(&mut app, &ctx, r.center(), r.center() - vec2(20.0, 0.0));
+        assert!(length(&app) > overlap);
+        assert!(app.state.undo());
+        assert_eq!(length(&app), overlap);
+    }
+
+    #[test]
     fn transitions_are_added_resized_edited_and_removed() {
         use framework_core::TransitionKind;
         let (ctx, mut app) = app_with_project();

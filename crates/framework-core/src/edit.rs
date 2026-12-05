@@ -402,16 +402,26 @@ impl Project {
             self.tracks = backup;
             return Err(ProjectError::Overlap);
         }
-        // The clip that starts inside another carries the transition; one it
-        // already has keeps its type and parameters.
+        // The clip that starts inside another carries the transition. One it
+        // already has keeps its type and parameters, and an overlap that was
+        // there before keeps playing as it did; only a new one gets `transition`.
+        let was_overlapped = |id: ClipId| {
+            backup.iter().any(|t| {
+                t.clips
+                    .iter()
+                    .position(|c| c.id == id)
+                    .is_some_and(|i| t.overlap_before(i) > Time::ZERO)
+            })
+        };
         for track in &mut self.tracks {
             for i in 1..track.clips.len() {
                 let overlap = track.overlap_before(i);
-                let moved =
-                    all.contains(&track.clips[i].id) || all.contains(&track.clips[i - 1].id);
+                let id = track.clips[i].id;
+                let moved = all.contains(&id) || all.contains(&track.clips[i - 1].id);
                 if overlap > Time::ZERO && moved {
                     let clip = &mut track.clips[i];
-                    clip.transition_in = clip.transition_in.or(transition).map(|t| Transition {
+                    let fresh = if was_overlapped(id) { None } else { transition };
+                    clip.transition_in = clip.transition_in.or(fresh).map(|t| Transition {
                         duration: overlap,
                         ..t
                     });
@@ -1001,6 +1011,32 @@ mod tests {
         let inside = before.clip(a).unwrap().end() - s(0.1);
         assert!(r.split_clips(&[a], inside).is_empty());
         assert_eq!(r, before);
+    }
+
+    #[test]
+    fn moving_an_overlap_does_not_change_its_type() {
+        use crate::TransitionKind;
+        let push = Transition::new(TransitionKind::Push {
+            direction: crate::Direction::Up,
+        });
+        let (mut p, a, b) = project();
+        // b overlaps a by 0.5 s and plays as the implicit cross dissolve.
+        p.move_clips_with(&[b], s(-2.5), 0, None).unwrap();
+        assert!(p.clip(b).unwrap().transition_in.is_none());
+        // Moving both together, or one further into the other, keeps the type
+        // even though the default is a push: only a new overlap gets it.
+        p.move_clips_with(&[a, b], s(0.5), 0, Some(push)).unwrap();
+        assert!(p.clip(b).unwrap().transition_in.is_none());
+        p.move_clips_with(&[b], s(-0.25), 0, Some(push)).unwrap();
+        assert!(p.clip(b).unwrap().transition_in.is_none());
+        assert_eq!(
+            p.tracks[0].cuts().next().unwrap().transition.duration,
+            s(0.75)
+        );
+        // Pulling them apart and back together makes a new overlap.
+        p.move_clips_with(&[b], s(2.0), 0, Some(push)).unwrap();
+        p.move_clips_with(&[b], s(-2.0), 0, Some(push)).unwrap();
+        assert_eq!(p.clip(b).unwrap().transition_in.unwrap().kind, push.kind);
     }
 
     #[test]
