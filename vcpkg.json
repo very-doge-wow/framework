@@ -2,7 +2,7 @@
   "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
   "name": "framework",
   "version-string": "0.1.0",
-  "builtin-baseline": "917aa2532a5b0cbdd369000f884c62a74c41b683",
+  "builtin-baseline": "d07e37a8b507a250a09696253b41e1a82df0240e",
   "dependencies": [
     {
       "name": "ffmpeg",
