@@ -828,19 +828,21 @@ impl EditorState {
 
     /// Moves a lane one step up (`up`) or down on screen.
     pub fn move_lane(&mut self, id: TrackId, up: bool) -> bool {
+        self.move_lane_by(id, up, 1)
+    }
+
+    /// Moves a lane `rows` rows up or down as one undo step, stopping at the
+    /// last lane of its kind.
+    pub fn move_lane_by(&mut self, id: TrackId, up: bool, rows: usize) -> bool {
         self.edit("Moved lane", |p| {
-            if shift_lane(p, id, up) {
+            let moved = (0..rows).take_while(|_| shift_lane(p, id, up)).count();
+            if moved > 0 {
                 Ok(())
             } else {
                 Err(ProjectError::InvalidEdit("the lane cannot move further"))
             }
         })
         .is_some()
-    }
-
-    /// [`Self::move_lane`] as part of an ongoing gesture.
-    pub fn shift_lane(&mut self, id: TrackId, up: bool) -> bool {
-        shift_lane(&mut self.project, id, up)
     }
 
     /// Whether there is another lane of the same kind above (`up`) or below.

@@ -78,8 +78,11 @@ publishes a tagged release.
       — [#82](https://github.com/very-doge-wow/framework/issues/82)
 - [ ] Timeline polish: ripple trim/insert, marquee selection, dragging media
       from the pool onto lanes, vertical lane scrolling. — [#3](https://github.com/very-doge-wow/framework/issues/3)
-- [x] Timeline and dialog fixes: lanes are reordered by dragging their header
-      or with its arrows and renamed (double-click, menu or Cmd/Ctrl+R), a camera or loudspeaker icon marks video and audio
+- [x] Lanes are dragged by a handle in their header: the lane follows the
+      pointer, the others make room, a line marks where it lands, the edges
+      scroll, and Escape cancels. — [#40](https://github.com/very-doge-wow/framework/issues/40)
+- [x] Timeline and dialog fixes: lanes are reordered by dragging
+      or with the arrows in their header and renamed (double-click, menu or Cmd/Ctrl+R), a camera or loudspeaker icon marks video and audio
       lanes, Mute and Solo exclude each other on a lane, Cmd/Ctrl + wheel
       returns to the time under the pointer after running into the start of
       the timeline, and the settings and export windows keep their sizes when
