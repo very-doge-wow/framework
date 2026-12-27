@@ -2,6 +2,7 @@
 
 pub mod audio_out;
 pub mod canvas;
+pub mod media_previews;
 pub mod menu;
 pub mod playback;
 pub mod presets;
