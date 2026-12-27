@@ -197,7 +197,12 @@ impl FrameworkApp {
     pub fn new(ctx: &egui::Context) -> Self {
         theme::apply(ctx);
         // Cmd/Ctrl +/− zoom the timeline instead of the whole UI.
-        ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        ctx.options_mut(|o| {
+            o.zoom_with_keyboard = false;
+            // By default a field keeps the keyboard, and with it Space, when
+            // something else is dragged instead of clicked.
+            o.input_options.surrender_focus_on = egui::SurrenderFocusOn::Presses;
+        });
         let mut app = Self {
             state: EditorState::default(),
             preview: None,
@@ -1090,9 +1095,11 @@ impl FrameworkApp {
                     }
                 });
             controls.push(picker.response.rect);
-            let mut secs = next.duration.as_seconds();
+            let shown = next.duration.as_seconds();
+            let mut secs = shown;
             let r = ui.add(
                 egui::DragValue::new(&mut secs)
+                    .custom_parser(|text| parse_number(text, shown, 2))
                     .range(0.0..=Transition::MAX_DURATION.as_seconds())
                     .speed(0.02)
                     .fixed_decimals(2)
@@ -1323,8 +1330,11 @@ impl FrameworkApp {
                                 egui::DragValue::new(&mut pct[i])
                                     .range(range)
                                     .custom_parser(|text| {
-                                        let text: String = text.split_whitespace().collect();
-                                        let number = text.replace('−', "-").parse().ok();
+                                        let number = parse_number(
+                                            text,
+                                            shown[i],
+                                            if pixels { 0 } else { 1 },
+                                        );
                                         typed_number.set(Some(number.is_some()));
                                         number
                                     })
@@ -1501,9 +1511,11 @@ impl FrameworkApp {
                         }
                         ui.end_row();
                         ui.label("Duration");
-                        let mut secs = next.duration.as_seconds();
+                        let shown = next.duration.as_seconds();
+                        let mut secs = shown;
                         let r = ui.add(
                             egui::DragValue::new(&mut secs)
+                                .custom_parser(|text| parse_number(text, shown, 2))
                                 .range(0.0..=Transition::MAX_DURATION.as_seconds())
                                 .speed(0.02)
                                 .fixed_decimals(2)
@@ -4377,6 +4389,16 @@ enum Icon {
     End,
 }
 
+/// Reads a number typed into a field that shows `value` with `decimals` places.
+/// A field commits its text when it loses the keyboard, so text that is still
+/// what the field showed gives `value` itself and not the rounded number.
+fn parse_number(text: &str, value: f64, decimals: usize) -> Option<f64> {
+    let text: String = text.split_whitespace().collect();
+    let number: f64 = text.replace('−', "-").parse().ok()?;
+    let untouched = format!("{value:.decimals$}").parse() == Ok(number);
+    Some(if untouched { value } else { number })
+}
+
 /// A padlock that is closed while the width and height of clips are locked together.
 fn lock_button(ui: &mut egui::Ui, locked: &mut bool) -> egui::Response {
     let (rect, mut response) = ui.allocate_exact_size(Vec2::new(24.0, 22.0), Sense::click());
@@ -5826,6 +5848,97 @@ mod tests {
 
     fn press(app: &mut FrameworkApp, ctx: &egui::Context, k: egui::Key) {
         frame(app, ctx, vec![key(k, Modifiers::NONE)]);
+    }
+
+    #[test]
+    fn space_plays_on_the_first_press_after_an_edit() {
+        let (ctx, mut app) = app_with_project();
+        frame(&mut app, &ctx, vec![]);
+        let clip = app.state.project.tracks[0].clips[0].id;
+        let body = |app: &FrameworkApp| rect_of(app, clip).center();
+        let edge = |app: &FrameworkApp| rect_of(app, clip).right_center() - vec2(2.0, 0.0);
+        type Point<'a> = &'a dyn Fn(&FrameworkApp) -> egui::Pos2;
+        let grabs: [(&str, Point); 2] = [("move", &body), ("trim", &edge)];
+        for (edit, at) in grabs {
+            // A value is being typed in the inspector ...
+            let pos = body(&app);
+            frame(&mut app, &ctx, click(pos));
+            frame(&mut app, &ctx, vec![]);
+            let field = app.inspector_controls[0].center();
+            frame(&mut app, &ctx, click(field));
+            frame(&mut app, &ctx, vec![]);
+            assert!(ctx.text_edit_focused(), "{edit}");
+            // ... when a clip is dragged in the timeline.
+            let from = at(&app);
+            drag(&mut app, &ctx, from, from + vec2(-12.0, 0.0));
+            frame(&mut app, &ctx, vec![]);
+            press(&mut app, &ctx, egui::Key::Space);
+            assert!(app.transport.is_playing(), "{edit}");
+            press(&mut app, &ctx, egui::Key::Space);
+            assert!(!app.transport.is_playing(), "{edit}");
+        }
+    }
+
+    #[test]
+    fn a_typed_value_goes_to_the_clip_it_was_typed_for() {
+        let (ctx, mut app) = app_with_project();
+        frame(&mut app, &ctx, vec![]);
+        let video = app.state.project.tracks[0].clips[0].id;
+        let image = image_clip(&app);
+        let x = |app: &FrameworkApp, id| app.state.project.clip(id).unwrap().transform.x;
+        for dragged in [false, true] {
+            let pos = rect_of(&app, video).center();
+            frame(&mut app, &ctx, click(pos));
+            frame(&mut app, &ctx, vec![]);
+            let field = app.inspector_controls[0].center();
+            frame(&mut app, &ctx, click(field));
+            frame(&mut app, &ctx, vec![]);
+            let typed = if dragged { "20" } else { "10" };
+            frame(&mut app, &ctx, vec![Event::Text(typed.into())]);
+            let other = rect_of(&app, image).center();
+            if dragged {
+                drag(&mut app, &ctx, other, other + vec2(12.0, 0.0));
+            } else {
+                frame(&mut app, &ctx, click(other));
+            }
+            frame(&mut app, &ctx, vec![]);
+            frame(&mut app, &ctx, vec![]);
+            assert_eq!(
+                (x(&app, video), x(&app, image)),
+                (if dragged { 0.2 } else { 0.1 }, 0.0)
+            );
+        }
+    }
+
+    #[test]
+    fn dragging_a_clip_keeps_values_the_inspector_shows_rounded() {
+        let (ctx, mut app) = app_with_project();
+        frame(&mut app, &ctx, vec![]);
+        let id = app.state.project.tracks[0].clips[0].id;
+        let exact = framework_core::Transform {
+            x: 0.123456,
+            rotation: 12.3456,
+            ..framework_core::Transform::IDENTITY
+        };
+        app.state.update_transforms(&[id], |t| *t = exact);
+        let pos = rect_of(&app, id).center();
+        frame(&mut app, &ctx, click(pos));
+        frame(&mut app, &ctx, vec![]);
+        for control in [0, 2] {
+            let field = app.inspector_controls[control].center();
+            frame(&mut app, &ctx, click(field));
+            frame(&mut app, &ctx, vec![]);
+            assert!(ctx.text_edit_focused(), "{control}");
+            let steps = app.state.undo_depth();
+            let start = app.state.project.clip(id).unwrap().start;
+            let from = rect_of(&app, id).center();
+            drag(&mut app, &ctx, from, from + vec2(20.0, 0.0));
+            frame(&mut app, &ctx, vec![]);
+            let clip = app.state.project.clip(id).unwrap();
+            assert!(clip.start > start, "{control}");
+            assert_eq!(clip.transform, exact, "{control}");
+            assert_eq!(app.state.undo_depth(), steps + 1, "{control}");
+        }
     }
 
     #[test]

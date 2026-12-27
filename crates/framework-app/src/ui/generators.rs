@@ -159,6 +159,7 @@ pub(super) fn controls(
                 let mut angle = shown;
                 let r = ui.add(
                     egui::DragValue::new(&mut angle)
+                        .custom_parser(|text| super::parse_number(text, shown, 1))
                         .range(-360.0..=360.0)
                         .speed(0.5)
                         .fixed_decimals(1)
