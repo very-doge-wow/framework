@@ -131,8 +131,8 @@ pub struct FrameworkApp {
     lane_scroll: f32,
     /// Lane whose header is being dragged to reorder it.
     lane_drag: Option<LaneDrag>,
-    /// Lane whose name is being edited, with the text so far.
-    lane_rename: Option<(TrackId, String)>,
+    /// The lane whose name is being edited.
+    lane_rename: Option<LaneRename>,
     /// Fixed point of the ongoing wheel or pinch zoom.
     zoom_anchor: Option<ZoomAnchor>,
     marquee: Option<Marquee>,
@@ -2030,49 +2030,63 @@ impl FrameworkApp {
     /// The text field over the name of the lane that is being renamed. Enter
     /// and clicking elsewhere keep the new name, Escape the old one.
     fn lane_name_field(&mut self, ui: &mut egui::Ui, rect: Rect) {
-        let Some((id, mut name)) = self.lane_rename.take() else {
+        let Some(mut rename) = self.lane_rename.take() else {
             return;
         };
-        let field = self
+        let header = self
             .lane_rects
             .iter()
-            .find(|(t, _)| *t == id)
-            .map(|(_, header)| Self::lane_name_rect(*header));
+            .find(|(t, _)| *t == rename.track)
+            .map(|(_, header)| *header);
         let visible =
             Rect::from_min_max(Pos2::new(rect.left(), rect.top() + RULER_HEIGHT), rect.max);
-        let Some(field) = field.filter(|r| visible.contains_rect(*r)) else {
+        if rename.step == RenameStep::Reveal {
+            rename.step = RenameStep::Open;
+            if let Some(header) = header.filter(|h| !visible.contains_rect(*h)) {
+                self.lane_scroll += if header.top() < visible.top() {
+                    header.top() - visible.top()
+                } else {
+                    header.bottom() - visible.bottom()
+                };
+                self.lane_rename = Some(rename);
+                ui.ctx().request_repaint();
+                return;
+            }
+        }
+        let Some(field) = header
+            .map(Self::lane_name_rect)
+            .filter(|r| visible.contains_rect(*r))
+        else {
             // Scrolled away, or the lane is gone.
-            self.state.rename_lane(id, &name);
+            self.state.rename_lane(rename.track, &rename.name);
             return;
         };
-        let widget = egui::Id::unique(("lane-name", id));
-        let started = egui::text_edit::TextEditState::load(ui.ctx(), widget).is_some();
+        let widget = egui::Id::unique(("lane-name", rename.track));
         let r = ui.put(
             field,
-            egui::TextEdit::singleline(&mut name)
+            egui::TextEdit::singleline(&mut rename.name)
                 .id(widget)
                 .margin(egui::Margin::symmetric(3, 1)),
         );
-        if !started {
+        if rename.step == RenameStep::Open {
             // Only now: a field without focus forgets its selection, and the click
             // that opened this one would take its focus away.
             r.request_focus();
             let mut state = egui::text_edit::TextEditState::default();
             let all = egui::text::CCursorRange::two(
                 egui::text::CCursor::new(0),
-                egui::text::CCursor::new(name.chars().count()),
+                egui::text::CCursor::new(rename.name.chars().count()),
             );
             state.cursor.set_char_range(Some(all));
             state.store(ui.ctx(), widget);
-        }
-        if started && !r.has_focus() {
-            ui.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(widget));
+            rename.step = RenameStep::Edit;
+        } else if !r.has_focus() {
             if !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.state.rename_lane(id, &name);
+                self.state.rename_lane(rename.track, &rename.name);
             }
-        } else {
-            self.lane_rename = Some((id, name));
+            return;
         }
+        self.lane_rename = Some(rename);
     }
 
     /// The buttons in a lane header that move the lane up and down.
@@ -2150,13 +2164,14 @@ impl FrameworkApp {
                 Rect::from_min_size(lane.min, Vec2::new(HEADER_WIDTH - 4.0, lane.height()));
             self.lane_rects.push((track, header));
             let (mute, solo) = Self::lane_buttons(header);
-            // Header controls only react while fully visible: lanes scroll
-            // underneath the ruler.
+            // Lanes scroll underneath the ruler: headers react where they are
+            // visible, the buttons in them only as a whole.
             let visible =
                 Rect::from_min_max(Pos2::new(rect.left(), rect.top() + RULER_HEIGHT), rect.max);
-            if visible.contains_rect(mute) {
+            let shown = header.intersect(visible);
+            if shown.is_positive() {
                 let mut head = ui.interact(
-                    header,
+                    shown,
                     ui.scope_id().with(("lane", track)),
                     Sense::click_and_drag(),
                 );
@@ -2191,6 +2206,8 @@ impl FrameworkApp {
                 }
                 let movable = [true, false].map(|up| self.state.can_move_lane(track, up));
                 head.context_menu(|ui| lane_menu(ui, track, kind, movable, commands));
+            }
+            if visible.contains_rect(mute) {
                 let tip = match kind {
                     TrackKind::Video => "Mute: hide this lane",
                     TrackKind::Audio => "Mute: silence this lane",
@@ -2515,6 +2532,12 @@ impl FrameworkApp {
 
     /// Applies a timeline command from a shortcut, button or context menu.
     pub fn timeline_command(&mut self, command: TimelineCommand) {
+        // A name that is being edited counts as entered, so that Undo takes it back.
+        if !matches!(command, TimelineCommand::RenameLane(_))
+            && let Some(rename) = self.lane_rename.take()
+        {
+            self.state.rename_lane(rename.track, &rename.name);
+        }
         let st = &mut self.state;
         match command {
             TimelineCommand::Split => {
@@ -2581,8 +2604,12 @@ impl FrameworkApp {
             TimelineCommand::RenameLane(id) => {
                 let lane = id.or(st.last_active_lane());
                 match lane.and_then(|id| st.project.track(id)) {
-                    Some(t) if self.lane_rename.as_ref().is_none_or(|(id, _)| *id != t.id) => {
-                        self.lane_rename = Some((t.id, t.name.clone()));
+                    Some(t) if self.lane_rename.as_ref().is_none_or(|r| r.track != t.id) => {
+                        self.lane_rename = Some(LaneRename {
+                            track: t.id,
+                            name: t.name.clone(),
+                            step: RenameStep::Reveal,
+                        });
                     }
                     Some(_) => {}
                     None => st.status = "Click a lane to rename it".into(),
@@ -3482,6 +3509,24 @@ struct LaneDrag {
     grab: f32,
     /// Where the top of the lane that follows the pointer is.
     top: f32,
+}
+
+/// An ongoing edit of a lane's name.
+#[derive(Debug, Clone)]
+struct LaneRename {
+    track: TrackId,
+    /// The text so far.
+    name: String,
+    step: RenameStep,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RenameStep {
+    /// Scroll the lane into view if it is not.
+    Reveal,
+    /// Show the text field for the first time.
+    Open,
+    Edit,
 }
 
 /// The point a wheel or pinch zoom keeps under the pointer.
@@ -4572,6 +4617,27 @@ mod tests {
         let elsewhere = click(header.right_center() + vec2(400.0, 0.0));
         type_name(&mut app, "A name too long for the header", elsewhere);
         assert_eq!(name(&app), "A name too long for the header");
+        // Undo during an edit takes back the edit and nothing before it.
+        app.timeline_command(TimelineCommand::RenameLane(Some(id)));
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![Event::Text("Draft".into())]);
+        app.timeline_command(TimelineCommand::Undo);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(name(&app), "A name too long for the header");
+        assert!(app.lane_rename.is_none());
+        assert!(app.state.can_redo());
+        // A lane out of view is scrolled to, also when only its top is visible.
+        for _ in 0..30 {
+            app.timeline_command(TimelineCommand::AddLane(TrackKind::Audio));
+        }
+        let last = app.state.project.tracks.last().unwrap().id;
+        app.state.set_active_lane(last);
+        for lane in [last, id] {
+            app.timeline_command(TimelineCommand::RenameLane(Some(lane)));
+            frame(&mut app, &ctx, vec![]);
+            type_name(&mut app, "Far away", enter());
+            assert_eq!(app.state.project.track(lane).unwrap().name, "Far away");
+        }
         // A lane that is deleted meanwhile ends the edit.
         app.timeline_command(TimelineCommand::RenameLane(Some(id)));
         frame(&mut app, &ctx, vec![]);
