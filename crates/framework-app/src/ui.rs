@@ -1079,9 +1079,11 @@ impl FrameworkApp {
                     }
                 });
             controls.push(picker.response.rect);
-            let mut secs = next.duration.as_seconds();
+            let shown = next.duration.as_seconds();
+            let mut secs = shown;
             let r = ui.add(
                 egui::DragValue::new(&mut secs)
+                    .custom_parser(|text| parse_number(text, shown, 2))
                     .range(0.0..=Transition::MAX_DURATION.as_seconds())
                     .speed(0.02)
                     .fixed_decimals(2)
@@ -1312,8 +1314,11 @@ impl FrameworkApp {
                                 egui::DragValue::new(&mut pct[i])
                                     .range(range)
                                     .custom_parser(|text| {
-                                        let text: String = text.split_whitespace().collect();
-                                        let number = text.replace('−', "-").parse().ok();
+                                        let number = parse_number(
+                                            text,
+                                            shown[i],
+                                            if pixels { 0 } else { 1 },
+                                        );
                                         typed_number.set(Some(number.is_some()));
                                         number
                                     })
@@ -1490,9 +1495,11 @@ impl FrameworkApp {
                         }
                         ui.end_row();
                         ui.label("Duration");
-                        let mut secs = next.duration.as_seconds();
+                        let shown = next.duration.as_seconds();
+                        let mut secs = shown;
                         let r = ui.add(
                             egui::DragValue::new(&mut secs)
+                                .custom_parser(|text| parse_number(text, shown, 2))
                                 .range(0.0..=Transition::MAX_DURATION.as_seconds())
                                 .speed(0.02)
                                 .fixed_decimals(2)
@@ -3877,6 +3884,16 @@ enum Icon {
     End,
 }
 
+/// Reads a number typed into a field that shows `value` with `decimals` places.
+/// A field commits its text when it loses the keyboard, so text that is still
+/// what the field showed gives `value` itself and not the rounded number.
+fn parse_number(text: &str, value: f64, decimals: usize) -> Option<f64> {
+    let text: String = text.split_whitespace().collect();
+    let number: f64 = text.replace('−', "-").parse().ok()?;
+    let untouched = format!("{value:.decimals$}").parse() == Ok(number);
+    Some(if untouched { value } else { number })
+}
+
 /// A padlock that is closed while the width and height of clips are locked together.
 fn lock_button(ui: &mut egui::Ui, locked: &mut bool) -> egui::Response {
     let (rect, mut response) = ui.allocate_exact_size(Vec2::new(24.0, 22.0), Sense::click());
@@ -4985,6 +5002,37 @@ mod tests {
                 (x(&app, video), x(&app, image)),
                 (if dragged { 0.2 } else { 0.1 }, 0.0)
             );
+        }
+    }
+
+    #[test]
+    fn dragging_a_clip_keeps_values_the_inspector_shows_rounded() {
+        let (ctx, mut app) = app_with_project();
+        frame(&mut app, &ctx, vec![]);
+        let id = app.state.project.tracks[0].clips[0].id;
+        let exact = framework_core::Transform {
+            x: 0.123456,
+            rotation: 12.3456,
+            ..framework_core::Transform::IDENTITY
+        };
+        app.state.update_transforms(&[id], |t| *t = exact);
+        let pos = rect_of(&app, id).center();
+        frame(&mut app, &ctx, click(pos));
+        frame(&mut app, &ctx, vec![]);
+        for control in [0, 2] {
+            let field = app.inspector_controls[control].center();
+            frame(&mut app, &ctx, click(field));
+            frame(&mut app, &ctx, vec![]);
+            assert!(ctx.text_edit_focused(), "{control}");
+            let steps = app.state.undo_depth();
+            let start = app.state.project.clip(id).unwrap().start;
+            let from = rect_of(&app, id).center();
+            drag(&mut app, &ctx, from, from + vec2(20.0, 0.0));
+            frame(&mut app, &ctx, vec![]);
+            let clip = app.state.project.clip(id).unwrap();
+            assert!(clip.start > start, "{control}");
+            assert_eq!(clip.transform, exact, "{control}");
+            assert_eq!(app.state.undo_depth(), steps + 1, "{control}");
         }
     }
 
