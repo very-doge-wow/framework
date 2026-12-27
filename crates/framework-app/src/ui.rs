@@ -863,6 +863,9 @@ impl FrameworkApp {
                     modifiers,
                 });
             }
+            // Would take the focus from the field being typed in.
+            (MenuAction::Timeline(TimelineCommand::RenameLane(_)), _)
+                if ctx.text_edit_focused() => {}
             (MenuAction::Ui(UiAction::Quit), _) => {
                 // Works while minimised; the unsaved-changes prompt needs the window.
                 if self.state.dirty {
@@ -6731,9 +6734,16 @@ mod tests {
         app.native_menu_action(&ctx, MenuAction::Timeline(TimelineCommand::Undo));
         assert_eq!(app.state.project.tracks, edited);
         assert_eq!(app.text_keys.len(), 1);
+        // Nor does Cmd+R move the focus to a lane's name.
+        app.state.set_active_lane(edited[0].id);
+        let rename = MenuAction::Timeline(TimelineCommand::RenameLane(None));
+        app.native_menu_action(&ctx, rename);
+        assert!(app.lane_rename.is_none());
         frame(&mut app, &ctx, vec![]);
         assert!(app.text_keys.is_empty());
         ctx.memory_mut(|m| m.surrender_focus(id));
+        app.native_menu_action(&ctx, rename);
+        assert!(app.lane_rename.take().is_some());
         app.native_menu_action(&ctx, MenuAction::Timeline(TimelineCommand::Undo));
         assert_ne!(app.state.project.tracks, edited);
         app.native_menu_action(&ctx, MenuAction::Export);
