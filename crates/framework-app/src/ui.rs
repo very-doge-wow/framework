@@ -189,7 +189,12 @@ impl FrameworkApp {
     pub fn new(ctx: &egui::Context) -> Self {
         theme::apply(ctx);
         // Cmd/Ctrl +/− zoom the timeline instead of the whole UI.
-        ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        ctx.options_mut(|o| {
+            o.zoom_with_keyboard = false;
+            // By default a field keeps the keyboard, and with it Space, when
+            // something else is dragged instead of clicked.
+            o.input_options.surrender_focus_on = egui::SurrenderFocusOn::Presses;
+        });
         let mut app = Self {
             state: EditorState::default(),
             preview: None,
@@ -4921,6 +4926,66 @@ mod tests {
 
     fn press(app: &mut FrameworkApp, ctx: &egui::Context, k: egui::Key) {
         frame(app, ctx, vec![key(k, Modifiers::NONE)]);
+    }
+
+    #[test]
+    fn space_plays_on_the_first_press_after_an_edit() {
+        let (ctx, mut app) = app_with_project();
+        frame(&mut app, &ctx, vec![]);
+        let clip = app.state.project.tracks[0].clips[0].id;
+        let body = |app: &FrameworkApp| rect_of(app, clip).center();
+        let edge = |app: &FrameworkApp| rect_of(app, clip).right_center() - vec2(2.0, 0.0);
+        type Point<'a> = &'a dyn Fn(&FrameworkApp) -> egui::Pos2;
+        let grabs: [(&str, Point); 2] = [("move", &body), ("trim", &edge)];
+        for (edit, at) in grabs {
+            // A value is being typed in the inspector ...
+            let pos = body(&app);
+            frame(&mut app, &ctx, click(pos));
+            frame(&mut app, &ctx, vec![]);
+            let field = app.inspector_controls[0].center();
+            frame(&mut app, &ctx, click(field));
+            frame(&mut app, &ctx, vec![]);
+            assert!(ctx.text_edit_focused(), "{edit}");
+            // ... when a clip is dragged in the timeline.
+            let from = at(&app);
+            drag(&mut app, &ctx, from, from + vec2(-12.0, 0.0));
+            frame(&mut app, &ctx, vec![]);
+            press(&mut app, &ctx, egui::Key::Space);
+            assert!(app.transport.is_playing(), "{edit}");
+            press(&mut app, &ctx, egui::Key::Space);
+            assert!(!app.transport.is_playing(), "{edit}");
+        }
+    }
+
+    #[test]
+    fn a_typed_value_goes_to_the_clip_it_was_typed_for() {
+        let (ctx, mut app) = app_with_project();
+        frame(&mut app, &ctx, vec![]);
+        let video = app.state.project.tracks[0].clips[0].id;
+        let image = image_clip(&app);
+        let x = |app: &FrameworkApp, id| app.state.project.clip(id).unwrap().transform.x;
+        for dragged in [false, true] {
+            let pos = rect_of(&app, video).center();
+            frame(&mut app, &ctx, click(pos));
+            frame(&mut app, &ctx, vec![]);
+            let field = app.inspector_controls[0].center();
+            frame(&mut app, &ctx, click(field));
+            frame(&mut app, &ctx, vec![]);
+            let typed = if dragged { "20" } else { "10" };
+            frame(&mut app, &ctx, vec![Event::Text(typed.into())]);
+            let other = rect_of(&app, image).center();
+            if dragged {
+                drag(&mut app, &ctx, other, other + vec2(12.0, 0.0));
+            } else {
+                frame(&mut app, &ctx, click(other));
+            }
+            frame(&mut app, &ctx, vec![]);
+            frame(&mut app, &ctx, vec![]);
+            assert_eq!(
+                (x(&app, video), x(&app, image)),
+                (if dragged { 0.2 } else { 0.1 }, 0.0)
+            );
+        }
     }
 
     #[test]

@@ -70,7 +70,7 @@ publishes a tagged release.
       clipboard. The clipboard holds the clips inside the app; copying between
       projects and through the system clipboard is out of
       scope. — [#83](https://github.com/very-doge-wow/framework/issues/83)
-- [ ] Bug: Space sometimes needs several presses to start playback after an
+- [x] Bug: Space sometimes needs several presses to start playback after an
       edit in the timeline. — [#81](https://github.com/very-doge-wow/framework/issues/81)
 - [ ] Prerender the timeline or a range marked with I and O (Enter renders),
       with progress, shown on the ruler and in the preview when played from
