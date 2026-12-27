@@ -35,6 +35,9 @@ pub fn waveform(
         .unwrap_or(Time::ZERO)
         .to_samples(WAVEFORM_RATE)
         .max(0) as usize;
+    if total == 0 {
+        return Err(MediaError::UnknownLength(asset.path.clone()));
+    }
     let mut peaks = vec![0.0f32; bins];
     let mut chunk = vec![0.0f32; WAVEFORM_CHUNK * OUTPUT_CHANNELS];
     for start in (0..total).step_by(WAVEFORM_CHUNK) {
@@ -122,6 +125,12 @@ mod tests {
         synthetic::write_test_png(&path, (8, 8), [1, 2, 3]).unwrap();
         let gone = asset(path.clone());
         assert!(waveform(&gone, 4, &AtomicBool::new(false)).is_err());
+        let wav = file("endless.wav");
+        synthetic::write_test_wav(&wav, 8_000, 1, 0.5, 9_000).unwrap();
+        let mut endless = asset(wav);
+        endless.info.duration = None;
+        let result = waveform(&endless, 4, &AtomicBool::new(false));
+        assert!(matches!(result, Err(MediaError::UnknownLength(_))));
         std::fs::remove_file(path).unwrap();
         assert!(thumbnail(&gone, 16, 10).is_err());
     }
