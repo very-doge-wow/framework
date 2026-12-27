@@ -1141,6 +1141,10 @@ impl FrameworkApp {
                     let size = Vec2::new(ui.available_width(), MEDIA_THUMB.y + 8.0);
                     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
                     self.media_rows.push((asset.id, rect));
+                    response.widget_info(|| {
+                        let kind = egui::Role::Button;
+                        egui::WidgetInfo::selected(kind, true, selected, asset.display_name())
+                    });
                     // Files are only read once their row comes into view.
                     if !ui.is_rect_visible(rect) {
                         continue;
