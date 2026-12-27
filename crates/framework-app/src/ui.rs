@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 const TRACK_HEIGHT: f32 = 48.0;
-const HEADER_WIDTH: f32 = 136.0;
+const HEADER_WIDTH: f32 = 146.0;
 const RULER_HEIGHT: f32 = 22.0;
 
 /// A drag on a canvas handle in the preview.
@@ -155,6 +155,8 @@ pub struct FrameworkApp {
     /// On-screen clip and lane-header rectangles of the last frame.
     pub clip_rects: Vec<(ClipId, Rect)>,
     pub lane_rects: Vec<(TrackId, Rect)>,
+    /// The ruler and the lanes, as last drawn.
+    pub timeline_rect: Rect,
     /// Action waiting for the user to resolve unsaved changes.
     pub pending: Option<UiAction>,
     /// When false, file dialogs are skipped and no sound device is opened (tests).
@@ -238,6 +240,7 @@ impl FrameworkApp {
             playhead_snap: true,
             clip_rects: Vec::new(),
             lane_rects: Vec::new(),
+            timeline_rect: Rect::NOTHING,
             pending: None,
             use_dialogs: true,
             transport: Transport::default(),
@@ -1864,6 +1867,7 @@ impl FrameworkApp {
                 self.timeline_toolbar(ui, &mut commands);
                 let rect = ui.available_rect_before_wrap();
                 let response = ui.allocate_rect(rect, Sense::click_and_drag());
+                self.timeline_rect = rect;
                 self.timeline_input(ui, rect, &response);
                 self.timeline_clips(ui, rect, &mut commands);
                 for command in commands {
@@ -2149,7 +2153,7 @@ impl FrameworkApp {
     /// Mute and solo buttons in a lane header.
     fn lane_buttons(header: Rect) -> (Rect, Rect) {
         let m = Rect::from_min_size(
-            Pos2::new(header.left() + 6.0, header.center().y + 1.0),
+            Pos2::new(header.left() + 16.0, header.center().y + 1.0),
             Vec2::new(20.0, 15.0),
         );
         (m, m.translate(Vec2::new(24.0, 0.0)))
@@ -2157,7 +2161,7 @@ impl FrameworkApp {
 
     fn lane_name_rect(header: Rect) -> Rect {
         Rect::from_min_max(
-            header.min + Vec2::new(23.0, 3.0),
+            header.min + Vec2::new(33.0, 3.0),
             Pos2::new(header.right() - 19.0, header.top() + 22.0),
         )
     }
@@ -2224,6 +2228,14 @@ impl FrameworkApp {
         self.lane_rename = Some(rename);
     }
 
+    /// The handle at the left edge of a lane header that drags the lane.
+    fn lane_grip(header: Rect) -> Rect {
+        Rect::from_min_size(
+            header.min + Vec2::new(3.0, 0.0),
+            Vec2::new(12.0, header.height()),
+        )
+    }
+
     /// The buttons in a lane header that move the lane up and down.
     fn lane_arrows(header: Rect) -> (Rect, Rect) {
         let up = Rect::from_min_size(
@@ -2233,13 +2245,21 @@ impl FrameworkApp {
         (up, up.translate(Vec2::new(0.0, 17.0)))
     }
 
-    /// Lets the lane whose header is dragged follow the pointer, and moves it
-    /// to the row it covers most; one undo step for the whole drag.
-    fn drag_lane(&mut self, ui: &egui::Ui, lanes: &[(TrackId, Rect)]) {
-        let Some(mut drag) = self.lane_drag else {
+    /// Lets the lane whose handle is dragged follow the pointer and moves it
+    /// when it is dropped. Escape, or dropping it outside the lanes, cancels.
+    fn drag_lane(&mut self, ui: &egui::Ui, rect: Rect, lanes: &[(TrackId, Rect)]) {
+        let Some(mut drag) = self.lane_drag.take() else {
             return;
         };
-        let (down, pointer) = ui.input(|i| (i.pointer.primary_down(), i.pointer.interact_pos()));
+        let (down, press, pointer, cancel, dt) = ui.input(|i| {
+            (
+                i.pointer.primary_down(),
+                i.pointer.press_origin(),
+                i.pointer.interact_pos(),
+                i.key_pressed(egui::Key::Escape),
+                i.stable_dt.min(0.1),
+            )
+        });
         let project = &self.state.project;
         let kind = |id: TrackId| project.track(id).map(|t| t.kind);
         // Lanes only move among those of their kind.
@@ -2247,25 +2267,45 @@ impl FrameworkApp {
             .iter()
             .filter(|(t, _)| kind(*t) == kind(drag.track))
             .collect();
-        if let Some(pos) = pointer
-            && let Some(from) = rows.iter().position(|(t, _)| *t == drag.track)
-        {
-            let (first, last) = (rows[0].1.top(), rows[rows.len() - 1].1.top());
-            drag.top = (pos.y - drag.grab).clamp(first, last);
-            self.lane_drag = Some(drag);
-            let to = ((drag.top - first) / TRACK_HEIGHT).round() as usize;
-            for _ in 0..from.abs_diff(to) {
-                if !self.state.shift_lane(drag.track, to < from) {
-                    break;
+        let Some(from) = rows.iter().position(|(t, _)| *t == drag.track) else {
+            return;
+        };
+        if cancel {
+            return;
+        }
+        let area = Rect::from_min_max(Pos2::new(rect.left(), rect.top() + RULER_HEIGHT), rect.max);
+        drag.from = from;
+        drag.to = None;
+        if let Some(pos) = pointer {
+            let (first, last) = (rows[0].1, rows[rows.len() - 1].1);
+            drag.moved |= press.is_some_and(|p| p.distance(pos) > LANE_DRAG_MIN);
+            drag.top = (pos.y - drag.grab).clamp(first.top(), last.top());
+            if area.contains(pos) {
+                drag.to = Some(((drag.top - first.top()) / TRACK_HEIGHT).round() as usize);
+                // Near the edges, lanes of this kind that are out of view scroll in.
+                let step = LANE_SCROLL_SPEED * dt;
+                let scroll = if pos.y < area.top() + LANE_SCROLL_ZONE {
+                    -(area.top() - first.top()).clamp(0.0, step)
+                } else if pos.y > area.bottom() - LANE_SCROLL_ZONE {
+                    (last.bottom() - area.bottom()).clamp(0.0, step)
+                } else {
+                    0.0
+                };
+                if scroll != 0.0 && down && drag.moved {
+                    self.lane_scroll += scroll;
+                    ui.ctx().request_repaint();
                 }
-                self.touch();
             }
         }
         if down {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-        } else {
-            self.lane_drag = None;
-            self.state.end_gesture("Moved lane");
+            self.lane_drag = Some(drag);
+        } else if let Some(to) = drag.to
+            && to != from
+        {
+            self.state
+                .move_lane_by(drag.track, to < from, from.abs_diff(to));
+            self.touch();
         }
     }
 
@@ -2305,11 +2345,8 @@ impl FrameworkApp {
                 Rect::from_min_max(Pos2::new(rect.left(), rect.top() + RULER_HEIGHT), rect.max);
             let shown = header.intersect(visible);
             if shown.is_positive() {
-                let mut head = ui.interact(
-                    shown,
-                    ui.scope_id().with(("lane", track)),
-                    Sense::click_and_drag(),
-                );
+                let mut head =
+                    ui.interact(shown, ui.scope_id().with(("lane", track)), Sense::click());
                 if self.lane_drag.is_none() {
                     let kind = match kind {
                         TrackKind::Video => "Video",
@@ -2317,7 +2354,7 @@ impl FrameworkApp {
                     };
                     let name = self.state.project.track(track).map_or("", |t| &t.name);
                     head = head.on_hover_text(format!(
-                        "{kind} lane “{name}”: drag up or down to reorder, double-click the name to rename"
+                        "{kind} lane “{name}”: double-click the name to rename"
                     ));
                 }
                 if head.clicked() {
@@ -2329,18 +2366,32 @@ impl FrameworkApp {
                 {
                     commands.push(TimelineCommand::RenameLane(Some(track)));
                 }
-                if head.drag_started_by(egui::PointerButton::Primary) {
-                    self.end_inspector_gesture();
-                    self.state.begin_gesture();
-                    let grabbed = ui.input(|i| i.pointer.press_origin());
-                    self.lane_drag = Some(LaneDrag {
-                        track,
-                        grab: grabbed.map_or(0.0, |p| p.y - lane.top()),
-                        top: lane.top(),
-                    });
-                }
                 let movable = [true, false].map(|up| self.state.can_move_lane(track, up));
                 head.context_menu(|ui| lane_menu(ui, track, kind, movable, commands));
+                let grip = Self::lane_grip(header).intersect(visible);
+                let mut grip = ui.interact(
+                    grip,
+                    ui.scope_id().with(("lane-grip", track)),
+                    Sense::drag(),
+                );
+                if self.lane_drag.is_none() {
+                    grip = grip
+                        .on_hover_cursor(egui::CursorIcon::Grab)
+                        .on_hover_text("Drag to reorder");
+                }
+                if grip.drag_started_by(egui::PointerButton::Primary) {
+                    self.end_inspector_gesture();
+                    let (press, now) = ui.input(|i| (i.pointer.press_origin(), i.time));
+                    self.lane_drag = Some(LaneDrag {
+                        track,
+                        grab: press.map_or(0.0, |p| p.y - lane.top()),
+                        top: lane.top(),
+                        started: now,
+                        moved: false,
+                        from: 0,
+                        to: None,
+                    });
+                }
             }
             if visible.contains_rect(mute) {
                 let tip = match kind {
@@ -2517,7 +2568,7 @@ impl FrameworkApp {
             }
         }
         self.generator_drop(ui, rect, &lanes);
-        self.drag_lane(ui, &lanes);
+        self.drag_lane(ui, rect, &lanes);
         if self.transition_drag.is_some() && !ui.input(|i| i.pointer.primary_down()) {
             self.transition_drag = None;
             self.state.end_gesture("Changed transition");
@@ -2816,11 +2867,12 @@ impl FrameworkApp {
             );
         }
         let icon = Rect::from_min_size(
-            Pos2::new(rect.left() + 7.0, lane.top() + 7.0),
+            Pos2::new(rect.left() + 17.0, lane.top() + 7.0),
             Vec2::new(15.0, 12.0),
         );
         paint_lane_icon(painter, icon, track.kind, active);
         let header = Rect::from_min_size(lane.min, Vec2::new(HEADER_WIDTH - 4.0, lane.height()));
+        paint_grip(painter, Self::lane_grip(header).center());
         let color = if active {
             Color32::WHITE
         } else {
@@ -2831,7 +2883,7 @@ impl FrameworkApp {
             FontId::proportional(13.0),
             color,
         );
-        let at = Pos2::new(rect.left() + 26.0, lane.top() + 5.0);
+        let at = Pos2::new(rect.left() + 36.0, lane.top() + 5.0);
         name.wrap = egui::text::TextWrapping::truncate_at_width(
             Self::lane_name_rect(header).right() - at.x,
         );
@@ -3025,28 +3077,41 @@ impl FrameworkApp {
             self.paint_lane(painter, rect, lane, &project.tracks[index], lane_groups);
         };
         let mut dragged = None;
+        let kind_of_dragged = self
+            .lane_drag
+            .and_then(|d| project.track(d.track))
+            .map(|t| t.kind);
+        let mut row = 0;
         for (index, lane) in self.lane_layout(rect) {
+            let track = &project.tracks[index];
             let Some(drag) = self
                 .lane_drag
-                .filter(|d| d.track == project.tracks[index].id)
+                .filter(|_| Some(track.kind) == kind_of_dragged)
             else {
                 paint(&painter, index, lane);
                 continue;
             };
-            // Where the lane lands when it is dropped.
-            painter.rect_filled(lane, 4.0, theme::ACCENT.gamma_multiply(0.12));
-            painter.rect_stroke(
-                lane,
-                4.0,
-                Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.7)),
-                StrokeKind::Inside,
-            );
-            dragged = Some((
-                index,
-                Rect::from_min_size(Pos2::new(lane.left(), drag.top), lane.size()),
-            ));
+            if track.id == drag.track {
+                dragged = Some((index, lane, drag));
+            } else {
+                let shift = ui.ctx().animate_value_with_time(
+                    egui::Id::unique(("lane-shift", track.id, drag.started.to_bits())),
+                    drag.shift(row) * TRACK_HEIGHT,
+                    LANE_SHIFT_SECS,
+                );
+                paint(&painter, index, lane.translate(Vec2::new(0.0, shift)));
+            }
+            row += 1;
         }
-        if let Some((index, lane)) = dragged {
+        if let Some((index, lane, drag)) = dragged {
+            let slot = drag.to.map(|to| {
+                let rows = to as f32 - drag.from as f32;
+                (to, lane.translate(Vec2::new(0.0, rows * TRACK_HEIGHT)))
+            });
+            if let Some((_, slot)) = slot {
+                painter.rect_filled(slot, 4.0, theme::ACCENT.gamma_multiply(0.12));
+            }
+            let lane = Rect::from_min_size(Pos2::new(lane.left(), drag.top), lane.size());
             painter.add(
                 egui::Shadow {
                     offset: [0, 4],
@@ -3065,6 +3130,15 @@ impl FrameworkApp {
                 Stroke::new(1.0, Color32::WHITE),
                 StrokeKind::Inside,
             );
+            // On top, so the lane that is being dragged does not hide it.
+            if let Some((to, slot)) = slot {
+                let y = if to > drag.from {
+                    slot.bottom()
+                } else {
+                    slot.top()
+                };
+                painter.hline(slot.x_range(), y, Stroke::new(3.0, theme::ACCENT));
+            }
         }
 
         if let Some(m) = &self.marquee {
@@ -3636,7 +3710,16 @@ const SNAP_PX: f32 = 8.0;
 /// Opacity of the lane that follows the pointer while it is dragged.
 const LANE_GHOST_OPACITY: f32 = 0.8;
 
-/// A lane being dragged by its header.
+/// Height of the zones at the top and bottom of the lanes in which dragging a
+/// lane scrolls, and how fast (points per second).
+const LANE_SCROLL_ZONE: f32 = 24.0;
+const LANE_SCROLL_SPEED: f32 = 300.0;
+/// Distance the pointer moves before dragging a lane scrolls.
+const LANE_DRAG_MIN: f32 = 3.0;
+/// Seconds the other lanes take to make room for the one being dragged.
+const LANE_SHIFT_SECS: f32 = 0.12;
+
+/// A lane being dragged by its handle.
 #[derive(Debug, Clone, Copy)]
 struct LaneDrag {
     track: TrackId,
@@ -3644,6 +3727,28 @@ struct LaneDrag {
     grab: f32,
     /// Where the top of the lane that follows the pointer is.
     top: f32,
+    /// When the drag started; tells the animations of different drags apart.
+    started: f64,
+    /// Whether the pointer has moved; pressing the handle alone must not scroll.
+    moved: bool,
+    /// The lane's row among the lanes of its kind, and the one it would be
+    /// dropped on (`None` outside the lanes).
+    from: usize,
+    to: Option<usize>,
+}
+
+impl LaneDrag {
+    /// How many rows the lane at `row` moves to make room.
+    fn shift(&self, row: usize) -> f32 {
+        let to = self.to.unwrap_or(self.from);
+        if row > self.from && row <= to {
+            -1.0
+        } else if row < self.from && row >= to {
+            1.0
+        } else {
+            0.0
+        }
+    }
 }
 
 /// An ongoing edit of a lane's name.
@@ -3708,6 +3813,15 @@ fn paint_lane_icon(painter: &egui::Painter, r: Rect, kind: TrackKind, active: bo
                     .collect();
                 painter.line(arc, Stroke::new(1.3, color));
             }
+        }
+    }
+}
+
+/// Six dots that mark something as draggable.
+fn paint_grip(painter: &egui::Painter, center: Pos2) {
+    for x in [-2.0, 2.0] {
+        for y in [-4.0, 0.0, 4.0] {
+            painter.circle_filled(center + Vec2::new(x, y), 1.2, theme::TEXT_DIM);
         }
     }
 }
@@ -4924,40 +5038,135 @@ mod tests {
         frame(&mut app, &ctx, click(up.center()));
         frame(&mut app, &ctx, vec![]);
         assert_eq!(rows(&app), before);
-        // The lane follows the pointer and takes the next row once it covers
-        // most of it.
-        let at = app.lane_rects[0].1.left_top() + vec2(30.0, 8.0);
+        // Only the handle drags; the name does not.
+        let name = FrameworkApp::lane_name_rect(app.lane_rects[0].1).center();
+        drag(&mut app, &ctx, name, name + vec2(0.0, 2.0 * TRACK_HEIGHT));
+        assert_eq!(rows(&app), before);
+        // The lane follows the pointer; it lands on the row it covers most.
+        let grip = |app: &FrameworkApp, row: usize| {
+            FrameworkApp::lane_grip(app.lane_rects[row].1).center()
+        };
+        let at = grip(&app, 0);
         let top = app.lane_rects[0].1.top();
+        let undo = app.state.undo_depth();
+        let press = |at| {
+            vec![
+                Event::PointerMoved(at),
+                pointer(at, PointerButton::Primary, true),
+            ]
+        };
+        frame(&mut app, &ctx, press(at));
+        for (dy, to) in [(20.0, 0), (30.0, 1), (10.0, 0), (30.0, 1)] {
+            let moved = vec![Event::PointerMoved(at + vec2(0.0, dy))];
+            frame(&mut app, &ctx, moved);
+            frame(&mut app, &ctx, vec![]);
+            let drag = app.lane_drag.unwrap();
+            assert_eq!((drag.top, drag.to), (top + dy, Some(to)), "{dy}");
+            assert_eq!(drag.shift(1), -(to as f32));
+            assert_eq!(rows(&app), before, "nothing moves before the drop");
+        }
+        // Escape cancels, also when the button is released later.
+        let escape = vec![key(egui::Key::Escape, Modifiers::NONE)];
+        frame(&mut app, &ctx, escape);
+        assert!(app.lane_drag.is_none());
+        let release = |at| vec![pointer(at, PointerButton::Primary, false)];
+        frame(&mut app, &ctx, release(at + vec2(0.0, 30.0)));
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(rows(&app), before);
+        // So does dropping the lane outside the lanes.
+        frame(&mut app, &ctx, press(at));
+        let outside = pos2(at.x, 300.0);
+        frame(&mut app, &ctx, vec![Event::PointerMoved(outside)]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.lane_drag.unwrap().to, None);
+        frame(&mut app, &ctx, release(outside));
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(rows(&app), before);
+        assert_eq!(app.state.undo_depth(), undo);
+        // Dragging onto the audio lanes stops at the last video lane.
+        let (from, to) = (grip(&app, 0), grip(&app, before.len() - 1));
+        drag(&mut app, &ctx, from, to);
+        frame(&mut app, &ctx, vec![]);
+        let video = app.state.project.lanes_of(TrackKind::Video).len();
+        assert_eq!(rows(&app)[video - 1], a);
+        assert_eq!(rows(&app)[..2], [b, c]);
+        assert_eq!(app.state.undo_depth(), undo + 1, "one undo step");
+        assert!(app.lane_drag.is_none());
+        let (from, to) = (grip(&app, video - 1), grip(&app, 0));
+        drag(&mut app, &ctx, from, to);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(rows(&app), before);
+    }
+
+    #[test]
+    fn dragging_a_lane_to_the_edge_scrolls_the_lanes() {
+        let (ctx, mut app) = app_with_project();
+        for _ in 0..30 {
+            app.timeline_command(TimelineCommand::AddLane(TrackKind::Audio));
+        }
+        frame(&mut app, &ctx, vec![]);
+        let video = app.state.project.lanes_of(TrackKind::Video).len();
+        let (id, header) = app.lane_rects[video];
+        let at = FrameworkApp::lane_grip(header).center();
+        let bottom = pos2(at.x, app.timeline_rect.bottom() - 5.0);
+        // Pressing the handle at the edge without moving changes nothing.
+        let edge = app
+            .lane_rects
+            .iter()
+            .map(|(_, r)| FrameworkApp::lane_grip(*r))
+            .find(|r| r.y_range().contains(bottom.y))
+            .unwrap();
+        let still = pos2(edge.center().x, bottom.y);
+        let before: Vec<_> = app.lane_rects.iter().map(|(id, _)| *id).collect();
+        let press = vec![
+            Event::PointerMoved(still),
+            pointer(still, PointerButton::Primary, true),
+        ];
+        frame(&mut app, &ctx, press);
+        for _ in 0..100 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(app.lane_drag.is_some());
+        assert_eq!(app.lane_scroll, 0.0);
+        let release = pointer(still, PointerButton::Primary, false);
+        frame(&mut app, &ctx, vec![release]);
+        frame(&mut app, &ctx, vec![]);
+        let after: Vec<_> = app.lane_rects.iter().map(|(id, _)| *id).collect();
+        assert_eq!(after, before);
         let press = vec![
             Event::PointerMoved(at),
             pointer(at, PointerButton::Primary, true),
         ];
         frame(&mut app, &ctx, press);
-        for (dy, order) in [(20.0, [a, b, c]), (30.0, [b, a, c]), (10.0, [a, b, c])] {
-            let moved = vec![Event::PointerMoved(at + vec2(0.0, dy))];
-            frame(&mut app, &ctx, moved);
+        frame(&mut app, &ctx, vec![Event::PointerMoved(bottom)]);
+        for _ in 0..400 {
             frame(&mut app, &ctx, vec![]);
-            assert_eq!(app.lane_drag.unwrap().top, top + dy);
-            assert_eq!(rows(&app)[..3], order, "{dy}");
         }
-        let release = pointer(at + vec2(0.0, 10.0), PointerButton::Primary, false);
+        // It stops at the last lane.
+        let last = app.lane_rects.last().unwrap().1;
+        assert!((last.bottom() - app.timeline_rect.bottom()).abs() < 0.5);
+        let release = pointer(bottom, PointerButton::Primary, false);
         frame(&mut app, &ctx, vec![release]);
-        assert!(app.lane_drag.is_none());
-        assert_eq!(rows(&app), before);
-        // Dragging past the audio lanes stops at the last video lane.
-        let grip =
-            |app: &FrameworkApp, row: usize| app.lane_rects[row].1.left_top() + vec2(30.0, 8.0);
-        let undo = app.state.undo_depth();
-        let (from, to) = (grip(&app, 0), grip(&app, before.len() - 1));
-        drag(&mut app, &ctx, from, to + vec2(0.0, 300.0));
         frame(&mut app, &ctx, vec![]);
-        assert_eq!(rows(&app)[..3], [b, c, a]);
-        assert_eq!(app.state.undo_depth(), undo + 1, "one undo step");
-        assert!(app.lane_drag.is_none());
-        let (from, to) = (grip(&app, 2), grip(&app, 0));
-        drag(&mut app, &ctx, from, to);
+        assert_eq!(app.lane_rects.last().unwrap().0, id);
+        // And back up, to the first audio lane rather than the video lanes.
+        let scrolled = app.lane_scroll;
+        let at = FrameworkApp::lane_grip(app.lane_rects.last().unwrap().1).center();
+        let top = pos2(at.x, app.timeline_rect.top() + RULER_HEIGHT + 5.0);
+        let press = vec![
+            Event::PointerMoved(at),
+            pointer(at, PointerButton::Primary, true),
+        ];
+        frame(&mut app, &ctx, press);
+        frame(&mut app, &ctx, vec![Event::PointerMoved(top)]);
+        for _ in 0..400 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(app.lane_scroll < scrolled);
+        let release = pointer(top, PointerButton::Primary, false);
+        frame(&mut app, &ctx, vec![release]);
         frame(&mut app, &ctx, vec![]);
-        assert_eq!(rows(&app), before);
+        assert_eq!(app.lane_rects[video].0, id);
     }
 
     #[test]
