@@ -258,16 +258,25 @@ pub fn drag(
                 ..orig
             }
         }
-        Handle::Corner(_) => {
+        Handle::Corner(corner) => {
             let mut next = orig;
             if keep_proportions {
                 let ratio = (now - c).length() / (start - c).length().max(1.0);
                 next.set_width_scale(orig.scale * f64::from(ratio), true);
             } else {
-                let (from, to) = (outline.unrotate(start - c), outline.unrotate(now - c));
-                let ratio = |to: f32, from: f32| f64::from(to.abs() / from.abs().max(1.0));
-                next.set_width_scale(orig.scale * ratio(to.x, from.x), false);
-                next.set_height_scale(orig.height_scale() * ratio(to.y, from.y), false);
+                let moved = outline.unrotate(now - start);
+                let right = if matches!(corner, 1 | 2) { 1.0 } else { -1.0 };
+                let down = if corner >= 2 { 1.0 } else { -1.0 };
+                let ratio = |half: f32, moved: f32| {
+                    let half = half.max(f32::EPSILON);
+                    f64::from(((half + moved) / half).max(0.0))
+                };
+                let (w, h) = (
+                    ratio(outline.half.x, moved.x * right),
+                    ratio(outline.half.y, moved.y * down),
+                );
+                next.set_width_scale(orig.scale * w, false);
+                next.set_height_scale(orig.height_scale() * h, false);
             }
             next
         }
@@ -532,6 +541,23 @@ mod tests {
             assert!((wide.scale - 2.0).abs() < 1e-5, "{wide:?}");
             assert!((wide.height_scale() - 1.0).abs() < 1e-5, "{wide:?}");
         }
+        // A thin picture keeps its height wherever its corner is grabbed.
+        let mut thin = t;
+        thin.set_height_scale(0.1, false);
+        let o = Outline::new(view(), (0.5, 0.5), &thin);
+        let start = pos2(o.corners()[0].x, o.centre.y);
+        let to = start - vec2(o.half.x, 0.0);
+        let wide = drag(
+            Handle::Corner(0),
+            &o,
+            view(),
+            thin,
+            (start, to),
+            false,
+            false,
+        );
+        assert!((wide.scale - 2.0).abs() < 1e-5, "{wide:?}");
+        assert!((wide.height_scale() - 0.1).abs() < 1e-5, "{wide:?}");
         let top = pos2(100.0, 0.0);
         let rotated = drag(
             Handle::Rotate,
