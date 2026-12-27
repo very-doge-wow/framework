@@ -262,6 +262,7 @@ fn accelerator(s: Shortcut) -> Option<muda::accelerator::Accelerator> {
         "I" => Code::KeyI,
         "O" => Code::KeyO,
         "Q" => Code::KeyQ,
+        "R" => Code::KeyR,
         "S" => Code::KeyS,
         "T" => Code::KeyT,
         "V" => Code::KeyV,
