@@ -805,9 +805,7 @@ impl EditorState {
     /// Moves a lane one step up (`up`) or down on screen.
     pub fn move_lane(&mut self, id: TrackId, up: bool) -> bool {
         self.edit("Moved lane", |p| {
-            // Video lanes are drawn top-down from the highest track index.
-            let video = p.track(id).is_some_and(|t| t.kind == TrackKind::Video);
-            if p.move_track(id, up == video) {
+            if shift_lane(p, id, up) {
                 Ok(())
             } else {
                 Err(ProjectError::InvalidEdit("the lane cannot move further"))
@@ -816,6 +814,26 @@ impl EditorState {
         .is_some()
     }
 
+    /// [`Self::move_lane`] as part of an ongoing gesture.
+    pub fn shift_lane(&mut self, id: TrackId, up: bool) -> bool {
+        shift_lane(&mut self.project, id, up)
+    }
+
+    /// Whether there is another lane of the same kind above (`up`) or below.
+    pub fn can_move_lane(&self, id: TrackId, up: bool) -> bool {
+        let Some(kind) = self.project.track(id).map(|t| t.kind) else {
+            return false;
+        };
+        let lanes = self.project.lanes_of(kind);
+        let end = if up == (kind == TrackKind::Video) {
+            lanes.last()
+        } else {
+            lanes.first()
+        };
+        end.is_some_and(|&i| self.project.tracks[i].id != id)
+    }
+
+    /// Mute and solo exclude each other: muting a lane ends its solo.
     pub fn toggle_mute(&mut self, id: TrackId) {
         self.edit("Toggled mute", |p| {
             let t = p
@@ -824,17 +842,24 @@ impl EditorState {
                 .find(|t| t.id == id)
                 .ok_or(ProjectError::UnknownTrack(id))?;
             t.muted = !t.muted;
+            if t.muted {
+                t.solo = false;
+            }
             Ok(())
         });
     }
 
-    /// Solo is exclusive: soloing a lane un-solos the other lanes of its kind.
+    /// Solo is exclusive: soloing a lane un-solos the other lanes of its kind
+    /// and unmutes it.
     pub fn toggle_solo(&mut self, id: TrackId) {
         self.edit("Toggled solo", |p| {
             let t = p.track(id).ok_or(ProjectError::UnknownTrack(id))?;
             let (kind, solo) = (t.kind, !t.solo);
             for t in p.tracks.iter_mut().filter(|t| t.kind == kind) {
                 t.solo = solo && t.id == id;
+                if t.solo {
+                    t.muted = false;
+                }
             }
             Ok(())
         });
@@ -1080,6 +1105,15 @@ impl EditorState {
     pub fn selected_profile(&self) -> &ExportProfile {
         &self.export_settings
     }
+}
+
+/// Video lanes are drawn top-down from the highest track index, audio lanes
+/// from the lowest.
+fn shift_lane(project: &mut Project, id: TrackId, up: bool) -> bool {
+    let video = project
+        .track(id)
+        .is_some_and(|t| t.kind == TrackKind::Video);
+    project.move_track(id, up == video)
 }
 
 #[cfg(test)]
@@ -1948,6 +1982,8 @@ mod tests {
         assert_eq!(st.project.tracks[1].id, v2);
         assert_eq!(st.project.tracks.last().unwrap().id, a2);
         // V2 is drawn above V1: moving it up is impossible, down works.
+        assert!(!st.can_move_lane(v2, true) && st.can_move_lane(v2, false));
+        assert!(!st.can_move_lane(TrackId::new(), true));
         assert!(!st.move_lane(v2, true));
         assert!(st.move_lane(v2, false));
         assert_eq!(st.project.tracks[0].id, v2);
@@ -1955,7 +1991,11 @@ mod tests {
         st.toggle_mute(a2);
         st.toggle_solo(a2);
         let track = st.project.track(a2).unwrap();
-        assert!(track.muted && track.solo);
+        assert!(!track.muted && track.solo, "solo ends mute");
+        st.toggle_mute(a2);
+        let track = st.project.track(a2).unwrap();
+        assert!(track.muted && !track.solo, "mute ends solo");
+        st.toggle_solo(a2);
         // Soloing another audio lane un-solos A2; video lanes are unaffected.
         let a1 = st
             .project

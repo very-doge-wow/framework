@@ -129,6 +129,10 @@ pub struct FrameworkApp {
     transition_drag: Option<(ClipId, f64, Time)>,
     /// Vertical lane scroll offset in pixels, for timelines with many lanes.
     lane_scroll: f32,
+    /// Lane whose header is being dragged to reorder it.
+    lane_drag: Option<TrackId>,
+    /// Fixed point of the ongoing wheel or pinch zoom.
+    zoom_anchor: Option<ZoomAnchor>,
     marquee: Option<Marquee>,
     /// A drag that started in the ruler is moving the playhead.
     scrubbing: bool,
@@ -187,8 +191,8 @@ impl FrameworkApp {
             project_revision: 0,
             export_job: None,
             export_window: false,
-            preset_browser: Default::default(),
-            format_browser: Default::default(),
+            preset_browser: crate::presets::PresetBrowser::new(),
+            format_browser: crate::presets::PresetBrowser::new(),
             inspector_gesture: false,
             generator_gesture: false,
             inspector_controls: Vec::new(),
@@ -207,6 +211,8 @@ impl FrameworkApp {
             drag: None,
             transition_drag: None,
             lane_scroll: 0.0,
+            lane_drag: None,
+            zoom_anchor: None,
             marquee: None,
             scrubbing: false,
             snapping: true,
@@ -1897,7 +1903,7 @@ impl FrameworkApp {
                 ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.pointer.hover_pos()));
             if zoom != 1.0 {
                 let x = pointer.map_or(0.0, |p| (p.x - origin).max(0.0));
-                self.state.zoom_around(zoom, x);
+                self.zoom_at_pointer(zoom, x);
             }
             // The wheel scrolls lanes when they do not fit; horizontal
             // scrolling (or Shift + wheel) always scrolls time.
@@ -1914,6 +1920,28 @@ impl FrameworkApp {
                 self.state.scroll = (self.state.scroll + f64::from(delta)).max(0.0);
             }
         }
+    }
+
+    /// Zooms around the pointer at timeline offset `x`. The view cannot scroll
+    /// before zero, which pushes the time under the pointer away when zooming
+    /// out near the start, so that time is remembered until the pointer or the
+    /// view moves: zooming back in returns to it.
+    fn zoom_at_pointer(&mut self, factor: f32, x: f32) {
+        let view = (self.state.zoom, self.state.scroll);
+        let secs = self
+            .zoom_anchor
+            .filter(|a| (a.x - x).abs() < 1.0 && a.view == view)
+            .map_or_else(
+                || f64::from(x) / f64::from(view.0) + view.1,
+                |anchor| anchor.secs,
+            );
+        self.state.zoom_by(factor);
+        self.state.scroll = (secs - f64::from(x) / f64::from(self.state.zoom)).max(0.0);
+        self.zoom_anchor = Some(ZoomAnchor {
+            x,
+            secs,
+            view: (self.state.zoom, self.state.scroll),
+        });
     }
 
     /// Snaps a playhead position to the nearest clip edge within
@@ -1989,6 +2017,44 @@ impl FrameworkApp {
         (m, m.translate(Vec2::new(24.0, 0.0)))
     }
 
+    /// The buttons in a lane header that move the lane up and down.
+    fn lane_arrows(header: Rect) -> (Rect, Rect) {
+        let up = Rect::from_min_size(
+            Pos2::new(header.right() - 17.0, header.center().y - 16.0),
+            Vec2::new(15.0, 15.0),
+        );
+        (up, up.translate(Vec2::new(0.0, 17.0)))
+    }
+
+    /// Moves the lane whose header is dragged to the row under the pointer,
+    /// one undo step for the whole drag.
+    fn drag_lane(&mut self, ui: &egui::Ui, lanes: &[(TrackId, Rect)]) {
+        let Some(id) = self.lane_drag else {
+            return;
+        };
+        let (down, pointer) = ui.input(|i| (i.pointer.primary_down(), i.pointer.interact_pos()));
+        if let Some(pos) = pointer
+            && let Some(from) = lanes.iter().position(|(t, _)| *t == id)
+        {
+            let to = lanes
+                .iter()
+                .position(|(_, r)| pos.y < r.bottom())
+                .unwrap_or(lanes.len() - 1);
+            for _ in 0..from.abs_diff(to) {
+                if !self.state.shift_lane(id, to < from) {
+                    break;
+                }
+                self.touch();
+            }
+        }
+        if down {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else {
+            self.lane_drag = None;
+            self.state.end_gesture("Moved lane");
+        }
+    }
+
     /// Lane headers and clip interactions: selection, drag to move, edge
     /// drags to trim, context menus.
     fn timeline_clips(&mut self, ui: &egui::Ui, rect: Rect, commands: &mut Vec<TimelineCommand>) {
@@ -2024,11 +2090,26 @@ impl FrameworkApp {
             let visible =
                 Rect::from_min_max(Pos2::new(rect.left(), rect.top() + RULER_HEIGHT), rect.max);
             if visible.contains_rect(mute) {
-                let head = ui.interact(header, ui.scope_id().with(("lane", track)), Sense::click());
+                let head = ui
+                    .interact(
+                        header,
+                        ui.scope_id().with(("lane", track)),
+                        Sense::click_and_drag(),
+                    )
+                    .on_hover_text(match kind {
+                        TrackKind::Video => "Video lane: drag up or down to reorder",
+                        TrackKind::Audio => "Audio lane: drag up or down to reorder",
+                    });
                 if head.clicked() {
                     activate = Some(track);
                 }
-                head.context_menu(|ui| lane_menu(ui, track, kind, commands));
+                if head.drag_started_by(egui::PointerButton::Primary) {
+                    self.end_inspector_gesture();
+                    self.state.begin_gesture();
+                    self.lane_drag = Some(track);
+                }
+                let movable = [true, false].map(|up| self.state.can_move_lane(track, up));
+                head.context_menu(|ui| lane_menu(ui, track, kind, movable, commands));
                 let tip = match kind {
                     TrackKind::Video => "Mute: hide this lane",
                     TrackKind::Audio => "Mute: silence this lane",
@@ -2046,6 +2127,21 @@ impl FrameworkApp {
                     .clicked()
                 {
                     commands.push(TimelineCommand::Solo(track));
+                }
+                let (up, down) = Self::lane_arrows(header);
+                for (r, upwards, tip) in
+                    [(up, true, "Move lane up"), (down, false, "Move lane down")]
+                {
+                    let id = ui.scope_id().with(("move-lane", track, upwards));
+                    if visible.contains_rect(r)
+                        && self.state.can_move_lane(track, upwards)
+                        && ui
+                            .interact(r, id, Sense::click())
+                            .on_hover_text(tip)
+                            .clicked()
+                    {
+                        commands.push(TimelineCommand::MoveLane(track, upwards));
+                    }
                 }
             }
             for (id, r) in clips {
@@ -2190,6 +2286,7 @@ impl FrameworkApp {
             }
         }
         self.generator_drop(ui, rect, &lanes);
+        self.drag_lane(ui, &lanes);
         if self.transition_drag.is_some() && !ui.input(|i| i.pointer.primary_down()) {
             self.transition_drag = None;
             self.state.end_gesture("Changed transition");
@@ -2496,8 +2593,13 @@ impl FrameworkApp {
                     theme::ACCENT,
                 );
             }
+            let icon = Rect::from_min_size(
+                Pos2::new(rect.left() + 7.0, lane.top() + 7.0),
+                Vec2::new(15.0, 12.0),
+            );
+            paint_lane_icon(&painter, icon, track.kind, active);
             painter.text(
-                Pos2::new(rect.left() + 8.0, lane.top() + 5.0),
+                Pos2::new(rect.left() + 26.0, lane.top() + 5.0),
                 Align2::LEFT_TOP,
                 &track.name,
                 FontId::proportional(13.0),
@@ -2521,6 +2623,24 @@ impl FrameworkApp {
                     label,
                     FontId::proportional(10.0),
                     if on { Color32::BLACK } else { theme::TEXT_DIM },
+                );
+            }
+            let (up, down) = Self::lane_arrows(header);
+            for (r, upwards) in [(up, true), (down, false)] {
+                let color = if self.state.can_move_lane(track.id, upwards) {
+                    theme::TEXT_DIM
+                } else {
+                    theme::TEXT_DIM.gamma_multiply(0.3)
+                };
+                let dy = if upwards { -2.5 } else { 2.5 };
+                let c = r.center();
+                painter.line(
+                    vec![
+                        c + Vec2::new(-4.0, -dy),
+                        c + Vec2::new(0.0, dy),
+                        c + Vec2::new(4.0, -dy),
+                    ],
+                    Stroke::new(1.5, color),
                 );
             }
             for clip in &track.clips {
@@ -2746,6 +2866,7 @@ impl FrameworkApp {
             .show(ctx, |ui| {
                 ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
+                browser.hold_size(ui);
                 ui.label(egui::RichText::new("Target").strong());
                 ui.horizontal(|ui| {
                     picture_frame(ui, &settings);
@@ -2887,6 +3008,7 @@ impl FrameworkApp {
                     .small()
                     .color(theme::TEXT_DIM),
                 );
+                browser.remember_size(ui);
                     });
                     if browser.open {
                         ui.separator();
@@ -2918,6 +3040,7 @@ impl FrameworkApp {
         let shown = window.open(&mut open).collapsible(false).show(ctx, |ui| {
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
+                    self.preset_browser.hold_size(ui);
                     ui.horizontal(|ui| {
                         ui.label("Preset");
                         ui.label(egui::RichText::new(&self.state.selected_profile().name).strong());
@@ -2966,6 +3089,7 @@ impl FrameworkApp {
                             }
                         }
                     }
+                    self.preset_browser.remember_size(ui);
                 });
                 if self.preset_browser.open {
                     ui.separator();
@@ -3194,6 +3318,54 @@ const EDGE_PX: f32 = 6.0;
 const FADE_HANDLE_PX: f32 = 10.0;
 /// Distance within which dragged clips snap to edges and the playhead.
 const SNAP_PX: f32 = 8.0;
+/// The point a wheel or pinch zoom keeps under the pointer.
+#[derive(Debug, Clone, Copy)]
+struct ZoomAnchor {
+    /// Pointer offset from the start of the time area.
+    x: f32,
+    secs: f64,
+    /// Zoom and scroll that the last zoom step left behind.
+    view: (f32, f64),
+}
+
+/// A film camera for video lanes, a loudspeaker for audio lanes, in the
+/// colours of their clips.
+fn paint_lane_icon(painter: &egui::Painter, r: Rect, kind: TrackKind, active: bool) {
+    let color = match kind {
+        TrackKind::Video => theme::VIDEO_LANE_ICON,
+        TrackKind::Audio => theme::AUDIO_LANE_ICON,
+    }
+    .gamma_multiply(if active { 1.0 } else { 0.5 });
+    let at = |x: f32, y: f32| r.min + Vec2::new(x * r.width(), y * r.height());
+    let fill = |points: Vec<Pos2>| {
+        painter.add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
+    };
+    match kind {
+        TrackKind::Video => {
+            painter.rect_filled(Rect::from_min_max(at(0.0, 0.1), at(0.64, 0.9)), 2.0, color);
+            fill(vec![
+                at(0.7, 0.42),
+                at(1.0, 0.15),
+                at(1.0, 0.85),
+                at(0.7, 0.58),
+            ]);
+        }
+        TrackKind::Audio => {
+            painter.rect_filled(Rect::from_min_max(at(0.0, 0.3), at(0.2, 0.7)), 0.0, color);
+            fill(vec![at(0.2, 0.3), at(0.5, 0.0), at(0.5, 1.0), at(0.2, 0.7)]);
+            for radius in [0.2, 0.42] {
+                let arc = (-4..=4)
+                    .map(|i| {
+                        let a = i as f32 * 0.22;
+                        at(0.55, 0.5) + Vec2::new(a.cos(), a.sin()) * radius * r.width()
+                    })
+                    .collect();
+                painter.line(arc, Stroke::new(1.3, color));
+            }
+        }
+    }
+}
+
 const MUTE_COLOR: Color32 = Color32::from_rgb(0xe0, 0x6c, 0x4c);
 const SOLO_COLOR: Color32 = Color32::from_rgb(0xe8, 0xc5, 0x47);
 
@@ -3702,24 +3874,26 @@ fn lane_menu(
     ui: &mut egui::Ui,
     track: TrackId,
     kind: TrackKind,
+    [up, down]: [bool; 2],
     commands: &mut Vec<TimelineCommand>,
 ) {
     use TimelineCommand as C;
     let items = [
-        ("Add video lane", C::AddLane(TrackKind::Video)),
-        ("Add audio lane", C::AddLane(TrackKind::Audio)),
-        ("Move lane up", C::MoveLane(track, true)),
-        ("Move lane down", C::MoveLane(track, false)),
+        ("Add video lane", true, C::AddLane(TrackKind::Video)),
+        ("Add audio lane", true, C::AddLane(TrackKind::Audio)),
+        ("Move lane up", up, C::MoveLane(track, true)),
+        ("Move lane down", down, C::MoveLane(track, false)),
         (
             match kind {
                 TrackKind::Video => "Delete video lane",
                 TrackKind::Audio => "Delete audio lane",
             },
+            true,
             C::RemoveLane(track),
         ),
     ];
-    for (label, command) in items {
-        if ui.button(label).clicked() {
+    for (label, enabled, command) in items {
+        if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
             commands.push(command);
             ui.close();
         }
@@ -4094,6 +4268,132 @@ mod tests {
         app.project_settings_window = false;
         frame(&mut app, &ctx, vec![]);
         assert_eq!(app.state.project.settings, s);
+    }
+
+    #[test]
+    fn the_settings_window_keeps_its_sizes_across_toggles_and_restarts() {
+        let size = |ctx: &egui::Context| {
+            #[allow(deprecated)]
+            ctx.memory(|m| {
+                m.areas()
+                    .visible_layer_ids()
+                    .into_iter()
+                    .filter(|l| l.order == egui::Order::Middle)
+                    .filter_map(|l| m.area_rect(l.id))
+                    .map(|r| r.size())
+                    .next()
+                    .unwrap()
+            })
+        };
+        let (mut ctx, mut app) = app_with_project();
+        app.project_settings_window = true;
+        let mut expected: [Option<Vec2>; 2] = [None; 2];
+        for round in 0..8 {
+            if round == 4 {
+                // The next start of the app restores egui's saved memory.
+                let memory = ctx.memory(|m| m.clone());
+                (ctx, app) = app_with_project();
+                ctx.memory_mut(|m| *m = memory);
+                app.project_settings_window = true;
+                for _ in 0..6 {
+                    frame(&mut app, &ctx, vec![]);
+                }
+            }
+            for n in 0..6 {
+                frame(&mut app, &ctx, vec![]);
+                // The very first window still measures its contents.
+                if round == 0 && n < 5 {
+                    continue;
+                }
+                let now = size(&ctx);
+                let want = *expected[usize::from(app.format_browser.open)].get_or_insert(now);
+                assert!(
+                    (now - want).abs().max_elem() < 1.0,
+                    "round {round} frame {n}: {now:?} instead of {want:?}"
+                );
+            }
+            let toggle = app.settings_buttons[0].unwrap();
+            frame(&mut app, &ctx, click(toggle.center()));
+        }
+    }
+
+    #[test]
+    fn the_wheel_zooms_around_the_pointer() {
+        let (ctx, mut app) = app_with_project();
+        frame(&mut app, &ctx, vec![]);
+        app.state.zoom = 100.0;
+        app.state.set_playhead(Time::from_seconds(1.0));
+        let pos = pos2(600.0, 760.0);
+        let x = pos.x - (app.lane_rects[0].1.left() + HEADER_WIDTH);
+        let under = |app: &FrameworkApp| app.state.x_to_time(x).as_seconds();
+        let wheel = |app: &mut FrameworkApp, delta: f32| {
+            let event = Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, delta),
+                modifiers: Modifiers::COMMAND,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+            };
+            frame(app, &ctx, vec![Event::PointerMoved(pos), event]);
+            for _ in 0..30 {
+                frame(app, &ctx, vec![]);
+            }
+        };
+        let start = under(&app);
+        wheel(&mut app, 80.0);
+        assert!(app.state.zoom > 120.0);
+        assert!((under(&app) - start).abs() < 1e-3);
+        // Zooming out runs into the start of the timeline; back in, the same
+        // time is under the pointer again.
+        wheel(&mut app, -200.0);
+        assert_eq!(app.state.scroll, 0.0);
+        assert!(under(&app) > start + 0.5);
+        wheel(&mut app, 200.0);
+        assert!((under(&app) - start).abs() < 1e-3, "{}", under(&app));
+        // After the view moved, the time that is under the pointer now counts.
+        app.state.scroll += 1.0;
+        let start = under(&app);
+        wheel(&mut app, 40.0);
+        assert!((under(&app) - start).abs() < 1e-3);
+    }
+
+    #[test]
+    fn lanes_are_reordered_with_the_arrows_and_by_dragging() {
+        let (ctx, mut app) = app_with_project();
+        for _ in 0..2 {
+            app.timeline_command(TimelineCommand::AddLane(TrackKind::Video));
+        }
+        frame(&mut app, &ctx, vec![]);
+        let rows = |app: &FrameworkApp| app.lane_rects.iter().map(|l| l.0).collect::<Vec<_>>();
+        let before = rows(&app);
+        let (a, b, c) = (before[0], before[1], before[2]);
+        let (_, down) = FrameworkApp::lane_arrows(app.lane_rects[0].1);
+        frame(&mut app, &ctx, click(down.center()));
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(rows(&app)[..3], [b, a, c]);
+        // The topmost lane has nowhere to go.
+        let (up, _) = FrameworkApp::lane_arrows(app.lane_rects[0].1);
+        frame(&mut app, &ctx, click(up.center()));
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(rows(&app)[..3], [b, a, c]);
+        let (up, _) = FrameworkApp::lane_arrows(app.lane_rects[1].1);
+        frame(&mut app, &ctx, click(up.center()));
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(rows(&app), before);
+        // Dragging past the audio lanes stops at the last video lane.
+        let grip =
+            |app: &FrameworkApp, row: usize| app.lane_rects[row].1.left_top() + vec2(30.0, 8.0);
+        let undo = app.state.undo_depth();
+        let (from, to) = (grip(&app, 0), grip(&app, before.len() - 1));
+        drag(&mut app, &ctx, from, to + vec2(0.0, 300.0));
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(rows(&app)[..3], [b, c, a]);
+        assert_eq!(app.state.undo_depth(), undo + 1, "one undo step");
+        assert!(app.lane_drag.is_none());
+        let (from, to) = (grip(&app, 2), grip(&app, 0));
+        drag(&mut app, &ctx, from, to);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(rows(&app), before);
     }
 
     #[test]
@@ -5651,7 +5951,7 @@ mod tests {
         frame(&mut app, &ctx, click(mute.center()));
         frame(&mut app, &ctx, click(solo.center()));
         let t = app.state.project.track(track).unwrap();
-        assert!(t.muted && t.solo);
+        assert!(!t.muted && t.solo, "solo replaces mute");
         let h = header.left_top() + vec2(4.0, 4.0);
         frame(
             &mut app,
@@ -6058,8 +6358,20 @@ mod tests {
             let mut out = ctx.run_ui(input(click(pos2(40.0, y as f32))), |ui| {
                 clip_menu(ui, &mut commands);
                 ui.separator();
-                lane_menu(ui, TrackId::new(), TrackKind::Video, &mut commands);
-                lane_menu(ui, TrackId::new(), TrackKind::Audio, &mut commands);
+                lane_menu(
+                    ui,
+                    TrackId::new(),
+                    TrackKind::Video,
+                    [true; 2],
+                    &mut commands,
+                );
+                lane_menu(
+                    ui,
+                    TrackId::new(),
+                    TrackKind::Audio,
+                    [true; 2],
+                    &mut commands,
+                );
             });
             out.textures_delta.clear();
             for c in commands {
