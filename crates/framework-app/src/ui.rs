@@ -109,6 +109,8 @@ pub struct FrameworkApp {
     size_controls: Vec<Rect>,
     /// Whether the inspector shows clip sizes in output pixels instead of percent.
     size_in_pixels: bool,
+    /// Whether the focused size field holds a number that was typed.
+    size_typed: bool,
     /// Whether scaling a clip changes its width and height together.
     keep_proportions: bool,
     /// Display size of the pictures measured so far, by media source.
@@ -203,6 +205,7 @@ impl FrameworkApp {
             inspector_controls: Vec::new(),
             size_controls: Vec::new(),
             size_in_pixels: false,
+            size_typed: false,
             keep_proportions: true,
             picture_sizes: Default::default(),
             default_transition_controls: Vec::new(),
@@ -1299,17 +1302,29 @@ impl FrameworkApp {
                             }
                             let pixels = was_in_pixels && matches!(i, 2 | 3);
                             ui.label(label);
+                            let typed_number = std::cell::Cell::new(None);
                             let r = ui.add(
                                 egui::DragValue::new(&mut pct[i])
                                     .range(range)
+                                    .custom_parser(|text| {
+                                        let text: String = text.split_whitespace().collect();
+                                        let number = text.replace('−', "-").parse().ok();
+                                        typed_number.set(Some(number.is_some()));
+                                        number
+                                    })
                                     .speed(if pixels { 1.0 } else { 0.5 })
                                     .fixed_decimals(if pixels { 0 } else { 1 })
                                     .suffix(suffix),
                             );
                             active |= r.dragged() || r.has_focus();
                             if matches!(i, 2 | 3) {
-                                entered[i - 2] =
-                                    r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                if let Some(number) = typed_number.get() {
+                                    self.size_typed = number;
+                                }
+                                if r.lost_focus() {
+                                    entered[i - 2] = std::mem::take(&mut self.size_typed)
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                }
                             }
                             if i == 3 {
                                 self.size_controls.push(r.rect);
@@ -5458,6 +5473,10 @@ mod tests {
         app.state.update_transforms(&[image], |t| t.scale = 1.0);
         frame(&mut app, &ctx, vec![]);
         assert_eq!(set(&mut app, false, "480"), [480.0, 480.0]);
+        // An empty field is no size.
+        app.state.update_transforms(&[image], |t| t.scale = 1.0);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(set(&mut app, false, " "), [1080.0, 1080.0]);
         app.state.selected_clips = vec![image, video];
         frame(&mut app, &ctx, vec![]);
         frame(&mut app, &ctx, vec![]);

@@ -143,7 +143,10 @@ impl Outline {
         if p.distance(self.rotate_handle()) <= GRAB {
             return Some(Handle::Rotate);
         }
-        if let Some(i) = self.corners().iter().position(|c| p.distance(*c) <= GRAB) {
+        // The nearest one: those of a thin picture are all within reach.
+        let corners = self.corners().map(|c| p.distance(c));
+        let nearest = (0..4).min_by(|&a, &b| corners[a].total_cmp(&corners[b]));
+        if let Some(i) = nearest.filter(|&i| corners[i] <= GRAB) {
             return Some(Handle::Corner(i));
         }
         self.contains(p).then_some(Handle::Move)
@@ -545,6 +548,7 @@ mod tests {
         let mut thin = t;
         thin.set_height_scale(0.1, false);
         let o = Outline::new(view(), (0.5, 0.5), &thin);
+        assert_eq!(o.hit(o.corners()[3]), Some(Handle::Corner(3)));
         let start = pos2(o.corners()[0].x, o.centre.y);
         let to = start - vec2(o.half.x, 0.0);
         let wide = drag(
