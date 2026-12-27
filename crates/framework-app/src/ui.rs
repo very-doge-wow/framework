@@ -1145,6 +1145,13 @@ impl FrameworkApp {
                         let kind = egui::Role::Button;
                         egui::WidgetInfo::selected(kind, true, selected, asset.display_name())
                     });
+                    if response.clicked() {
+                        self.state.selected_media = Some(asset.id);
+                    }
+                    if response.double_clicked() {
+                        self.state.selected_media = Some(asset.id);
+                        add = true;
+                    }
                     // Files are only read once their row comes into view.
                     if !ui.is_rect_visible(rect) {
                         continue;
@@ -1155,14 +1162,7 @@ impl FrameworkApp {
                     if let MediaPreview::Failed(e) = preview {
                         tip = format!("{tip}\nNo preview: {e}");
                     }
-                    let response = response.on_hover_text(tip);
-                    if response.clicked() {
-                        self.state.selected_media = Some(asset.id);
-                    }
-                    if response.double_clicked() {
-                        self.state.selected_media = Some(asset.id);
-                        add = true;
-                    }
+                    response.on_hover_text(tip);
                 }
             });
         ui.separator();
