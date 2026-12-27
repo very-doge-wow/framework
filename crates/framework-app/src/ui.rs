@@ -130,7 +130,7 @@ pub struct FrameworkApp {
     /// Vertical lane scroll offset in pixels, for timelines with many lanes.
     lane_scroll: f32,
     /// Lane whose header is being dragged to reorder it.
-    lane_drag: Option<TrackId>,
+    lane_drag: Option<LaneDrag>,
     /// Fixed point of the ongoing wheel or pinch zoom.
     zoom_anchor: Option<ZoomAnchor>,
     marquee: Option<Marquee>,
@@ -2024,22 +2024,29 @@ impl FrameworkApp {
         (up, up.translate(Vec2::new(0.0, 17.0)))
     }
 
-    /// Moves the lane whose header is dragged to the row under the pointer,
-    /// one undo step for the whole drag.
+    /// Lets the lane whose header is dragged follow the pointer, and moves it
+    /// to the row it covers most; one undo step for the whole drag.
     fn drag_lane(&mut self, ui: &egui::Ui, lanes: &[(TrackId, Rect)]) {
-        let Some(id) = self.lane_drag else {
+        let Some(mut drag) = self.lane_drag else {
             return;
         };
         let (down, pointer) = ui.input(|i| (i.pointer.primary_down(), i.pointer.interact_pos()));
+        let project = &self.state.project;
+        let kind = |id: TrackId| project.track(id).map(|t| t.kind);
+        // Lanes only move among those of their kind.
+        let rows: Vec<_> = lanes
+            .iter()
+            .filter(|(t, _)| kind(*t) == kind(drag.track))
+            .collect();
         if let Some(pos) = pointer
-            && let Some(from) = lanes.iter().position(|(t, _)| *t == id)
+            && let Some(from) = rows.iter().position(|(t, _)| *t == drag.track)
         {
-            let to = lanes
-                .iter()
-                .position(|(_, r)| pos.y < r.bottom())
-                .unwrap_or(lanes.len() - 1);
+            let (first, last) = (rows[0].1.top(), rows[rows.len() - 1].1.top());
+            drag.top = (pos.y - drag.grab).clamp(first, last);
+            self.lane_drag = Some(drag);
+            let to = ((drag.top - first) / TRACK_HEIGHT).round() as usize;
             for _ in 0..from.abs_diff(to) {
-                if !self.state.shift_lane(id, to < from) {
+                if !self.state.shift_lane(drag.track, to < from) {
                     break;
                 }
                 self.touch();
@@ -2088,23 +2095,29 @@ impl FrameworkApp {
             let visible =
                 Rect::from_min_max(Pos2::new(rect.left(), rect.top() + RULER_HEIGHT), rect.max);
             if visible.contains_rect(mute) {
-                let head = ui
-                    .interact(
-                        header,
-                        ui.scope_id().with(("lane", track)),
-                        Sense::click_and_drag(),
-                    )
-                    .on_hover_text(match kind {
+                let mut head = ui.interact(
+                    header,
+                    ui.scope_id().with(("lane", track)),
+                    Sense::click_and_drag(),
+                );
+                if self.lane_drag.is_none() {
+                    head = head.on_hover_text(match kind {
                         TrackKind::Video => "Video lane: drag up or down to reorder",
                         TrackKind::Audio => "Audio lane: drag up or down to reorder",
                     });
+                }
                 if head.clicked() {
                     activate = Some(track);
                 }
                 if head.drag_started_by(egui::PointerButton::Primary) {
                     self.end_inspector_gesture();
                     self.state.begin_gesture();
-                    self.lane_drag = Some(track);
+                    let grabbed = ui.input(|i| i.pointer.press_origin());
+                    self.lane_drag = Some(LaneDrag {
+                        track,
+                        grab: grabbed.map_or(0.0, |p| p.y - lane.top()),
+                        top: lane.top(),
+                    });
                 }
                 let movable = [true, false].map(|up| self.state.can_move_lane(track, up));
                 head.context_menu(|ui| lane_menu(ui, track, kind, movable, commands));
@@ -2526,6 +2539,199 @@ impl FrameworkApp {
         self.touch();
     }
 
+    /// One lane at `lane`: its header, clips and transitions. `linked` are the
+    /// selected clips with those grouped with them.
+    fn paint_lane(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        lane: Rect,
+        track: &framework_core::Track,
+        (linked, group_colors): (
+            &[ClipId],
+            &std::collections::HashMap<framework_core::GroupId, Color32>,
+        ),
+    ) {
+        let project = &self.state.project;
+        let font = FontId::proportional(11.0);
+        let active = project.lane_active(track);
+        let is_target = self.state.active_lanes.lane(track.kind) == Some(track.id);
+        painter.rect_filled(
+            lane,
+            4.0,
+            if is_target {
+                theme::ACTIVE_LANE
+            } else {
+                theme::LANE
+            },
+        );
+        if is_target {
+            // A bar down the left edge marks where a paste will land.
+            painter.rect_filled(
+                Rect::from_min_size(lane.min, Vec2::new(3.0, lane.height())),
+                2.0,
+                theme::ACCENT,
+            );
+        }
+        let icon = Rect::from_min_size(
+            Pos2::new(rect.left() + 7.0, lane.top() + 7.0),
+            Vec2::new(15.0, 12.0),
+        );
+        paint_lane_icon(painter, icon, track.kind, active);
+        painter.text(
+            Pos2::new(rect.left() + 26.0, lane.top() + 5.0),
+            Align2::LEFT_TOP,
+            &track.name,
+            FontId::proportional(13.0),
+            if active {
+                Color32::WHITE
+            } else {
+                theme::TEXT_DIM
+            },
+        );
+        let header = Rect::from_min_size(lane.min, Vec2::new(HEADER_WIDTH - 4.0, lane.height()));
+        let (mute, solo) = Self::lane_buttons(header);
+        for (r, label, on, color) in [
+            (mute, "M", track.muted, MUTE_COLOR),
+            (solo, "S", track.solo, SOLO_COLOR),
+        ] {
+            painter.rect_filled(r, 3.0, if on { color } else { theme::PANEL });
+            painter.text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                label,
+                FontId::proportional(10.0),
+                if on { Color32::BLACK } else { theme::TEXT_DIM },
+            );
+        }
+        let (up, down) = Self::lane_arrows(header);
+        for (r, upwards) in [(up, true), (down, false)] {
+            let color = if self.state.can_move_lane(track.id, upwards) {
+                theme::TEXT_DIM
+            } else {
+                theme::TEXT_DIM.gamma_multiply(0.3)
+            };
+            let dy = if upwards { -2.5 } else { 2.5 };
+            let c = r.center();
+            painter.line(
+                vec![
+                    c + Vec2::new(-4.0, -dy),
+                    c + Vec2::new(0.0, dy),
+                    c + Vec2::new(4.0, -dy),
+                ],
+                Stroke::new(1.5, color),
+            );
+        }
+        for clip in &track.clips {
+            let asset = clip.media.and_then(|id| project.media(id));
+            let Some(r) = self.clip_rect(rect, lane, clip) else {
+                continue;
+            };
+            let (name, mut fill) = match (asset, &clip.generator) {
+                (Some(asset), _) => (
+                    asset.display_name(),
+                    match asset.kind() {
+                        _ if track.kind == TrackKind::Audio => theme::AUDIO_CLIP,
+                        MediaKind::Video => theme::VIDEO_CLIP,
+                        MediaKind::Image => theme::IMAGE_CLIP,
+                        MediaKind::Audio => theme::AUDIO_CLIP,
+                    },
+                ),
+                (None, Some(generator)) => (generator.label().to_owned(), theme::GENERATOR_CLIP),
+                (None, None) => continue,
+            };
+            if !active {
+                fill = fill.gamma_multiply(0.4);
+            }
+            painter.rect_filled(r, 4.0, fill);
+            // A dark edge keeps touching clips of one colour apart.
+            painter.rect_stroke(
+                r,
+                4.0,
+                Stroke::new(CLIP_EDGE_PX, theme::BG),
+                StrokeKind::Inside,
+            );
+            if let Some(generator) = &clip.generator {
+                generators::paint_clip_band(painter, r, generator, active);
+            }
+            let selected = self.state.selected_clips.contains(&clip.id);
+            let span = self.clip_span(rect, clip);
+            paint_fades(painter, r, span, clip, self.state.zoom, selected);
+            if selected || linked.contains(&clip.id) {
+                let width = if selected { 2.0 } else { 1.0 };
+                painter.rect_stroke(
+                    r,
+                    4.0,
+                    Stroke::new(width, Color32::WHITE),
+                    StrokeKind::Inside,
+                );
+            }
+            if selected && r.width() > 3.0 * EDGE_PX {
+                // Trim handles.
+                for x in [r.left() + 2.0, r.right() - 5.0] {
+                    painter.rect_filled(
+                        Rect::from_min_size(Pos2::new(x, r.center().y - 8.0), Vec2::new(3.0, 16.0)),
+                        1.5,
+                        Color32::WHITE,
+                    );
+                }
+            }
+            let clipped = painter.with_clip_rect(r.shrink(2.0));
+            let mut text_x = 8.0;
+            if let Some(color) = clip.group.and_then(|g| group_colors.get(&g)) {
+                // Band along the top in the group's colour.
+                painter.rect_filled(
+                    Rect::from_min_max(r.min, Pos2::new(r.right(), r.top() + 4.0)),
+                    egui::CornerRadius {
+                        nw: 4,
+                        ne: 4,
+                        sw: 0,
+                        se: 0,
+                    },
+                    *color,
+                );
+                paint_link(&clipped, r.left_center() + Vec2::new(8.0, 0.0), *color);
+                text_x = 24.0;
+            }
+            clipped.text(
+                r.left_center() + Vec2::new(text_x, 0.0),
+                Align2::LEFT_CENTER,
+                name,
+                font.clone(),
+                Color32::WHITE,
+            );
+        }
+        for (id, r, at) in self.transition_rects(rect, lane, track) {
+            let selected = self.state.selected_transition == Some(id);
+            painter.rect_filled(r, 3.0, Color32::from_black_alpha(150));
+            let stroke = if selected {
+                Stroke::new(2.0, Color32::WHITE)
+            } else {
+                Stroke::new(1.0, theme::ACCENT)
+            };
+            painter.rect_stroke(r, 3.0, stroke, StrokeKind::Inside);
+            // Two ramps crossing at the cut.
+            let inner = painter.with_clip_rect(r.shrink(2.0));
+            let ramp = Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.8));
+            inner.line_segment([r.left_bottom(), r.right_top()], ramp);
+            inner.line_segment([r.left_top(), r.right_bottom()], ramp);
+            let cut_x = rect.left() + HEADER_WIDTH + self.state.time_to_x(at);
+            let label = project
+                .clip(id)
+                .and_then(|c| c.transition_in)
+                .map_or("", |t| t.kind.label());
+            if r.width() > 70.0 {
+                inner.text(
+                    Pos2::new(cut_x, r.center().y),
+                    Align2::CENTER_CENTER,
+                    label,
+                    FontId::proportional(9.0),
+                    Color32::WHITE,
+                );
+            }
+        }
+    }
+
     fn paint_timeline(&self, ui: &egui::Ui, rect: Rect) {
         let painter = ui.painter_at(rect);
         let origin = rect.left() + HEADER_WIDTH;
@@ -2568,190 +2774,51 @@ impl FrameworkApp {
         let project = &self.state.project;
         let linked = project.with_groups(&self.state.selected_clips);
         let group_colors = group_colors(project);
+        let paint = |painter: &egui::Painter, index: usize, lane: Rect| {
+            let lane_groups = (&linked[..], &group_colors);
+            self.paint_lane(painter, rect, lane, &project.tracks[index], lane_groups);
+        };
+        let mut dragged = None;
         for (index, lane) in self.lane_layout(rect) {
-            let track = &project.tracks[index];
-            let active = project.lane_active(track);
-            let is_target = self.state.active_lanes.lane(track.kind) == Some(track.id);
-            painter.rect_filled(
+            let Some(drag) = self
+                .lane_drag
+                .filter(|d| d.track == project.tracks[index].id)
+            else {
+                paint(&painter, index, lane);
+                continue;
+            };
+            // Where the lane lands when it is dropped.
+            painter.rect_filled(lane, 4.0, theme::ACCENT.gamma_multiply(0.12));
+            painter.rect_stroke(
                 lane,
                 4.0,
-                if is_target {
-                    theme::ACTIVE_LANE
-                } else {
-                    theme::LANE
-                },
+                Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.7)),
+                StrokeKind::Inside,
             );
-            if is_target {
-                // A bar down the left edge marks where a paste will land.
-                painter.rect_filled(
-                    Rect::from_min_size(lane.min, Vec2::new(3.0, lane.height())),
-                    2.0,
-                    theme::ACCENT,
-                );
-            }
-            let icon = Rect::from_min_size(
-                Pos2::new(rect.left() + 7.0, lane.top() + 7.0),
-                Vec2::new(15.0, 12.0),
+            dragged = Some((
+                index,
+                Rect::from_min_size(Pos2::new(lane.left(), drag.top), lane.size()),
+            ));
+        }
+        if let Some((index, lane)) = dragged {
+            painter.add(
+                egui::Shadow {
+                    offset: [0, 4],
+                    blur: 12,
+                    spread: 0,
+                    color: Color32::from_black_alpha(160),
+                }
+                .as_shape(lane, 4.0),
             );
-            paint_lane_icon(&painter, icon, track.kind, active);
-            painter.text(
-                Pos2::new(rect.left() + 26.0, lane.top() + 5.0),
-                Align2::LEFT_TOP,
-                &track.name,
-                FontId::proportional(13.0),
-                if active {
-                    Color32::WHITE
-                } else {
-                    theme::TEXT_DIM
-                },
+            let mut ghost = painter.clone();
+            ghost.set_opacity(LANE_GHOST_OPACITY);
+            paint(&ghost, index, lane);
+            ghost.rect_stroke(
+                lane,
+                4.0,
+                Stroke::new(1.0, Color32::WHITE),
+                StrokeKind::Inside,
             );
-            let header =
-                Rect::from_min_size(lane.min, Vec2::new(HEADER_WIDTH - 4.0, lane.height()));
-            let (mute, solo) = Self::lane_buttons(header);
-            for (r, label, on, color) in [
-                (mute, "M", track.muted, MUTE_COLOR),
-                (solo, "S", track.solo, SOLO_COLOR),
-            ] {
-                painter.rect_filled(r, 3.0, if on { color } else { theme::PANEL });
-                painter.text(
-                    r.center(),
-                    Align2::CENTER_CENTER,
-                    label,
-                    FontId::proportional(10.0),
-                    if on { Color32::BLACK } else { theme::TEXT_DIM },
-                );
-            }
-            let (up, down) = Self::lane_arrows(header);
-            for (r, upwards) in [(up, true), (down, false)] {
-                let color = if self.state.can_move_lane(track.id, upwards) {
-                    theme::TEXT_DIM
-                } else {
-                    theme::TEXT_DIM.gamma_multiply(0.3)
-                };
-                let dy = if upwards { -2.5 } else { 2.5 };
-                let c = r.center();
-                painter.line(
-                    vec![
-                        c + Vec2::new(-4.0, -dy),
-                        c + Vec2::new(0.0, dy),
-                        c + Vec2::new(4.0, -dy),
-                    ],
-                    Stroke::new(1.5, color),
-                );
-            }
-            for clip in &track.clips {
-                let asset = clip.media.and_then(|id| project.media(id));
-                let Some(r) = self.clip_rect(rect, lane, clip) else {
-                    continue;
-                };
-                let (name, mut fill) = match (asset, &clip.generator) {
-                    (Some(asset), _) => (
-                        asset.display_name(),
-                        match asset.kind() {
-                            _ if track.kind == TrackKind::Audio => theme::AUDIO_CLIP,
-                            MediaKind::Video => theme::VIDEO_CLIP,
-                            MediaKind::Image => theme::IMAGE_CLIP,
-                            MediaKind::Audio => theme::AUDIO_CLIP,
-                        },
-                    ),
-                    (None, Some(generator)) => {
-                        (generator.label().to_owned(), theme::GENERATOR_CLIP)
-                    }
-                    (None, None) => continue,
-                };
-                if !active {
-                    fill = fill.gamma_multiply(0.4);
-                }
-                painter.rect_filled(r, 4.0, fill);
-                // A dark edge keeps touching clips of one colour apart.
-                painter.rect_stroke(
-                    r,
-                    4.0,
-                    Stroke::new(CLIP_EDGE_PX, theme::BG),
-                    StrokeKind::Inside,
-                );
-                if let Some(generator) = &clip.generator {
-                    generators::paint_clip_band(&painter, r, generator, active);
-                }
-                let selected = self.state.selected_clips.contains(&clip.id);
-                let span = self.clip_span(rect, clip);
-                paint_fades(&painter, r, span, clip, self.state.zoom, selected);
-                if selected || linked.contains(&clip.id) {
-                    let width = if selected { 2.0 } else { 1.0 };
-                    painter.rect_stroke(
-                        r,
-                        4.0,
-                        Stroke::new(width, Color32::WHITE),
-                        StrokeKind::Inside,
-                    );
-                }
-                if selected && r.width() > 3.0 * EDGE_PX {
-                    // Trim handles.
-                    for x in [r.left() + 2.0, r.right() - 5.0] {
-                        painter.rect_filled(
-                            Rect::from_min_size(
-                                Pos2::new(x, r.center().y - 8.0),
-                                Vec2::new(3.0, 16.0),
-                            ),
-                            1.5,
-                            Color32::WHITE,
-                        );
-                    }
-                }
-                let clipped = painter.with_clip_rect(r.shrink(2.0));
-                let mut text_x = 8.0;
-                if let Some(color) = clip.group.and_then(|g| group_colors.get(&g)) {
-                    // Band along the top in the group's colour.
-                    painter.rect_filled(
-                        Rect::from_min_max(r.min, Pos2::new(r.right(), r.top() + 4.0)),
-                        egui::CornerRadius {
-                            nw: 4,
-                            ne: 4,
-                            sw: 0,
-                            se: 0,
-                        },
-                        *color,
-                    );
-                    paint_link(&clipped, r.left_center() + Vec2::new(8.0, 0.0), *color);
-                    text_x = 24.0;
-                }
-                clipped.text(
-                    r.left_center() + Vec2::new(text_x, 0.0),
-                    Align2::LEFT_CENTER,
-                    name,
-                    font.clone(),
-                    Color32::WHITE,
-                );
-            }
-            for (id, r, at) in self.transition_rects(rect, lane, track) {
-                let selected = self.state.selected_transition == Some(id);
-                painter.rect_filled(r, 3.0, Color32::from_black_alpha(150));
-                let stroke = if selected {
-                    Stroke::new(2.0, Color32::WHITE)
-                } else {
-                    Stroke::new(1.0, theme::ACCENT)
-                };
-                painter.rect_stroke(r, 3.0, stroke, StrokeKind::Inside);
-                // Two ramps crossing at the cut.
-                let inner = painter.with_clip_rect(r.shrink(2.0));
-                let ramp = Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.8));
-                inner.line_segment([r.left_bottom(), r.right_top()], ramp);
-                inner.line_segment([r.left_top(), r.right_bottom()], ramp);
-                let cut_x = rect.left() + HEADER_WIDTH + self.state.time_to_x(at);
-                let label = project
-                    .clip(id)
-                    .and_then(|c| c.transition_in)
-                    .map_or("", |t| t.kind.label());
-                if r.width() > 70.0 {
-                    inner.text(
-                        Pos2::new(cut_x, r.center().y),
-                        Align2::CENTER_CENTER,
-                        label,
-                        FontId::proportional(9.0),
-                        Color32::WHITE,
-                    );
-                }
-            }
         }
 
         if let Some(m) = &self.marquee {
@@ -3320,6 +3387,19 @@ const EDGE_PX: f32 = 6.0;
 const FADE_HANDLE_PX: f32 = 10.0;
 /// Distance within which dragged clips snap to edges and the playhead.
 const SNAP_PX: f32 = 8.0;
+/// Opacity of the lane that follows the pointer while it is dragged.
+const LANE_GHOST_OPACITY: f32 = 0.8;
+
+/// A lane being dragged by its header.
+#[derive(Debug, Clone, Copy)]
+struct LaneDrag {
+    track: TrackId,
+    /// Distance from the top of the lane to the point that was grabbed.
+    grab: f32,
+    /// Where the top of the lane that follows the pointer is.
+    top: f32,
+}
+
 /// The point a wheel or pinch zoom keeps under the pointer.
 #[derive(Debug, Clone, Copy)]
 struct ZoomAnchor {
@@ -4457,6 +4537,26 @@ mod tests {
         let (up, _) = FrameworkApp::lane_arrows(app.lane_rects[1].1);
         frame(&mut app, &ctx, click(up.center()));
         frame(&mut app, &ctx, vec![]);
+        assert_eq!(rows(&app), before);
+        // The lane follows the pointer and takes the next row once it covers
+        // most of it.
+        let at = app.lane_rects[0].1.left_top() + vec2(30.0, 8.0);
+        let top = app.lane_rects[0].1.top();
+        let press = vec![
+            Event::PointerMoved(at),
+            pointer(at, PointerButton::Primary, true),
+        ];
+        frame(&mut app, &ctx, press);
+        for (dy, order) in [(20.0, [a, b, c]), (30.0, [b, a, c]), (10.0, [a, b, c])] {
+            let moved = vec![Event::PointerMoved(at + vec2(0.0, dy))];
+            frame(&mut app, &ctx, moved);
+            frame(&mut app, &ctx, vec![]);
+            assert_eq!(app.lane_drag.unwrap().top, top + dy);
+            assert_eq!(rows(&app)[..3], order, "{dy}");
+        }
+        let release = pointer(at + vec2(0.0, 10.0), PointerButton::Primary, false);
+        frame(&mut app, &ctx, vec![release]);
+        assert!(app.lane_drag.is_none());
         assert_eq!(rows(&app), before);
         // Dragging past the audio lanes stops at the last video lane.
         let grip =
