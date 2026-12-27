@@ -34,12 +34,12 @@ impl Outline {
     /// at scale 1 as a fraction of the frame.
     pub fn new(view: Rect, base: (f64, f64), t: &Transform) -> Self {
         let size = view.size();
-        let half_y = (base.1 * t.scale) as f32 * size.y / 2.0;
+        let half_y = (base.1 * t.height_scale()) as f32 * size.y / 2.0;
         Self {
             centre: view.min + vec2((0.5 + t.x) as f32 * size.x, (0.5 + t.y) as f32 * size.y),
             half: vec2(
                 (base.0 * t.scale) as f32 * size.x / 2.0,
-                (base.1 * t.scale) as f32 * size.y / 2.0,
+                (base.1 * t.height_scale()) as f32 * size.y / 2.0,
             ),
             angle: t.rotation.to_radians() as f32,
             handle: -half_y - ROTATE_DISTANCE,

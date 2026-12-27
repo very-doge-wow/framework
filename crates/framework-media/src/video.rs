@@ -373,13 +373,13 @@ impl Fitter {
         (w, h, x, y)
     }
 
-    /// Size of `src` oriented by `o` at `scale` times the size that fits the canvas.
+    /// Size of `src` oriented by `o` at `scale` (width, height) times the size that fits the canvas.
     pub(crate) fn picture_size(
         &self,
         src: &frame::Video,
         o: Orientation,
         pixel_aspect: f64,
-        scale: f64,
+        scale: (f64, f64),
     ) -> (u32, u32) {
         let display_w = f64::from(src.width()) * pixel_aspect;
         let (sw, sh) = if o.quarter_turns % 2 == 1 {
@@ -388,11 +388,11 @@ impl Fitter {
             (display_w, f64::from(src.height()))
         };
         let (fw, fh, _, _) = self.fit_rect(sw, sh);
-        if scale == 1.0 {
+        if scale == (1.0, 1.0) {
             return (fw, fh);
         }
-        let even = |v: u32| ((f64::from(v) * scale).round().clamp(2.0, 1e9) as u32) & !1;
-        (even(fw), even(fh))
+        let even = |v: u32, s: f64| ((f64::from(v) * s).round().clamp(2.0, 1e9) as u32) & !1;
+        (even(fw, scale.0), even(fh, scale.1))
     }
 
     /// Renders the part `[x0, y0, x1, y1]` of the `size` picture of `src` (see
@@ -682,9 +682,12 @@ mod tests {
         let mut fitter = Fitter::new(format::Pixel::RGBA, 8, 8);
         let src = rgba(4, 2);
         // A wide 4×2 picture turned sideways becomes tall.
-        assert_eq!(fitter.picture_size(&src, turns(1), 1.0, 1.0), (4, 8));
-        assert_eq!(fitter.picture_size(&src, turns(0), 1.0, 1.0), (8, 4));
-        assert_eq!(fitter.picture_size(&src, turns(0), 1.0, 0.5), (4, 2));
+        assert_eq!(fitter.picture_size(&src, turns(1), 1.0, (1.0, 1.0)), (4, 8));
+        assert_eq!(fitter.picture_size(&src, turns(0), 1.0, (1.0, 1.0)), (8, 4));
+        assert_eq!(fitter.picture_size(&src, turns(0), 1.0, (0.5, 0.5)), (4, 2));
+        // Width and height scale on their own.
+        assert_eq!(fitter.picture_size(&src, turns(0), 1.0, (0.5, 1.0)), (4, 4));
+        assert_eq!(fitter.picture_size(&src, turns(1), 1.0, (1.0, 0.5)), (4, 4));
         let (out, x, y) = fitter
             .picture_region((0, &src), turns(1), (4, 8), [0, 0, 4, 8])
             .unwrap();
@@ -709,8 +712,14 @@ mod tests {
         assert_eq!(again.data(0).as_ptr(), first);
         // 2×2 stored pixels: square fits 4×4 in an 8×4 canvas, 2:1 pixels fill it.
         let wide = Fitter::new(format::Pixel::RGBA, 8, 4);
-        assert_eq!(wide.picture_size(&rgba(2, 2), turns(0), 1.0, 1.0), (4, 4));
-        assert_eq!(wide.picture_size(&rgba(2, 2), turns(0), 2.0, 1.0), (8, 4));
+        assert_eq!(
+            wide.picture_size(&rgba(2, 2), turns(0), 1.0, (1.0, 1.0)),
+            (4, 4)
+        );
+        assert_eq!(
+            wide.picture_size(&rgba(2, 2), turns(0), 2.0, (1.0, 1.0)),
+            (8, 4)
+        );
     }
 
     #[test]
