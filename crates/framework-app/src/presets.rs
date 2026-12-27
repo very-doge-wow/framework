@@ -286,6 +286,8 @@ impl PresetBrowser {
         }
     }
 
+    /// Only for frames that began collapsed: in the frame that collapses the
+    /// browser, the settings are still laid out in the wide window.
     pub fn remember_size(&mut self, ui: &egui::Ui) {
         if !self.open {
             self.size = ui.min_rect().size();

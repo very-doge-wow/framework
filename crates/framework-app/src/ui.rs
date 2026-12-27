@@ -1896,13 +1896,14 @@ impl FrameworkApp {
         if !down {
             self.scrubbing = false;
         }
+        // Cmd/Ctrl + wheel and pinch arrive as zoom_delta.
+        let (scroll, zoom, pointer) =
+            ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.pointer.hover_pos()));
+        let x = pointer.map_or(0.0, |p| (p.x - origin).max(0.0));
+        self.zoom_anchor = self.zoom_anchor.filter(|a| (a.x - x).abs() < 1.0);
         // Anywhere over the timeline, also over clips and lane headers.
         if ui.rect_contains_pointer(rect) {
-            // Cmd/Ctrl + wheel and pinch arrive as zoom_delta.
-            let (scroll, zoom, pointer) =
-                ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.pointer.hover_pos()));
             if zoom != 1.0 {
-                let x = pointer.map_or(0.0, |p| (p.x - origin).max(0.0));
                 self.zoom_at_pointer(zoom, x);
             }
             // The wheel scrolls lanes when they do not fit; horizontal
@@ -1928,13 +1929,10 @@ impl FrameworkApp {
     /// view moves: zooming back in returns to it.
     fn zoom_at_pointer(&mut self, factor: f32, x: f32) {
         let view = (self.state.zoom, self.state.scroll);
-        let secs = self
-            .zoom_anchor
-            .filter(|a| (a.x - x).abs() < 1.0 && a.view == view)
-            .map_or_else(
-                || f64::from(x) / f64::from(view.0) + view.1,
-                |anchor| anchor.secs,
-            );
+        let secs = self.zoom_anchor.filter(|a| a.view == view).map_or_else(
+            || f64::from(x) / f64::from(view.0) + view.1,
+            |anchor| anchor.secs,
+        );
         self.state.zoom_by(factor);
         self.state.scroll = (secs - f64::from(x) / f64::from(self.state.zoom)).max(0.0);
         self.zoom_anchor = Some(ZoomAnchor {
@@ -2128,20 +2126,18 @@ impl FrameworkApp {
                 {
                     commands.push(TimelineCommand::Solo(track));
                 }
-                let (up, down) = Self::lane_arrows(header);
-                for (r, upwards, tip) in
-                    [(up, true, "Move lane up"), (down, false, "Move lane down")]
+            }
+            let (up, down) = Self::lane_arrows(header);
+            for (r, upwards, tip) in [(up, true, "Move lane up"), (down, false, "Move lane down")] {
+                let id = ui.scope_id().with(("move-lane", track, upwards));
+                if visible.contains_rect(r)
+                    && self.state.can_move_lane(track, upwards)
+                    && ui
+                        .interact(r, id, Sense::click())
+                        .on_hover_text(tip)
+                        .clicked()
                 {
-                    let id = ui.scope_id().with(("move-lane", track, upwards));
-                    if visible.contains_rect(r)
-                        && self.state.can_move_lane(track, upwards)
-                        && ui
-                            .interact(r, id, Sense::click())
-                            .on_hover_text(tip)
-                            .clicked()
-                    {
-                        commands.push(TimelineCommand::MoveLane(track, upwards));
-                    }
+                    commands.push(TimelineCommand::MoveLane(track, upwards));
                 }
             }
             for (id, r) in clips {
@@ -2866,6 +2862,7 @@ impl FrameworkApp {
             .show(ctx, |ui| {
                 ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
+                let collapsed = !browser.open;
                 browser.hold_size(ui);
                 ui.label(egui::RichText::new("Target").strong());
                 ui.horizontal(|ui| {
@@ -3008,7 +3005,9 @@ impl FrameworkApp {
                     .small()
                     .color(theme::TEXT_DIM),
                 );
-                browser.remember_size(ui);
+                if collapsed {
+                    browser.remember_size(ui);
+                }
                     });
                     if browser.open {
                         ui.separator();
@@ -3040,6 +3039,7 @@ impl FrameworkApp {
         let shown = window.open(&mut open).collapsible(false).show(ctx, |ui| {
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
+                    let collapsed = !self.preset_browser.open;
                     self.preset_browser.hold_size(ui);
                     ui.horizontal(|ui| {
                         ui.label("Preset");
@@ -3089,7 +3089,9 @@ impl FrameworkApp {
                             }
                         }
                     }
-                    self.preset_browser.remember_size(ui);
+                    if collapsed {
+                        self.preset_browser.remember_size(ui);
+                    }
                 });
                 if self.preset_browser.open {
                     ui.separator();
@@ -4318,6 +4320,71 @@ mod tests {
     }
 
     #[test]
+    fn collapsing_the_browser_during_an_export_shrinks_the_window() {
+        let (ctx, mut app) = app_with_project();
+        app.export_window = true;
+        let progress = framework_media::ExportProgress {
+            frame: 1,
+            total_frames: 2,
+        };
+        app.export_job = Some(ExportJob::stuck_in(ExportState::Running(progress)));
+        for open in [true, false] {
+            for _ in 0..6 {
+                frame(&mut app, &ctx, vec![]);
+            }
+            let toggle = app.export_buttons[0].unwrap();
+            frame(&mut app, &ctx, click(toggle.center()));
+            assert_eq!(app.preset_browser.open, open);
+        }
+        for _ in 0..6 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        #[allow(deprecated)]
+        let width = ctx.memory(|m| {
+            m.areas()
+                .visible_layer_ids()
+                .into_iter()
+                .filter(|l| l.order == egui::Order::Middle)
+                .filter_map(|l| m.area_rect(l.id))
+                .map(|r| r.width())
+                .fold(0.0, f32::max)
+        });
+        assert!(width < 600.0, "{width}");
+    }
+
+    #[test]
+    fn arrows_of_a_partly_visible_lane_work() {
+        let (ctx, mut app) = app_with_project();
+        for _ in 0..30 {
+            app.timeline_command(TimelineCommand::AddLane(TrackKind::Audio));
+        }
+        frame(&mut app, &ctx, vec![]);
+        let mute_works = |app: &mut FrameworkApp, row: usize| {
+            let (id, header) = app.lane_rects[row];
+            let before = app.state.project.track(id).unwrap().muted;
+            let (mute, _) = FrameworkApp::lane_buttons(header);
+            frame(app, &ctx, click(mute.center()));
+            app.state.project.track(id).unwrap().muted != before
+        };
+        let first = app.state.project.lanes_of(TrackKind::Video).len() + 1;
+        let row = (first..app.lane_rects.len())
+            .find(|&row| !mute_works(&mut app, row))
+            .unwrap();
+        let mut partly = 0;
+        for scroll in 0..TRACK_HEIGHT as usize {
+            app.lane_scroll = scroll as f32;
+            frame(&mut app, &ctx, vec![]);
+            let (id, header) = app.lane_rects[row];
+            let (up, _) = FrameworkApp::lane_arrows(header);
+            frame(&mut app, &ctx, click(up.center()));
+            frame(&mut app, &ctx, vec![]);
+            let moved = app.lane_rects[row - 1].0 == id;
+            partly += usize::from(moved && !mute_works(&mut app, row));
+        }
+        assert!(partly > 10, "{partly}");
+    }
+
+    #[test]
     fn the_wheel_zooms_around_the_pointer() {
         let (ctx, mut app) = app_with_project();
         frame(&mut app, &ctx, vec![]);
@@ -4350,6 +4417,17 @@ mod tests {
         assert!(under(&app) > start + 0.5);
         wheel(&mut app, 200.0);
         assert!((under(&app) - start).abs() < 1e-3, "{}", under(&app));
+        // Moving the pointer away and back starts over from what is shown.
+        wheel(&mut app, -200.0);
+        let shown = under(&app);
+        assert!(shown > start + 0.5);
+        frame(
+            &mut app,
+            &ctx,
+            vec![Event::PointerMoved(pos + vec2(80.0, 0.0))],
+        );
+        wheel(&mut app, 100.0);
+        assert!((under(&app) - shown).abs() < 1e-3);
         // After the view moved, the time that is under the pointer now counts.
         app.state.scroll += 1.0;
         let start = under(&app);

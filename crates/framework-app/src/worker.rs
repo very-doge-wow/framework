@@ -132,6 +132,16 @@ impl ExportJob {
         }
     }
 
+    /// A job that stays in `state`, for tests of what the UI shows for it.
+    #[cfg(test)]
+    pub(crate) fn stuck_in(state: ExportState) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(state)),
+            cancel: Default::default(),
+            handle: None,
+        }
+    }
+
     pub fn state(&self) -> ExportState {
         self.state.lock().expect("export state lock").clone()
     }
