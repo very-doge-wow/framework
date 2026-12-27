@@ -109,6 +109,14 @@ mod tests {
     }
 
     #[test]
+    fn upsampled_waveforms_reach_the_end() {
+        let path = file("44100.wav");
+        synthetic::write_test_wav(&path, 44_100, 1, 10.0, 16_384).unwrap();
+        let peaks = waveform(&asset(path), 100, &AtomicBool::new(false)).unwrap();
+        assert!(peaks.iter().all(|p| *p > 0.3), "{peaks:?}");
+    }
+
+    #[test]
     fn missing_files_and_wrong_kinds_are_errors() {
         let path = file("gone.png");
         synthetic::write_test_png(&path, (8, 8), [1, 2, 3]).unwrap();

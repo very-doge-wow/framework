@@ -120,7 +120,6 @@ impl AudioReader {
         if self.resampler_drained {
             return Ok(false);
         }
-        self.resampler_drained = true;
         let Some((ctx, _)) = self.resampler.as_mut() else {
             return Ok(false);
         };
@@ -132,6 +131,9 @@ impl AudioReader {
         ctx.flush(&mut out)?;
         let n = out.samples() * OUTPUT_CHANNELS;
         self.buffer.extend(&out.plane::<f32>(0)[..n]);
+        // More than one frame can be queued: about 5 s of audio per minute
+        // when 44.1 kHz is converted to 48 kHz.
+        self.resampler_drained = n == 0;
         Ok(n > 0)
     }
 
