@@ -156,6 +156,7 @@ pub fn menus() -> Vec<Menu> {
             T(C::AddLane(framework_core::TrackKind::Audio)),
             None,
         ),
+        item("Rename lane", T(C::RenameLane(None)), cmd("R")),
     ];
     vec![
         Menu {

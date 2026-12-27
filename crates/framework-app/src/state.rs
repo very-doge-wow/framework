@@ -49,6 +49,8 @@ pub struct EditorState {
     /// The lanes a paste is laid onto: the video and the audio lane clicked
     /// last, so a copied video and its linked audio both have a target.
     pub active_lanes: PasteTarget,
+    /// The lane of either kind that became active last.
+    last_active_lane: Option<TrackId>,
     /// The type "Add default transition" adds, and the length of every new
     /// transition. Belongs to the user, not to the project.
     pub default_transition: Transition,
@@ -86,6 +88,7 @@ impl EditorState {
             selected_clips: Vec::new(),
             selected_transition: None,
             active_lanes: PasteTarget::default(),
+            last_active_lane: None,
             default_transition: Transition::new(TransitionKind::Dissolve),
             status: "Ready".into(),
             dirty: false,
@@ -352,8 +355,29 @@ impl EditorState {
         match self.project.track(id).map(|t| t.kind) {
             Some(TrackKind::Video) => self.active_lanes.video = Some(id),
             Some(TrackKind::Audio) => self.active_lanes.audio = Some(id),
-            None => {}
+            None => return,
         }
+        self.last_active_lane = Some(id);
+    }
+
+    /// The lane that became active last, if it still exists.
+    pub fn last_active_lane(&self) -> Option<TrackId> {
+        self.last_active_lane
+            .filter(|&id| self.project.track(id).is_some())
+    }
+
+    /// Names a lane; an empty name leaves the lane as it is.
+    pub fn rename_lane(&mut self, id: TrackId, name: &str) {
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        self.edit("Renamed lane", |p| {
+            if let Some(t) = p.tracks.iter_mut().find(|t| t.id == id) {
+                t.name = name.to_owned();
+            }
+            Ok(())
+        });
     }
 
     /// Selects a clip; `additive` toggles it in the current selection.

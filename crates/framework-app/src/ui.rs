@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 const TRACK_HEIGHT: f32 = 48.0;
-const HEADER_WIDTH: f32 = 72.0;
+const HEADER_WIDTH: f32 = 136.0;
 const RULER_HEIGHT: f32 = 22.0;
 
 /// A drag on a canvas handle in the preview.
@@ -131,6 +131,8 @@ pub struct FrameworkApp {
     lane_scroll: f32,
     /// Lane whose header is being dragged to reorder it.
     lane_drag: Option<LaneDrag>,
+    /// Lane whose name is being edited, with the text so far.
+    lane_rename: Option<(TrackId, String)>,
     /// Fixed point of the ongoing wheel or pinch zoom.
     zoom_anchor: Option<ZoomAnchor>,
     marquee: Option<Marquee>,
@@ -212,6 +214,7 @@ impl FrameworkApp {
             transition_drag: None,
             lane_scroll: 0.0,
             lane_drag: None,
+            lane_rename: None,
             zoom_anchor: None,
             marquee: None,
             scrubbing: false,
@@ -651,6 +654,7 @@ impl FrameworkApp {
                     (egui::Modifiers::COMMAND, egui::Key::B, C::Split),
                     (egui::Modifiers::COMMAND, egui::Key::D, C::Duplicate),
                     (egui::Modifiers::COMMAND, egui::Key::A, C::SelectAll),
+                    (egui::Modifiers::COMMAND, egui::Key::R, C::RenameLane(None)),
                     (egui::Modifiers::SHIFT, egui::Key::Delete, C::RippleDelete),
                     (
                         egui::Modifiers::SHIFT,
@@ -1731,6 +1735,7 @@ impl FrameworkApp {
                     self.timeline_command(command);
                 }
                 self.paint_timeline(ui, rect);
+                self.lane_name_field(ui, rect);
             });
     }
 
@@ -2015,6 +2020,61 @@ impl FrameworkApp {
         (m, m.translate(Vec2::new(24.0, 0.0)))
     }
 
+    fn lane_name_rect(header: Rect) -> Rect {
+        Rect::from_min_max(
+            header.min + Vec2::new(23.0, 3.0),
+            Pos2::new(header.right() - 19.0, header.top() + 22.0),
+        )
+    }
+
+    /// The text field over the name of the lane that is being renamed. Enter
+    /// and clicking elsewhere keep the new name, Escape the old one.
+    fn lane_name_field(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let Some((id, mut name)) = self.lane_rename.take() else {
+            return;
+        };
+        let field = self
+            .lane_rects
+            .iter()
+            .find(|(t, _)| *t == id)
+            .map(|(_, header)| Self::lane_name_rect(*header));
+        let visible =
+            Rect::from_min_max(Pos2::new(rect.left(), rect.top() + RULER_HEIGHT), rect.max);
+        let Some(field) = field.filter(|r| visible.contains_rect(*r)) else {
+            // Scrolled away, or the lane is gone.
+            self.state.rename_lane(id, &name);
+            return;
+        };
+        let widget = egui::Id::unique(("lane-name", id));
+        let started = egui::text_edit::TextEditState::load(ui.ctx(), widget).is_some();
+        let r = ui.put(
+            field,
+            egui::TextEdit::singleline(&mut name)
+                .id(widget)
+                .margin(egui::Margin::symmetric(3, 1)),
+        );
+        if !started {
+            // Only now: a field without focus forgets its selection, and the click
+            // that opened this one would take its focus away.
+            r.request_focus();
+            let mut state = egui::text_edit::TextEditState::default();
+            let all = egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(name.chars().count()),
+            );
+            state.cursor.set_char_range(Some(all));
+            state.store(ui.ctx(), widget);
+        }
+        if started && !r.has_focus() {
+            ui.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(widget));
+            if !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.state.rename_lane(id, &name);
+            }
+        } else {
+            self.lane_rename = Some((id, name));
+        }
+    }
+
     /// The buttons in a lane header that move the lane up and down.
     fn lane_arrows(header: Rect) -> (Rect, Rect) {
         let up = Rect::from_min_size(
@@ -2101,13 +2161,23 @@ impl FrameworkApp {
                     Sense::click_and_drag(),
                 );
                 if self.lane_drag.is_none() {
-                    head = head.on_hover_text(match kind {
-                        TrackKind::Video => "Video lane: drag up or down to reorder",
-                        TrackKind::Audio => "Audio lane: drag up or down to reorder",
-                    });
+                    let kind = match kind {
+                        TrackKind::Video => "Video",
+                        TrackKind::Audio => "Audio",
+                    };
+                    let name = self.state.project.track(track).map_or("", |t| &t.name);
+                    head = head.on_hover_text(format!(
+                        "{kind} lane “{name}”: drag up or down to reorder, double-click the name to rename"
+                    ));
                 }
                 if head.clicked() {
                     activate = Some(track);
+                }
+                if head.double_clicked()
+                    && let Some(pos) = head.interact_pointer_pos()
+                    && Self::lane_name_rect(header).contains(pos)
+                {
+                    commands.push(TimelineCommand::RenameLane(Some(track)));
                 }
                 if head.drag_started_by(egui::PointerButton::Primary) {
                     self.end_inspector_gesture();
@@ -2508,6 +2578,16 @@ impl FrameworkApp {
             TimelineCommand::MoveLane(id, up) => {
                 st.move_lane(id, up);
             }
+            TimelineCommand::RenameLane(id) => {
+                let lane = id.or(st.last_active_lane());
+                match lane.and_then(|id| st.project.track(id)) {
+                    Some(t) if self.lane_rename.as_ref().is_none_or(|(id, _)| *id != t.id) => {
+                        self.lane_rename = Some((t.id, t.name.clone()));
+                    }
+                    Some(_) => {}
+                    None => st.status = "Click a lane to rename it".into(),
+                }
+            }
             TimelineCommand::Mute(id) => st.toggle_mute(id),
             TimelineCommand::Solo(id) => st.toggle_solo(id),
             TimelineCommand::FadeIn => {
@@ -2578,18 +2658,22 @@ impl FrameworkApp {
             Vec2::new(15.0, 12.0),
         );
         paint_lane_icon(painter, icon, track.kind, active);
-        painter.text(
-            Pos2::new(rect.left() + 26.0, lane.top() + 5.0),
-            Align2::LEFT_TOP,
-            &track.name,
-            FontId::proportional(13.0),
-            if active {
-                Color32::WHITE
-            } else {
-                theme::TEXT_DIM
-            },
-        );
         let header = Rect::from_min_size(lane.min, Vec2::new(HEADER_WIDTH - 4.0, lane.height()));
+        let color = if active {
+            Color32::WHITE
+        } else {
+            theme::TEXT_DIM
+        };
+        let mut name = egui::text::LayoutJob::simple_singleline(
+            track.name.clone(),
+            FontId::proportional(13.0),
+            color,
+        );
+        let at = Pos2::new(rect.left() + 26.0, lane.top() + 5.0);
+        name.wrap = egui::text::TextWrapping::truncate_at_width(
+            Self::lane_name_rect(header).right() - at.x,
+        );
+        painter.galley(at, painter.layout_job(name), color);
         let (mute, solo) = Self::lane_buttons(header);
         for (r, label, on, color) in [
             (mute, "M", track.muted, MUTE_COLOR),
@@ -3575,6 +3659,8 @@ pub enum TimelineCommand {
     RemoveLane(TrackId),
     /// Move a lane up (`true`) or down on screen.
     MoveLane(TrackId, bool),
+    /// Edit the name of a lane, or of the one that became active last.
+    RenameLane(Option<TrackId>),
     Mute(TrackId),
     Solo(TrackId),
     /// Fade the clips under the playhead in up to it.
@@ -3963,6 +4049,7 @@ fn lane_menu(
     let items = [
         ("Add video lane", true, C::AddLane(TrackKind::Video)),
         ("Add audio lane", true, C::AddLane(TrackKind::Audio)),
+        ("Rename lane", true, C::RenameLane(Some(track))),
         ("Move lane up", up, C::MoveLane(track, true)),
         ("Move lane down", down, C::MoveLane(track, false)),
         (
@@ -4430,6 +4517,68 @@ mod tests {
                 .fold(0.0, f32::max)
         });
         assert!(width < 600.0, "{width}");
+    }
+
+    #[test]
+    fn lanes_are_renamed_in_their_header() {
+        let (ctx, mut app) = app_with_project();
+        frame(&mut app, &ctx, vec![]);
+        let (id, header) = app.lane_rects[0];
+        let name = |app: &FrameworkApp| app.state.project.track(id).unwrap().name.clone();
+        let cmd_r = || vec![key(egui::Key::R, Modifiers::COMMAND)];
+        let type_name = |app: &mut FrameworkApp, text: &str, end: Vec<Event>| {
+            frame(app, &ctx, vec![]);
+            assert!(app.lane_rename.is_some());
+            // The old name is selected, so typing replaces it.
+            frame(app, &ctx, vec![Event::Text(text.into())]);
+            frame(app, &ctx, end);
+            frame(app, &ctx, vec![]);
+            assert!(app.lane_rename.is_none());
+        };
+        let enter = || vec![key(egui::Key::Enter, Modifiers::NONE)];
+        // Without an active lane there is nothing to rename.
+        frame(&mut app, &ctx, cmd_r());
+        assert!(app.lane_rename.is_none());
+        assert_eq!(app.state.status, "Click a lane to rename it");
+        // Double click on the name.
+        let at = FrameworkApp::lane_name_rect(header).center();
+        let press = |pressed| pointer(at, PointerButton::Primary, pressed);
+        for (time, events) in [
+            (1.0, vec![Event::PointerMoved(at), press(true)]),
+            (1.05, vec![press(false)]),
+            (1.1, vec![press(true)]),
+            (1.15, vec![press(false)]),
+        ] {
+            let mut raw = input(events);
+            raw.time = Some(time);
+            ctx.run_ui(raw, |ui| app.ui(ui)).textures_delta.clear();
+        }
+        let undo = app.state.undo_depth();
+        type_name(&mut app, " Interview ", enter());
+        assert_eq!(name(&app), "Interview");
+        assert_eq!(app.state.undo_depth(), undo + 1);
+        // The shortcut renames the lane that became active last; Escape and
+        // an empty name keep the old one.
+        frame(&mut app, &ctx, cmd_r());
+        let escape = vec![key(egui::Key::Escape, Modifiers::NONE)];
+        type_name(&mut app, "Other", escape);
+        assert_eq!(name(&app), "Interview");
+        frame(&mut app, &ctx, cmd_r());
+        type_name(&mut app, " ", enter());
+        assert_eq!(name(&app), "Interview");
+        assert_eq!(app.state.undo_depth(), undo + 1);
+        // From the menu; clicking elsewhere keeps the new name.
+        app.timeline_command(TimelineCommand::RenameLane(Some(id)));
+        let elsewhere = click(header.right_center() + vec2(400.0, 0.0));
+        type_name(&mut app, "A name too long for the header", elsewhere);
+        assert_eq!(name(&app), "A name too long for the header");
+        // A lane that is deleted meanwhile ends the edit.
+        app.timeline_command(TimelineCommand::RenameLane(Some(id)));
+        frame(&mut app, &ctx, vec![]);
+        app.timeline_command(TimelineCommand::RemoveLane(id));
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.lane_rename.is_none());
     }
 
     #[test]
@@ -6531,7 +6680,7 @@ mod tests {
     fn menus_offer_all_commands() {
         let ctx = egui::Context::default();
         let mut found = Vec::new();
-        for y in (0..500).step_by(3) {
+        for y in (0..900).step_by(3) {
             let mut commands = Vec::new();
             let mut out = ctx.run_ui(input(click(pos2(40.0, y as f32))), |ui| {
                 clip_menu(ui, &mut commands);
@@ -6556,6 +6705,7 @@ mod tests {
                 let c = match c {
                     TimelineCommand::RemoveLane(_) => "RemoveLane".to_string(),
                     TimelineCommand::MoveLane(_, up) => format!("MoveLane {up}"),
+                    TimelineCommand::RenameLane(_) => "RenameLane".to_string(),
                     c => format!("{c:?}"),
                 };
                 if !found.contains(&c) {
@@ -6563,7 +6713,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(found.len(), 14 + 5, "{found:?}");
+        assert_eq!(found.len(), 18 + 6, "{found:?}");
         assert_eq!(shortcut_label(true, true, "G").split(' ').count(), 3);
     }
 
