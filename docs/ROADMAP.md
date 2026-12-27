@@ -78,6 +78,13 @@ publishes a tagged release.
       — [#82](https://github.com/very-doge-wow/framework/issues/82)
 - [ ] Timeline polish: ripple trim/insert, marquee selection, dragging media
       from the pool onto lanes, vertical lane scrolling. — [#3](https://github.com/very-doge-wow/framework/issues/3)
+- [x] Timeline and dialog fixes: lanes are reordered by dragging their header
+      or with its arrows and renamed (double-click, menu or Cmd/Ctrl+R), a camera or loudspeaker icon marks video and audio
+      lanes, Mute and Solo exclude each other on a lane, Cmd/Ctrl + wheel
+      returns to the time under the pointer after running into the start of
+      the timeline, and the settings and export windows keep their sizes when
+      the preset browser is toggled.
+      — [#90](https://github.com/very-doge-wow/framework/issues/90)
 - [ ] Compositing: per-clip transform (position, scale, rotation, crop,
       opacity), keyframes, transparency for images (alpha). Done: all visible
       lanes are layered with alpha; position, scale, rotation and opacity are

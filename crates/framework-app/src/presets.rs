@@ -215,7 +215,9 @@ pub struct PresetBrowser {
     /// Part of the window's id: expanding or collapsing starts a new window,
     /// because egui never shrinks a window below the size it remembers, which
     /// would keep it as wide as the browser.
-    generation: u32,
+    generation: u64,
+    /// Size of the settings next to the browser while it is collapsed.
+    size: Vec2,
     /// Where the window was last drawn, so that the new one opens there.
     window_pos: Option<Pos2>,
     /// The Save, Apply and Delete buttons drawn in the last frame.
@@ -223,6 +225,16 @@ pub struct PresetBrowser {
 }
 
 impl PresetBrowser {
+    /// egui saves window sizes between sessions, so the generations start at a
+    /// number no earlier session used.
+    pub fn new() -> Self {
+        let now = std::time::SystemTime::UNIX_EPOCH.elapsed();
+        Self {
+            generation: now.map_or(0, |t| t.as_micros() as u64),
+            ..Self::default()
+        }
+    }
+
     /// Expands the browser with preset `selected` highlighted.
     pub fn open_at(&mut self, selected: Option<usize>) {
         self.open = true;
@@ -263,6 +275,22 @@ impl PresetBrowser {
         match self.window_pos {
             Some(pos) => window.default_pos(pos),
             None => window,
+        }
+    }
+
+    /// Gives the settings in a collapsed window the size they had before, so
+    /// that a new window does not have to grow into it.
+    pub fn hold_size(&self, ui: &mut egui::Ui) {
+        if !self.open {
+            ui.set_min_size(self.size);
+        }
+    }
+
+    /// Only for frames that began collapsed: in the frame that collapses the
+    /// browser, the settings are still laid out in the wide window.
+    pub fn remember_size(&mut self, ui: &egui::Ui) {
+        if !self.open {
+            self.size = ui.min_rect().size();
         }
     }
 

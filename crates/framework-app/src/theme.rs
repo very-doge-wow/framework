@@ -10,6 +10,8 @@ pub const VIDEO_CLIP: Color32 = Color32::from_rgb(0x3a, 0x6f, 0xd8);
 pub const IMAGE_CLIP: Color32 = Color32::from_rgb(0x8a, 0x5c, 0xd6);
 pub const GENERATOR_CLIP: Color32 = Color32::from_rgb(0xc0, 0x6a, 0x2f);
 pub const AUDIO_CLIP: Color32 = Color32::from_rgb(0x2f, 0xa5, 0x7a);
+pub const VIDEO_LANE_ICON: Color32 = Color32::from_rgb(0x6c, 0x9e, 0xf8);
+pub const AUDIO_LANE_ICON: Color32 = Color32::from_rgb(0x46, 0xc9, 0x99);
 pub const PLAYHEAD: Color32 = Color32::from_rgb(0xff, 0x5a, 0x5f);
 pub const TEXT_DIM: Color32 = Color32::from_rgb(0x9a, 0xa0, 0xab);
 
