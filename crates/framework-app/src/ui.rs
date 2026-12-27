@@ -102,8 +102,19 @@ pub struct FrameworkApp {
     inspector_gesture: bool,
     /// The ongoing inspector gesture changes a generator.
     generator_gesture: bool,
-    /// Inspector controls drawn in the last frame: X, Y, Scale, Rotation, Opacity, Reset.
+    /// Inspector controls drawn in the last frame: X, Y, Width, Rotation, Opacity, Reset.
     inspector_controls: Vec<Rect>,
+    /// The other size controls of the inspector: percent, pixels, keep
+    /// proportions, Height.
+    size_controls: Vec<Rect>,
+    /// Whether the inspector shows clip sizes in output pixels instead of percent.
+    size_in_pixels: bool,
+    /// Whether the focused size field holds a number that was typed.
+    size_typed: bool,
+    /// Whether scaling a clip changes its width and height together.
+    keep_proportions: bool,
+    /// Display size of the pictures measured so far, by media source.
+    picture_sizes: std::collections::HashMap<PathBuf, (f64, f64)>,
     /// Type picker and length of the default transition, for tests.
     default_transition_controls: Vec<Rect>,
     /// The entries of the open type picker, for tests.
@@ -192,6 +203,11 @@ impl FrameworkApp {
             inspector_gesture: false,
             generator_gesture: false,
             inspector_controls: Vec::new(),
+            size_controls: Vec::new(),
+            size_in_pixels: false,
+            size_typed: false,
+            keep_proportions: true,
+            picture_sizes: Default::default(),
             default_transition_controls: Vec::new(),
             default_transition_entries: Vec::new(),
             preview_layers: Vec::new(),
@@ -1141,9 +1157,42 @@ impl FrameworkApp {
         }
     }
 
+    /// Size in output pixels of a clip's picture at scale 1.
+    fn clip_size(&mut self, id: ClipId) -> (f64, f64) {
+        let project = &self.state.project;
+        let frame = (project.settings.width, project.settings.height);
+        let asset = project
+            .clip(id)
+            .and_then(|c| c.media)
+            .and_then(|m| project.media(m));
+        let (w, h) = match asset {
+            Some(asset) => {
+                let source = asset.source();
+                let size = *self
+                    .picture_sizes
+                    .entry(source)
+                    .or_insert_with_key(|source| {
+                        let still = asset.kind() == MediaKind::Image;
+                        framework_media::VideoReader::open(source, still).map_or_else(
+                            |_| {
+                                let video = asset.info.video.as_ref();
+                                video.map_or((0.0, 0.0), |v| (v.width.into(), v.height.into()))
+                            },
+                            |reader| reader.display_size(),
+                        )
+                    });
+                framework_media::fitted_size(size, frame)
+            }
+            // Generators fill the frame.
+            None => frame,
+        };
+        (f64::from(w), f64::from(h))
+    }
+
     /// Transform controls for the selected video/image clips.
     fn inspector(&mut self, ui: &mut egui::Ui) {
         self.inspector_controls.clear();
+        self.size_controls.clear();
         if let Some(id) = self.state.selected_transition {
             self.transition_inspector(ui, id);
             return;
@@ -1163,14 +1212,41 @@ impl FrameworkApp {
             .and_then(|&id| self.state.project.clip(id))
             .and_then(|c| c.generator);
         let picture = &self.state.project.settings;
-        let picture_size = (picture.width, picture.height);
+        // Gradient angles are measured on the picture as it is shown.
+        let (frame_width, frame_height) = (picture.width, f64::from(picture.height));
+        let shown_size = |project: &framework_core::Project, id: ClipId| {
+            let aspect = project.clip(id).map_or(1.0, |c| c.transform.aspect);
+            (frame_width, ((frame_height * aspect).round() as u32).max(1))
+        };
+        let picture_size = generator_ids
+            .first()
+            .map_or((1, 1), |&id| shown_size(&self.state.project, id));
+        // One unit of the size controls is this fraction of the size at scale 1.
+        let sizes: Vec<(f64, f64)> = if self.size_in_pixels {
+            ids.iter().map(|&id| self.clip_size(id)).collect()
+        } else {
+            vec![(100.0, 100.0); ids.len()]
+        };
+        let (width, height) = sizes[0];
+        // What any of the clips can take; each one stops at its own limits.
+        let limits = |unit: fn(&(f64, f64)) -> f64| {
+            let (min, max) = sizes
+                .iter()
+                .map(unit)
+                .fold((f64::MAX, 0.0), |(lo, hi), u| (u.min(lo), u.max(hi)));
+            min * framework_core::Transform::MIN_SCALE..=max * framework_core::Transform::MAX_SCALE
+        };
+        let size_limits = [limits(|s| s.0), limits(|s| s.1)];
+        let mut entered = [false; 2];
+        let was_in_pixels = self.size_in_pixels;
         let mut generator_edit = None;
         let mut generator_active = false;
-        // Values are edited in percent, the rotation in degrees.
+        // Values are edited in percent (sizes also in pixels), the rotation in degrees.
         let shown = [
             current.x * 100.0,
             current.y * 100.0,
-            current.scale * 100.0,
+            current.scale * width,
+            current.height_scale() * height,
             current.rotation,
             current.opacity * 100.0,
         ];
@@ -1194,28 +1270,72 @@ impl FrameworkApp {
                     .num_columns(2)
                     .spacing([12.0, 8.0])
                     .show(ui, |ui| {
+                        let size_unit = if was_in_pixels { " px" } else { " %" };
                         let fields = [
                             ("Position X", -200.0..=200.0, " %"),
                             ("Position Y", -200.0..=200.0, " %"),
-                            ("Scale", 1.0..=400.0, " %"),
+                            ("Width", size_limits[0].clone(), size_unit),
+                            ("Height", size_limits[1].clone(), size_unit),
                             ("Rotation", -3600.0..=3600.0, "°"),
                         ];
                         for (i, (label, range, suffix)) in fields.into_iter().enumerate() {
+                            if i == 2 {
+                                ui.label("Size");
+                                ui.horizontal(|ui| {
+                                    for (label, pixels, tip) in [
+                                        ("%", false, "Percent of the size that fits the frame"),
+                                        ("px", true, "Pixels of the exported picture"),
+                                    ] {
+                                        let r = ui
+                                            .selectable_value(
+                                                &mut self.size_in_pixels,
+                                                pixels,
+                                                label,
+                                            )
+                                            .on_hover_text(tip);
+                                        self.size_controls.push(r.rect);
+                                    }
+                                    let r = lock_button(ui, &mut self.keep_proportions);
+                                    self.size_controls.push(r.rect);
+                                });
+                                ui.end_row();
+                            }
+                            let pixels = was_in_pixels && matches!(i, 2 | 3);
                             ui.label(label);
+                            let typed_number = std::cell::Cell::new(None);
                             let r = ui.add(
                                 egui::DragValue::new(&mut pct[i])
                                     .range(range)
-                                    .speed(0.5)
-                                    .fixed_decimals(1)
+                                    .custom_parser(|text| {
+                                        let text: String = text.split_whitespace().collect();
+                                        let number = text.replace('−', "-").parse().ok();
+                                        typed_number.set(Some(number.is_some()));
+                                        number
+                                    })
+                                    .speed(if pixels { 1.0 } else { 0.5 })
+                                    .fixed_decimals(if pixels { 0 } else { 1 })
                                     .suffix(suffix),
                             );
                             active |= r.dragged() || r.has_focus();
-                            self.inspector_controls.push(r.rect);
+                            if matches!(i, 2 | 3) {
+                                if let Some(number) = typed_number.get() {
+                                    self.size_typed = number;
+                                }
+                                if r.lost_focus() {
+                                    entered[i - 2] = std::mem::take(&mut self.size_typed)
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                }
+                            }
+                            if i == 3 {
+                                self.size_controls.push(r.rect);
+                            } else {
+                                self.inspector_controls.push(r.rect);
+                            }
                             ui.end_row();
                         }
                         ui.label("Opacity");
                         let r = ui.add(
-                            egui::Slider::new(&mut pct[4], 0.0..=100.0)
+                            egui::Slider::new(&mut pct[5], 0.0..=100.0)
                                 .fixed_decimals(0)
                                 .suffix(" %"),
                         );
@@ -1238,37 +1358,46 @@ impl FrameworkApp {
                     );
                 }
             });
-        let [x, y, scale, rotation, opacity] = [
-            pct[0] / 100.0,
-            pct[1] / 100.0,
-            pct[2] / 100.0,
-            pct[3],
-            pct[4] / 100.0,
-        ];
+        let [x, y, rotation, opacity] = [pct[0] / 100.0, pct[1] / 100.0, pct[4], pct[5] / 100.0];
         // Compared in display units: converting to percent and back can differ in
         // the last bit, which must not count as an edit.
-        let edited: [bool; 5] = std::array::from_fn(|i| pct[i] != shown[i]);
+        let mut edited: [bool; 6] = std::array::from_fn(|i| pct[i] != shown[i]);
+        // The size of the first clip may be entered for the others as well.
+        // During a gesture they already got it.
+        if ids.len() > 1 && !self.inspector_gesture {
+            edited[2] |= entered[0];
+            edited[3] |= entered[1];
+        }
         if self.canvas_drag.is_none() && (reset || edited.contains(&true)) {
             self.state.begin_gesture();
             self.inspector_gesture = true;
             // Only the edited value is applied, so other differences between clips stay.
-            let changed = self.state.update_transforms(&ids, |t| {
-                if reset {
-                    *t = framework_core::Transform::IDENTITY;
-                    return;
-                }
-                for (field, value, on) in [
-                    (&mut t.x, x, edited[0]),
-                    (&mut t.y, y, edited[1]),
-                    (&mut t.scale, scale, edited[2]),
-                    (&mut t.rotation, rotation, edited[3]),
-                    (&mut t.opacity, opacity, edited[4]),
-                ] {
-                    if on {
-                        *field = value;
+            let keep = self.keep_proportions;
+            let mut changed = false;
+            for (&id, &(width, height)) in ids.iter().zip(&sizes) {
+                changed |= self.state.update_transforms(&[id], |t| {
+                    if reset {
+                        *t = framework_core::Transform::IDENTITY;
+                        return;
                     }
-                }
-            });
+                    for (field, value, on) in [
+                        (&mut t.x, x, edited[0]),
+                        (&mut t.y, y, edited[1]),
+                        (&mut t.rotation, rotation, edited[4]),
+                        (&mut t.opacity, opacity, edited[5]),
+                    ] {
+                        if on {
+                            *field = value;
+                        }
+                    }
+                    if edited[2] && pct[2] != t.scale * width {
+                        t.set_width_scale(pct[2] / width, keep);
+                    }
+                    if edited[3] && pct[3] != t.height_scale() * height {
+                        t.set_height_scale(pct[3] / height, keep);
+                    }
+                });
+            }
             if changed {
                 self.touch();
             }
@@ -1280,10 +1409,12 @@ impl FrameworkApp {
             self.state.begin_gesture();
             self.inspector_gesture = true;
             self.generator_gesture = true;
-            if self
-                .state
-                .update_generators(&generator_ids, |g| edit.apply(g, picture_size))
-            {
+            let mut changed = false;
+            for &id in &generator_ids {
+                let size = shown_size(&self.state.project, id);
+                changed |= self.state.update_generators(&[id], |g| edit.apply(g, size));
+            }
+            if changed {
                 self.touch();
             }
         }
@@ -1556,6 +1687,7 @@ impl FrameworkApp {
                                 orig,
                                 (d.start, now),
                                 snap,
+                                self.keep_proportions,
                             );
                             Some((id, next))
                         })
@@ -3740,6 +3872,42 @@ enum Icon {
     End,
 }
 
+/// A padlock that is closed while the width and height of clips are locked together.
+fn lock_button(ui: &mut egui::Ui, locked: &mut bool) -> egui::Response {
+    let (rect, mut response) = ui.allocate_exact_size(Vec2::new(24.0, 22.0), Sense::click());
+    if response.clicked() {
+        *locked = !*locked;
+        response.mark_changed();
+    }
+    response.widget_info(|| {
+        let kind = egui::Role::CheckBox;
+        egui::WidgetInfo::selected(kind, true, *locked, "Lock aspect ratio")
+    });
+    let visuals = ui.style().interact_selectable(&response, *locked);
+    let painter = ui.painter();
+    painter.rect_filled(rect, visuals.corner_radius, visuals.weak_bg_fill);
+    let color = visuals.fg_stroke.color;
+    let c = rect.center();
+    let body = Rect::from_center_size(c + Vec2::new(0.0, 3.0), Vec2::new(11.0, 8.0));
+    painter.rect_filled(body, 1.5, color);
+    // The open shackle is swung out to the right, held by its left leg there.
+    let x = if *locked { c.x } else { c.x + 7.0 };
+    let (radius, top) = (3.3, body.top() - 2.5);
+    let mut shackle = vec![Pos2::new(x - radius, body.top() + 1.0)];
+    shackle.extend((0..=8).map(|i| {
+        let a = std::f32::consts::PI * (1.0 + i as f32 / 8.0);
+        Pos2::new(x + radius * a.cos(), top + radius * a.sin())
+    }));
+    let end = if *locked { body.top() + 1.0 } else { top + 1.5 };
+    shackle.push(Pos2::new(x + radius, end));
+    painter.line(shackle, Stroke::new(1.6, color));
+    response.on_hover_text(if *locked {
+        "Ratio locked: width and height change together, here and with the corner handles"
+    } else {
+        "Ratio unlocked: width and height change separately, here and with the corner handles"
+    })
+}
+
 fn icon_button(ui: &mut egui::Ui, icon: Icon) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(26.0, 22.0), Sense::click());
     let painter = ui.painter();
@@ -5248,6 +5416,73 @@ mod tests {
         );
         assert!(app.state.can_undo());
 
+        // Typing into the size fields, in percent and in pixels.
+        let (ctx, mut app) = app_with_project();
+        let image = image_clip(&app);
+        app.state.project.settings.width = 1920;
+        app.state.project.settings.height = 1080;
+        app.state.selected_clips = vec![image];
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        let set = |app: &mut FrameworkApp, height: bool, text: &str| {
+            let r = if height {
+                app.size_controls[3]
+            } else {
+                app.inspector_controls[2]
+            };
+            frame(app, &ctx, click(r.center()));
+            frame(app, &ctx, vec![]);
+            let select_all = key(egui::Key::A, Modifiers::COMMAND);
+            frame(app, &ctx, vec![select_all, Event::Text(text.into())]);
+            frame(app, &ctx, vec![key(egui::Key::Enter, Modifiers::NONE)]);
+            frame(app, &ctx, vec![]);
+            let t = app.state.project.clip(image).unwrap().transform;
+            // The square image is 1080 × 1080 at scale 1.
+            [t.scale, t.height_scale()].map(|s| (s * 1080.0).round())
+        };
+        assert_eq!(set(&mut app, false, "50"), [540.0, 540.0]);
+        let (pixels, keep) = (app.size_controls[1], app.size_controls[2]);
+        frame(&mut app, &ctx, click(pixels.center()));
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.size_in_pixels);
+        assert_eq!(set(&mut app, false, "300"), [300.0, 300.0]);
+        assert_eq!(set(&mut app, true, "600"), [600.0, 600.0]);
+        frame(&mut app, &ctx, click(keep.center()));
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(set(&mut app, false, "200"), [200.0, 600.0]);
+        assert_eq!(set(&mut app, true, "100"), [200.0, 100.0]);
+        // Locking again keeps the stretch.
+        frame(&mut app, &ctx, click(keep.center()));
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(set(&mut app, true, "400"), [800.0, 400.0]);
+        // Every edit was one undo step.
+        for _ in 0..6 {
+            assert!(app.state.undo());
+        }
+        assert!(!app.state.can_undo());
+
+        // In pixels, clips of different shapes get the same width.
+        let video = app.state.project.tracks[0].clips[0].id;
+        app.state.selected_clips = vec![video, image];
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(set(&mut app, false, "480"), [480.0, 480.0]);
+        let t = app.state.project.clip(video).unwrap().transform;
+        assert_eq!((t.scale, t.aspect), (0.25, 1.0));
+        // Also when the first one has it already, and beyond what it can take.
+        app.state.update_transforms(&[image], |t| t.scale = 1.0);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(set(&mut app, false, "480"), [480.0, 480.0]);
+        // An empty field is no size.
+        app.state.update_transforms(&[image], |t| t.scale = 1.0);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(set(&mut app, false, " "), [1080.0, 1080.0]);
+        app.state.selected_clips = vec![image, video];
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(set(&mut app, false, "5760"), [4320.0, 4320.0]);
+        assert_eq!(app.state.project.clip(video).unwrap().transform.scale, 3.0);
+
         // A value that does not survive the round trip through percent is no edit.
         let (ctx, mut app) = app_with_project();
         let image = image_clip(&app);
@@ -6247,6 +6482,28 @@ mod tests {
             app.state.project.clip(id).unwrap().generator,
             Some(GeneratorType::Linear.default_generator())
         );
+
+        // Of several gradients, each gets the angle for its own proportions.
+        app.timeline_command(TimelineCommand::SelectAll);
+        app.timeline_command(TimelineCommand::Duplicate);
+        let other = app.state.selected_generators()[0];
+        assert_ne!(other, id);
+        app.state.selected_clips = vec![id, other];
+        app.state
+            .update_transforms(&[other], |t| t.set_height_scale(0.5, false));
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        let angle = app.inspector_controls[app.inspector_controls.len() - 3];
+        frame(&mut app, &ctx, click(angle.center()));
+        frame(&mut app, &ctx, vec![]);
+        let select_all = key(egui::Key::A, Modifiers::COMMAND);
+        frame(&mut app, &ctx, vec![select_all, Event::Text("30".into())]);
+        frame(&mut app, &ctx, vec![key(egui::Key::Enter, Modifiers::NONE)]);
+        frame(&mut app, &ctx, vec![]);
+        for (id, size) in [(id, size), (other, (1920, 540))] {
+            let g = app.state.project.clip(id).unwrap().generator.unwrap();
+            assert!((g.angle(size) - 30.0).abs() < 1e-6, "{}", g.angle(size));
+        }
 
         // Edits of every kind, as the inspector reports them.
         let mut g = Generator::SOLID;

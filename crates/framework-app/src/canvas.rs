@@ -34,12 +34,12 @@ impl Outline {
     /// at scale 1 as a fraction of the frame.
     pub fn new(view: Rect, base: (f64, f64), t: &Transform) -> Self {
         let size = view.size();
-        let half_y = (base.1 * t.scale) as f32 * size.y / 2.0;
+        let half_y = (base.1 * t.height_scale()) as f32 * size.y / 2.0;
         Self {
             centre: view.min + vec2((0.5 + t.x) as f32 * size.x, (0.5 + t.y) as f32 * size.y),
             half: vec2(
                 (base.0 * t.scale) as f32 * size.x / 2.0,
-                (base.1 * t.scale) as f32 * size.y / 2.0,
+                (base.1 * t.height_scale()) as f32 * size.y / 2.0,
             ),
             angle: t.rotation.to_radians() as f32,
             handle: -half_y - ROTATE_DISTANCE,
@@ -143,7 +143,10 @@ impl Outline {
         if p.distance(self.rotate_handle()) <= GRAB {
             return Some(Handle::Rotate);
         }
-        if let Some(i) = self.corners().iter().position(|c| p.distance(*c) <= GRAB) {
+        // The nearest one: those of a thin picture are all within reach.
+        let corners = self.corners().map(|c| p.distance(c));
+        let nearest = (0..4).min_by(|&a, &b| corners[a].total_cmp(&corners[b]));
+        if let Some(i) = nearest.filter(|&i| corners[i] <= GRAB) {
             return Some(Handle::Corner(i));
         }
         self.contains(p).then_some(Handle::Move)
@@ -237,7 +240,8 @@ pub fn paint_line(
 
 /// The transform after dragging `handle` of `outline` from `start` to `now`,
 /// starting from `orig`. Scaling and rotation use the outline's centre;
-/// `snap` rounds rotations to 15°.
+/// `snap` rounds rotations to 15°. Corners scale the width and height by the
+/// same factor with `keep_proportions`, otherwise each follows the pointer.
 pub fn drag(
     handle: Handle,
     outline: &Outline,
@@ -245,6 +249,7 @@ pub fn drag(
     orig: Transform,
     (start, now): (Pos2, Pos2),
     snap: bool,
+    keep_proportions: bool,
 ) -> Transform {
     let c = outline.centre;
     let next = match handle {
@@ -256,12 +261,27 @@ pub fn drag(
                 ..orig
             }
         }
-        Handle::Corner(_) => {
-            let ratio = (now - c).length() / (start - c).length().max(1.0);
-            Transform {
-                scale: orig.scale * f64::from(ratio),
-                ..orig
+        Handle::Corner(corner) => {
+            let mut next = orig;
+            if keep_proportions {
+                let ratio = (now - c).length() / (start - c).length().max(1.0);
+                next.set_width_scale(orig.scale * f64::from(ratio), true);
+            } else {
+                let moved = outline.unrotate(now - start);
+                let right = if matches!(corner, 1 | 2) { 1.0 } else { -1.0 };
+                let down = if corner >= 2 { 1.0 } else { -1.0 };
+                let ratio = |half: f32, moved: f32| {
+                    let half = half.max(f32::EPSILON);
+                    f64::from(((half + moved) / half).max(0.0))
+                };
+                let (w, h) = (
+                    ratio(outline.half.x, moved.x * right),
+                    ratio(outline.half.y, moved.y * down),
+                );
+                next.set_width_scale(orig.scale * w, false);
+                next.set_height_scale(orig.height_scale() * h, false);
             }
+            next
         }
         Handle::Rotate => {
             let turn = ((now - c).angle() - (start - c).angle()).to_degrees();
@@ -502,12 +522,46 @@ mod tests {
             t,
             (pos2(100.0, 50.0), pos2(120.0, 40.0)),
             false,
+            true,
         );
         assert!((moved.x - 0.1).abs() < 1e-6 && (moved.y + 0.1).abs() < 1e-6);
         let corner = o.corners()[2];
         let far = o.centre + (corner - o.centre) * 2.0;
-        let scaled = drag(Handle::Corner(2), &o, view(), t, (corner, far), false);
+        let scaled = drag(Handle::Corner(2), &o, view(), t, (corner, far), false, true);
         assert!((scaled.scale - 2.0).abs() < 1e-5, "{scaled:?}");
+        assert_eq!(scaled.aspect, 1.0);
+        // Without keeping the proportions, only the side that moves changes,
+        // also when the picture is turned.
+        let turned = Transform {
+            rotation: 90.0,
+            ..t
+        };
+        for (t, right) in [(t, vec2(1.0, 0.0)), (turned, vec2(0.0, 1.0))] {
+            let o = Outline::new(view(), (0.5, 0.5), &t);
+            let corner = o.corners()[2];
+            let to = corner + right * o.half.x;
+            let wide = drag(Handle::Corner(2), &o, view(), t, (corner, to), false, false);
+            assert!((wide.scale - 2.0).abs() < 1e-5, "{wide:?}");
+            assert!((wide.height_scale() - 1.0).abs() < 1e-5, "{wide:?}");
+        }
+        // A thin picture keeps its height wherever its corner is grabbed.
+        let mut thin = t;
+        thin.set_height_scale(0.1, false);
+        let o = Outline::new(view(), (0.5, 0.5), &thin);
+        assert_eq!(o.hit(o.corners()[3]), Some(Handle::Corner(3)));
+        let start = pos2(o.corners()[0].x, o.centre.y);
+        let to = start - vec2(o.half.x, 0.0);
+        let wide = drag(
+            Handle::Corner(0),
+            &o,
+            view(),
+            thin,
+            (start, to),
+            false,
+            false,
+        );
+        assert!((wide.scale - 2.0).abs() < 1e-5, "{wide:?}");
+        assert!((wide.height_scale() - 0.1).abs() < 1e-5, "{wide:?}");
         let top = pos2(100.0, 0.0);
         let rotated = drag(
             Handle::Rotate,
@@ -516,9 +570,18 @@ mod tests {
             t,
             (top, pos2(200.0, 50.0)),
             false,
+            true,
         );
         assert!((rotated.rotation - 90.0).abs() < 1e-3, "{rotated:?}");
-        let snapped = drag(Handle::Rotate, &o, view(), t, (top, pos2(150.0, 4.0)), true);
+        let snapped = drag(
+            Handle::Rotate,
+            &o,
+            view(),
+            t,
+            (top, pos2(150.0, 4.0)),
+            true,
+            true,
+        );
         assert_eq!(snapped.rotation.rem_euclid(15.0), 0.0);
     }
 }
