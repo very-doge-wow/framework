@@ -20,9 +20,9 @@
       "minimumReleaseAgeBehaviour": "timestamp-optional"
     },
     {
-      "description": "The vcpkg baseline moves with every commit to the vcpkg repository, so it is proposed at most once a week. updateNotScheduled is off so that an open PR does not get a newer digest in between either.",
+      "description": "The vcpkg baseline moves with every commit to the vcpkg repository, so it is proposed at most once a month. updateNotScheduled is off so that an open PR does not get a newer digest in between either.",
       "matchDepNames": ["vcpkg"],
-      "schedule": ["before 6am on monday"],
+      "schedule": ["before 6am on the first day of the month"],
       "updateNotScheduled": false
     },
     {
