@@ -3101,16 +3101,12 @@ impl FrameworkApp {
             row += 1;
         }
         if let Some((index, lane, drag)) = dragged {
-            if let Some(to) = drag.to {
+            let slot = drag.to.map(|to| {
                 let rows = to as f32 - drag.from as f32;
-                let slot = lane.translate(Vec2::new(0.0, rows * TRACK_HEIGHT));
+                (to, lane.translate(Vec2::new(0.0, rows * TRACK_HEIGHT)))
+            });
+            if let Some((_, slot)) = slot {
                 painter.rect_filled(slot, 4.0, theme::ACCENT.gamma_multiply(0.12));
-                let y = if to > drag.from {
-                    slot.bottom()
-                } else {
-                    slot.top()
-                };
-                painter.hline(slot.x_range(), y, Stroke::new(3.0, theme::ACCENT));
             }
             let lane = Rect::from_min_size(Pos2::new(lane.left(), drag.top), lane.size());
             painter.add(
@@ -3131,6 +3127,15 @@ impl FrameworkApp {
                 Stroke::new(1.0, Color32::WHITE),
                 StrokeKind::Inside,
             );
+            // On top, so the lane that is being dragged does not hide it.
+            if let Some((to, slot)) = slot {
+                let y = if to > drag.from {
+                    slot.bottom()
+                } else {
+                    slot.top()
+                };
+                painter.hline(slot.x_range(), y, Stroke::new(3.0, theme::ACCENT));
+            }
         }
 
         if let Some(m) = &self.marquee {
