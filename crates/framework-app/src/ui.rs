@@ -2251,9 +2251,10 @@ impl FrameworkApp {
         let Some(mut drag) = self.lane_drag.take() else {
             return;
         };
-        let (down, pointer, cancel, dt) = ui.input(|i| {
+        let (down, press, pointer, cancel, dt) = ui.input(|i| {
             (
                 i.pointer.primary_down(),
+                i.pointer.press_origin(),
                 i.pointer.interact_pos(),
                 i.key_pressed(egui::Key::Escape),
                 i.stable_dt.min(0.1),
@@ -2277,6 +2278,7 @@ impl FrameworkApp {
         drag.to = None;
         if let Some(pos) = pointer {
             let (first, last) = (rows[0].1, rows[rows.len() - 1].1);
+            drag.moved |= press.is_some_and(|p| p.distance(pos) > LANE_DRAG_MIN);
             drag.top = (pos.y - drag.grab).clamp(first.top(), last.top());
             if area.contains(pos) {
                 drag.to = Some(((drag.top - first.top()) / TRACK_HEIGHT).round() as usize);
@@ -2289,7 +2291,7 @@ impl FrameworkApp {
                 } else {
                     0.0
                 };
-                if scroll != 0.0 && down {
+                if scroll != 0.0 && down && drag.moved {
                     self.lane_scroll += scroll;
                     ui.ctx().request_repaint();
                 }
@@ -2385,6 +2387,7 @@ impl FrameworkApp {
                         grab: press.map_or(0.0, |p| p.y - lane.top()),
                         top: lane.top(),
                         started: now,
+                        moved: false,
                         from: 0,
                         to: None,
                     });
@@ -3711,6 +3714,8 @@ const LANE_GHOST_OPACITY: f32 = 0.8;
 /// lane scrolls, and how fast (points per second).
 const LANE_SCROLL_ZONE: f32 = 24.0;
 const LANE_SCROLL_SPEED: f32 = 300.0;
+/// Distance the pointer moves before dragging a lane scrolls.
+const LANE_DRAG_MIN: f32 = 3.0;
 /// Seconds the other lanes take to make room for the one being dragged.
 const LANE_SHIFT_SECS: f32 = 0.12;
 
@@ -3724,6 +3729,8 @@ struct LaneDrag {
     top: f32,
     /// When the drag started; tells the animations of different drags apart.
     started: f64,
+    /// Whether the pointer has moved; pressing the handle alone must not scroll.
+    moved: bool,
     /// The lane's row among the lanes of its kind, and the one it would be
     /// dropped on (`None` outside the lanes).
     from: usize,
@@ -5102,6 +5109,30 @@ mod tests {
         let (id, header) = app.lane_rects[video];
         let at = FrameworkApp::lane_grip(header).center();
         let bottom = pos2(at.x, app.timeline_rect.bottom() - 5.0);
+        // Pressing the handle at the edge without moving changes nothing.
+        let edge = app
+            .lane_rects
+            .iter()
+            .map(|(_, r)| FrameworkApp::lane_grip(*r))
+            .find(|r| r.y_range().contains(bottom.y))
+            .unwrap();
+        let still = pos2(edge.center().x, bottom.y);
+        let before: Vec<_> = app.lane_rects.iter().map(|(id, _)| *id).collect();
+        let press = vec![
+            Event::PointerMoved(still),
+            pointer(still, PointerButton::Primary, true),
+        ];
+        frame(&mut app, &ctx, press);
+        for _ in 0..100 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(app.lane_drag.is_some());
+        assert_eq!(app.lane_scroll, 0.0);
+        let release = pointer(still, PointerButton::Primary, false);
+        frame(&mut app, &ctx, vec![release]);
+        frame(&mut app, &ctx, vec![]);
+        let after: Vec<_> = app.lane_rects.iter().map(|(id, _)| *id).collect();
+        assert_eq!(after, before);
         let press = vec![
             Event::PointerMoved(at),
             pointer(at, PointerButton::Primary, true),
