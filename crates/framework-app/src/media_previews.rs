@@ -104,6 +104,11 @@ impl Drop for Worker {
 }
 
 fn make(asset: &MediaAsset, cancel: &AtomicBool) -> Result<Made, MediaError> {
+    // FFmpeg also opens URLs. A project from someone else must not make the
+    // app contact a server just because an item is listed.
+    if asset.location.is_none() {
+        std::fs::metadata(&asset.path)?;
+    }
     if asset.kind() == MediaKind::Audio {
         framework_media::waveform(asset, WAVEFORM_BINS, cancel).map(Made::Waveform)
     } else {
@@ -236,6 +241,17 @@ mod tests {
         assert_eq!(peaks.len(), WAVEFORM_BINS);
         assert!(peaks.iter().any(|p| *p > 0.2));
         assert!(matches!(previews.get(&gone), MediaPreview::Failed(_)));
+    }
+
+    #[test]
+    fn urls_are_not_opened() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let (mut image, _) = assets();
+        image.path = format!("http://{}/a.png", server.local_addr().unwrap()).into();
+        let result = make(&image, &AtomicBool::new(false));
+        assert!(matches!(result, Err(MediaError::Io(_))));
+        assert!(server.accept().is_err(), "the server was contacted");
     }
 
     #[test]
