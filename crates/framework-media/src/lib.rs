@@ -19,7 +19,7 @@ pub use error::MediaError;
 pub use export::{AudioMixer, ExportProgress, export};
 pub use preview::{PreviewRenderer, RgbaImage};
 pub use probe::{check_collectable, probe};
-pub use video::VideoReader;
+pub use video::{VideoReader, fitted_size};
 
 use std::sync::Once;
 

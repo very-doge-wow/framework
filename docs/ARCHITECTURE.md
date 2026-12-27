@@ -36,8 +36,12 @@ framework-app    egui/eframe desktop editor (wgpu renderer)
 - `Project` → `MediaAsset`s (probed metadata) and `Track`s (lanes) holding
   non-overlapping `Clip`s (`start`, `source_in`, `duration`, `transform`).
   For video tracks, a higher index is composited on top. `Transform` holds
-  the position (fraction of the frame), scale (1 = fit), rotation (degrees)
-  and opacity. Clips may share a `GroupId`
+  the position (fraction of the frame), scale (width, 1 = fit), aspect (height
+  relative to that, 1 = the picture's own proportions; other values raise the
+  file's format version to 8), rotation (degrees) and opacity. The inspector
+  shows sizes in percent or in output pixels; pixels are converted with
+  `framework_media::fitted_size` and never stored, so clips keep their share
+  of the frame when the project's resolution changes. Clips may share a `GroupId`
   (moved, split and deleted together); `audio_detached` marks a video clip
   whose audio sits on its own audio lane. Tracks have `muted` and `solo`
   (`Project::lane_active`).

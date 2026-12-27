@@ -123,6 +123,15 @@ impl VideoReader {
         self.pixel_aspect
     }
 
+    /// Size of the upright picture with square pixels.
+    pub fn display_size(&self) -> (f64, f64) {
+        upright_size(
+            (self.width(), self.height()),
+            self.orientation,
+            self.pixel_aspect,
+        )
+    }
+
     fn pts_to_time(&self, pts: i64) -> Time {
         Time::from_timebase(pts - self.start_pts, self.time_base.0, self.time_base.1)
     }
@@ -282,6 +291,28 @@ pub(crate) fn display_orientation(stream: &format::stream::Stream) -> Orientatio
     }
 }
 
+/// Size of a stored picture once it is turned upright and its pixels are square.
+fn upright_size((w, h): (u32, u32), o: Orientation, pixel_aspect: f64) -> (f64, f64) {
+    let (w, h) = (f64::from(w) * pixel_aspect, f64::from(h));
+    if o.quarter_turns % 2 == 1 {
+        (h, w)
+    } else {
+        (w, h)
+    }
+}
+
+/// Size in pixels of a picture of the given display size (see
+/// [`VideoReader::display_size`]) that fits into `frame`: what a clip at
+/// scale 1 covers in the output.
+pub fn fitted_size((w, h): (f64, f64), frame: (u32, u32)) -> (u32, u32) {
+    if w <= 0.0 || h <= 0.0 || !w.is_finite() || !h.is_finite() {
+        return frame;
+    }
+    let scale = f64::min(f64::from(frame.0) / w, f64::from(frame.1) / h);
+    let even = |v: f64| ((v.round() as u32) & !1).max(2);
+    (even(w * scale).min(frame.0), even(h * scale).min(frame.1))
+}
+
 /// Converts FFmpeg's counter-clockwise display rotation into clockwise quarter turns.
 pub(crate) fn quarter_turns_from_angle(ccw_degrees: f64) -> u32 {
     if !ccw_degrees.is_finite() {
@@ -358,16 +389,7 @@ impl Fitter {
 
     /// Size and even-aligned offset of a `src_w`×`src_h` picture fitted into the canvas.
     pub(crate) fn fit_rect(&self, src_w: f64, src_h: f64) -> (u32, u32, u32, u32) {
-        if src_w <= 0.0 || src_h <= 0.0 || !src_w.is_finite() || !src_h.is_finite() {
-            return (self.width, self.height, 0, 0);
-        }
-        let scale = f64::min(
-            f64::from(self.width) / src_w,
-            f64::from(self.height) / src_h,
-        );
-        let even = |v: f64| ((v.round() as u32) & !1).max(2);
-        let w = even(src_w * scale).min(self.width);
-        let h = even(src_h * scale).min(self.height);
+        let (w, h) = fitted_size((src_w, src_h), (self.width, self.height));
         let x = ((self.width - w) / 2) & !1;
         let y = ((self.height - h) / 2) & !1;
         (w, h, x, y)
@@ -381,12 +403,7 @@ impl Fitter {
         pixel_aspect: f64,
         scale: (f64, f64),
     ) -> (u32, u32) {
-        let display_w = f64::from(src.width()) * pixel_aspect;
-        let (sw, sh) = if o.quarter_turns % 2 == 1 {
-            (f64::from(src.height()), display_w)
-        } else {
-            (display_w, f64::from(src.height()))
-        };
+        let (sw, sh) = upright_size((src.width(), src.height()), o, pixel_aspect);
         let (fw, fh, _, _) = self.fit_rect(sw, sh);
         if scale == (1.0, 1.0) {
             return (fw, fh);
@@ -751,6 +768,13 @@ mod tests {
         let hd = Fitter::new(format::Pixel::RGBA, 1920, 1080);
         assert_eq!(hd.fit_rect(720.0 * 32.0 / 27.0, 480.0), (1920, 1080, 0, 0));
         assert_eq!(hd.fit_rect(0.0, 480.0), (1920, 1080, 0, 0));
+        // A phone video stored sideways and one with wide pixels.
+        assert_eq!(upright_size((1920, 1080), turns(1), 1.0), (1080.0, 1920.0));
+        assert_eq!(
+            upright_size((1440, 1080), turns(0), 4.0 / 3.0),
+            (1920.0, 1080.0)
+        );
+        assert_eq!(fitted_size((1080.0, 1920.0), (1920, 1080)), (608, 1080));
         assert_eq!(aspect_or_square(4, 3), Some(4.0 / 3.0));
         assert_eq!(aspect_or_square(0, 1), None);
         assert_eq!(aspect_or_square(1, 0), None);
@@ -765,6 +789,7 @@ mod tests {
         let reader = VideoReader::open(&path, false).unwrap();
         assert_eq!(reader.orientation(), Orientation::default());
         assert_eq!(reader.pixel_aspect(), 1.0);
+        assert_eq!(reader.display_size(), (32.0, 18.0));
         let input = format::input(&path).unwrap();
         for stream in input.streams() {
             assert!(reference_start(&input, &stream) <= stream.start_time().max(0));

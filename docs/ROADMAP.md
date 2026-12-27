@@ -81,7 +81,9 @@ publishes a tagged release.
 - [ ] Compositing: per-clip transform (position, scale, rotation, crop,
       opacity), keyframes, transparency for images (alpha). Done: all visible
       lanes are layered with alpha; position, scale, rotation and opacity are
-      edited in the inspector or with handles on the preview. Open: crop,
+      edited in the inspector or with handles on the preview; width and height
+      are set in percent or pixels, together or separately
+      ([#85](https://github.com/very-doge-wow/framework/issues/85)). Open: crop,
       keyframes (#41), GPU compositor.
       — [#4](https://github.com/very-doge-wow/framework/issues/4)
 - [ ] Keyframes for practically every adjustable setting (transforms, effect

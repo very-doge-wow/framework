@@ -232,10 +232,15 @@ impl Transform {
     /// Sets the width to `factor` times the fitted size. With
     /// `keep_proportions` the height follows, otherwise it stays as it is.
     pub fn set_width_scale(&mut self, factor: f64, keep_proportions: bool) {
-        let height = self.height_scale();
-        self.scale = factor;
-        if !keep_proportions {
-            self.aspect = height / factor;
+        if keep_proportions {
+            // Stops where either side reaches its limit, so neither is cut short.
+            let min = Self::MIN_SCALE.max(Self::MIN_SCALE / self.aspect);
+            let max = Self::MAX_SCALE.min(Self::MAX_SCALE / self.aspect);
+            self.scale = factor.max(min).min(max);
+        } else {
+            let factor = factor.clamp(Self::MIN_SCALE, Self::MAX_SCALE);
+            self.aspect = self.height_scale() / factor;
+            self.scale = factor;
         }
         *self = self.clamped();
     }
@@ -244,11 +249,11 @@ impl Transform {
     /// `keep_proportions` the width follows, otherwise it stays as it is.
     pub fn set_height_scale(&mut self, factor: f64, keep_proportions: bool) {
         if keep_proportions {
-            self.scale = factor / self.aspect;
+            self.set_width_scale(factor / self.aspect, true);
         } else {
             self.aspect = factor / self.scale;
+            *self = self.clamped();
         }
-        *self = self.clamped();
     }
 
     pub fn is_identity(&self) -> bool {
@@ -774,6 +779,16 @@ mod tests {
         let (w, h) = size(&t);
         assert_eq!(w, Transform::MAX_SCALE);
         assert!((h - 1.0).abs() < 1e-9, "{h}");
+        // The taller side reaches the limit first and keeps the proportions.
+        let mut tall = Transform {
+            scale: 0.5,
+            aspect: 4.0,
+            ..Transform::IDENTITY
+        };
+        tall.set_width_scale(3.0, true);
+        assert_eq!(size(&tall), (1.0, Transform::MAX_SCALE));
+        tall.set_height_scale(0.0, true);
+        assert_eq!(size(&tall), (Transform::MIN_SCALE, 0.04));
         t.set_height_scale(100.0, false);
         assert_eq!(size(&t).1, Transform::MAX_SCALE);
         t.set_height_scale(0.0, false);
