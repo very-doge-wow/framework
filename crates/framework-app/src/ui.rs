@@ -11,8 +11,9 @@ use egui::{
     Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, Vec2, vec2,
 };
 use framework_core::{
-    ASPECT_RATIOS, ClipId, Generator, GeneratorType, MediaKind, PROJECT_EXTENSION, PreviewScale,
-    PreviewSettings, SHORT_SIDES, SaveMode, Time, TrackId, TrackKind, Transition,
+    ASPECT_RATIOS, ClipId, Generator, GeneratorType, MAX_GAIN_DB, MIN_GAIN_DB, MediaKind,
+    PROJECT_EXTENSION, PreviewScale, PreviewSettings, SHORT_SIDES, SaveMode, Time, TrackId,
+    TrackKind, Transition,
     settings::{MAX_DIMENSION, MIN_DIMENSION},
 };
 use std::path::PathBuf;
@@ -104,6 +105,12 @@ pub struct FrameworkApp {
     pub format_browser: crate::presets::PresetBrowser,
     /// An inspector edit is in progress (one undo step until the control is released).
     inspector_gesture: bool,
+    /// The ongoing inspector edit changes the volume of clips.
+    volume_gesture: bool,
+    /// The lane volume that is being dragged or typed.
+    lane_volume_edit: Option<TrackId>,
+    /// The clip volume slider drawn in the last frame.
+    volume_control: Option<Rect>,
     /// The ongoing inspector gesture changes a generator.
     generator_gesture: bool,
     /// Inspector controls drawn in the last frame: X, Y, Width, Rotation, Opacity, Reset.
@@ -220,6 +227,9 @@ impl FrameworkApp {
             preset_browser: crate::presets::PresetBrowser::new(),
             format_browser: crate::presets::PresetBrowser::new(),
             inspector_gesture: false,
+            volume_gesture: false,
+            lane_volume_edit: None,
+            volume_control: None,
             generator_gesture: false,
             inspector_controls: Vec::new(),
             size_controls: Vec::new(),
@@ -408,6 +418,14 @@ impl FrameworkApp {
     /// Marks the project as changed so the preview is re-rendered.
     pub fn touch(&mut self) {
         self.project_revision += 1;
+    }
+
+    /// Lets running playback use a changed volume. The picture is the same, so
+    /// unlike [`Self::touch`] this renders nothing and does not restart audio.
+    fn volume_changed(&self) {
+        if let Some(audio) = &self.audio {
+            audio.replace_project(&self.state.project);
+        }
     }
 
     pub fn export_job(&self) -> Option<&ExportJob> {
@@ -1239,17 +1257,40 @@ impl FrameworkApp {
     fn inspector(&mut self, ui: &mut egui::Ui) {
         self.inspector_controls.clear();
         self.size_controls.clear();
+        self.volume_control = None;
         if let Some(id) = self.state.selected_transition {
             self.transition_inspector(ui, id);
             return;
         }
+        let audible = self.state.selected_audible();
+        let volume = audible
+            .first()
+            .and_then(|&id| self.state.project.clip(id))
+            .map(|c| c.gain_db);
+        let mut volume_edit = None;
+        let mut volume_active = false;
         let ids = self.state.selected_visuals();
         let Some(current) = ids
             .first()
             .and_then(|&id| self.state.project.clip(id))
             .map(|c| c.transform)
         else {
-            self.end_inspector_gesture();
+            if let Some(volume) = volume {
+                egui::Panel::right("inspector")
+                    .resizable(false)
+                    .exact_size(250.0)
+                    .show(ui, |ui| {
+                        ui.add_space(6.0);
+                        clips_selected(ui, "Audio", audible.len());
+                        let r = volume_slider(ui, volume, &mut volume_edit);
+                        volume_active = r.dragged() || r.has_focus();
+                        self.volume_control = Some(r.rect);
+                    });
+                self.edit_clip_volume(&audible, volume_edit);
+            }
+            if !volume_active {
+                self.end_inspector_gesture();
+            }
             return;
         };
         let generator_ids = self.state.selected_generators();
@@ -1304,14 +1345,7 @@ impl FrameworkApp {
             .exact_size(250.0)
             .show(ui, |ui| {
                 ui.add_space(6.0);
-                ui.label(egui::RichText::new("Transform").strong().size(15.0));
-                if ids.len() > 1 {
-                    ui.label(
-                        egui::RichText::new(format!("{} clips selected", ids.len()))
-                            .color(theme::TEXT_DIM),
-                    );
-                }
-                ui.add_space(4.0);
+                clips_selected(ui, "Transform", ids.len());
                 egui::Grid::new("transform")
                     .num_columns(2)
                     .spacing([12.0, 8.0])
@@ -1406,7 +1440,15 @@ impl FrameworkApp {
                         &mut self.inspector_controls,
                     );
                 }
+                if let Some(volume) = volume {
+                    ui.add_space(12.0);
+                    clips_selected(ui, "Audio", audible.len());
+                    let r = volume_slider(ui, volume, &mut volume_edit);
+                    volume_active = r.dragged() || r.has_focus();
+                    self.volume_control = Some(r.rect);
+                }
             });
+        self.edit_clip_volume(&audible, volume_edit);
         let [x, y, rotation, opacity] = [pct[0] / 100.0, pct[1] / 100.0, pct[4], pct[5] / 100.0];
         // Compared in display units: converting to percent and back can differ in
         // the last bit, which must not count as an edit.
@@ -1467,15 +1509,31 @@ impl FrameworkApp {
                 self.touch();
             }
         }
-        if !active && !generator_active {
+        if !active && !generator_active && !volume_active {
             self.end_inspector_gesture();
+        }
+    }
+
+    fn edit_clip_volume(&mut self, ids: &[ClipId], db: Option<f64>) {
+        if let Some(db) = db
+            && self.canvas_drag.is_none()
+        {
+            self.state.begin_gesture();
+            self.inspector_gesture = true;
+            self.volume_gesture = true;
+            if self.state.set_clip_volume(ids, db) {
+                self.volume_changed();
+            }
         }
     }
 
     fn end_inspector_gesture(&mut self) {
         if std::mem::take(&mut self.inspector_gesture) {
+            let volume = std::mem::take(&mut self.volume_gesture);
             let label = if self.state.selected_transition.is_some() {
                 "Changed transition"
+            } else if volume {
+                "Changed volume"
             } else if std::mem::take(&mut self.generator_gesture) {
                 "Changed generator"
             } else {
@@ -1909,6 +1967,7 @@ impl FrameworkApp {
                     self.timeline_command(command);
                 }
                 self.paint_timeline(ui, rect);
+                self.lane_volumes(ui, rect);
                 self.lane_name_field(ui, rect);
             });
     }
@@ -2192,6 +2251,76 @@ impl FrameworkApp {
             Vec2::new(20.0, 15.0),
         );
         (m, m.translate(Vec2::new(24.0, 0.0)))
+    }
+
+    /// The volume of an audio lane, to the right of its mute and solo buttons.
+    fn lane_volume(header: Rect) -> Rect {
+        let (_, solo) = Self::lane_buttons(header);
+        Rect::from_min_max(
+            Pos2::new(solo.right() + 5.0, solo.top()),
+            Pos2::new(header.right() - 20.0, solo.bottom()),
+        )
+    }
+
+    /// The volume fields in the headers of the audio lanes.
+    fn lane_volumes(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let visible =
+            Rect::from_min_max(Pos2::new(rect.left(), rect.top() + RULER_HEIGHT), rect.max);
+        let mut editing = None;
+        // While a lane is dragged the headers move and show the volume as text.
+        let headers = if self.lane_drag.is_none() {
+            self.lane_rects.clone()
+        } else {
+            Vec::new()
+        };
+        for (id, header) in headers {
+            let field = Self::lane_volume(header);
+            let Some(track) = self.state.project.track(id) else {
+                continue;
+            };
+            if track.kind != TrackKind::Audio || !visible.contains_rect(field) {
+                continue;
+            }
+            let volume = track.gain_db;
+            let mut db = volume;
+            let r = ui
+                .scope_builder(egui::UiBuilder::new().max_rect(field), |ui| {
+                    ui.style_mut().override_font_id = Some(FontId::proportional(10.0));
+                    let spacing = ui.spacing_mut();
+                    spacing.interact_size = field.size();
+                    spacing.button_padding = Vec2::new(2.0, 0.0);
+                    ui.push_id(("lane-volume", id), |ui| {
+                        ui.add_sized(
+                            field.size(),
+                            egui::DragValue::new(&mut db)
+                                .range(MIN_GAIN_DB..=MAX_GAIN_DB)
+                                .speed(0.2)
+                                .fixed_decimals(1)
+                                .custom_formatter(|db, _| volume_text(db))
+                                .custom_parser(|text| parse_volume(text, volume))
+                                .suffix(" dB"),
+                        )
+                    })
+                    .inner
+                })
+                .inner
+                .on_hover_text("Lane volume: drag sideways, or click to type");
+            if db != volume {
+                self.end_inspector_gesture();
+                self.state.begin_gesture();
+                self.lane_volume_edit = Some(id);
+                if self.state.set_lane_volume(id, db) {
+                    self.volume_changed();
+                }
+            }
+            if r.dragged() || r.has_focus() {
+                editing = Some(id);
+            }
+        }
+        if self.lane_volume_edit.is_some() && editing != self.lane_volume_edit {
+            self.lane_volume_edit = None;
+            self.state.end_gesture("Changed lane volume");
+        }
     }
 
     fn lane_name_rect(header: Rect) -> Rect {
@@ -2935,6 +3064,15 @@ impl FrameworkApp {
                 label,
                 FontId::proportional(10.0),
                 if on { Color32::BLACK } else { theme::TEXT_DIM },
+            );
+        }
+        if track.kind == TrackKind::Audio && self.lane_drag.is_some() {
+            painter.text(
+                Self::lane_volume(header).center(),
+                Align2::CENTER_CENTER,
+                format!("{} dB", volume_text(track.gain_db)),
+                FontId::proportional(10.0),
+                theme::TEXT_DIM,
             );
         }
         let (up, down) = Self::lane_arrows(header);
@@ -4496,6 +4634,49 @@ fn parse_number(text: &str, value: f64, decimals: usize) -> Option<f64> {
     let number: f64 = text.replace('−', "-").parse().ok()?;
     let untouched = format!("{value:.decimals$}").parse() == Ok(number);
     Some(if untouched { value } else { number })
+}
+
+/// Heading of an inspector section that applies to `count` clips.
+fn clips_selected(ui: &mut egui::Ui, title: &str, count: usize) {
+    ui.label(egui::RichText::new(title).strong().size(15.0));
+    if count > 1 {
+        let text = format!("{count} clips selected");
+        ui.label(egui::RichText::new(text).color(theme::TEXT_DIM));
+    }
+    ui.add_space(4.0);
+}
+
+fn volume_text(db: f64) -> String {
+    if db <= MIN_GAIN_DB {
+        "-∞".into()
+    } else {
+        format!("{db:.1}")
+    }
+}
+
+/// Reads a typed volume, with or without its unit.
+fn parse_volume(text: &str, value: f64) -> Option<f64> {
+    let text = text.to_lowercase().replace("db", "").replace('∞', "inf");
+    parse_number(&text, value, 1)
+        .filter(|db| !db.is_nan())
+        .map(|db| db.clamp(MIN_GAIN_DB, MAX_GAIN_DB))
+}
+
+/// Slider for the volume of clips; `edit` is set when it was changed.
+fn volume_slider(ui: &mut egui::Ui, volume: f64, edit: &mut Option<f64>) -> egui::Response {
+    let mut db = volume;
+    let r = ui.horizontal(|ui| {
+        ui.label("Volume");
+        ui.add(
+            egui::Slider::new(&mut db, MIN_GAIN_DB..=MAX_GAIN_DB)
+                .fixed_decimals(1)
+                .custom_formatter(|db, _| volume_text(db))
+                .custom_parser(|text| parse_volume(text, volume))
+                .suffix(" dB"),
+        )
+    });
+    *edit = (db != volume).then_some(db);
+    r.inner
 }
 
 /// A padlock that is closed while the width and height of clips are locked together.
@@ -6529,6 +6710,86 @@ mod tests {
         // A transition that no longer exists shows no inspector.
         app.state.project.set_transitions(&[id], None).unwrap();
         frame(&mut app, &ctx, vec![]);
+    }
+
+    #[test]
+    fn clip_volume_is_edited_in_the_inspector() {
+        let (ctx, mut app) = app_with_project();
+        frame(&mut app, &ctx, vec![]);
+        let [video, image, sound] = [0, 1, 2].map(|media| {
+            let media = app.state.project.media[media].id;
+            let mut clips = app.state.project.tracks.iter().flat_map(|t| &t.clips);
+            clips.find(|c| c.media == Some(media)).unwrap().id
+        });
+        app.state.selected_clips = vec![image];
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.volume_control, None, "pictures have no volume");
+        let volume = |app: &FrameworkApp, id| app.state.project.clip(id).unwrap().gain_db;
+        // The slider is shown for an audio clip alone and below the transform.
+        for (selected, id) in [(vec![sound], sound), (vec![video, sound], video)] {
+            app.state.selected_clips = selected.clone();
+            frame(&mut app, &ctx, vec![]);
+            frame(&mut app, &ctx, vec![]);
+            assert_eq!(app.inspector_controls.is_empty(), id == sound);
+            let steps = app.state.undo_depth();
+            let before = volume(&app, id);
+            let r = app.volume_control.unwrap();
+            let from = r.left_center() + vec2(20.0, 0.0);
+            let revision = app.project_revision;
+            drag(&mut app, &ctx, from, from + vec2(15.0, 0.0));
+            frame(&mut app, &ctx, vec![]);
+            assert!(volume(&app, id) < 0.0 && volume(&app, id) != before);
+            for other in &selected {
+                assert_eq!(volume(&app, *other), volume(&app, id));
+            }
+            assert_eq!(app.project_revision, revision, "the picture is the same");
+            assert_eq!(app.state.undo_depth(), steps + 1);
+            assert_eq!(app.state.status, "Changed volume");
+        }
+        assert!(app.state.dirty);
+    }
+
+    #[test]
+    fn lane_volume_is_dragged_and_typed_in_the_header() {
+        let (ctx, mut app) = app_with_project();
+        frame(&mut app, &ctx, vec![]);
+        let (id, header) = *app.lane_rects.last().unwrap();
+        let volume = |app: &FrameworkApp| app.state.project.track(id).unwrap().gain_db;
+        let field = FrameworkApp::lane_volume(header).center();
+        drag(&mut app, &ctx, field, field - vec2(30.0, 0.0));
+        frame(&mut app, &ctx, vec![]);
+        assert!(volume(&app) < 0.0, "{}", volume(&app));
+        assert_eq!(app.state.undo_depth(), 1);
+        assert_eq!(app.state.status, "Changed lane volume");
+        for (typed, db) in [("-12.5", -12.5), ("-inf", MIN_GAIN_DB), ("99", MAX_GAIN_DB)] {
+            let steps = app.state.undo_depth();
+            frame(&mut app, &ctx, click(field));
+            frame(&mut app, &ctx, vec![]);
+            assert!(ctx.text_edit_focused());
+            frame(&mut app, &ctx, vec![Event::Text(typed.into())]);
+            press(&mut app, &ctx, egui::Key::Enter);
+            frame(&mut app, &ctx, vec![]);
+            assert_eq!(volume(&app), db);
+            assert_eq!(app.state.undo_depth(), steps + 1, "{typed}");
+        }
+        app.state.undo();
+        assert_eq!(volume(&app), MIN_GAIN_DB);
+        // Video lanes have no volume: their audio is on its own lane.
+        let (video, header) = app.lane_rects[0];
+        let at = FrameworkApp::lane_volume(header).center();
+        drag(&mut app, &ctx, at, at - vec2(30.0, 0.0));
+        assert_eq!(app.state.project.track(video).unwrap().gain_db, 0.0);
+    }
+
+    #[test]
+    fn typed_volumes_are_read_with_and_without_unit() {
+        assert_eq!(parse_volume("-6 dB", 0.0), Some(-6.0));
+        assert_eq!(parse_volume("−∞", 0.0), Some(MIN_GAIN_DB));
+        assert_eq!(parse_volume("-3.1", -3.14259), Some(-3.14259));
+        assert_eq!(parse_volume("nan", 0.0), None);
+        assert_eq!(parse_volume("loud", 0.0), None);
+        assert_eq!(volume_text(-3.14259), "-3.1");
+        assert_eq!(volume_text(MIN_GAIN_DB), "-∞");
     }
 
     #[test]

@@ -256,6 +256,25 @@ fn fades_scale_mixed_audio() {
 }
 
 #[test]
+fn clip_and_lane_volume_scale_mixed_audio() {
+    let mut p = layered_project();
+    let peak = |p: &Project| {
+        let mut buf = vec![0.0f32; 960 * 2];
+        AudioMixer::new(48_000).mix(p, 24_000, &mut buf).unwrap();
+        buf.iter().fold(0.0f32, |m, s| m.max(s.abs()))
+    };
+    let full = peak(&p);
+    for track in &mut p.tracks {
+        track.gain_db = -12.0;
+        track.clips.iter_mut().for_each(|c| c.gain_db = -8.0);
+    }
+    let ratio = peak(&p) / full;
+    assert!((ratio - 0.1).abs() < 0.001, "{ratio}");
+    p.tracks.iter_mut().for_each(|t| t.gain_db = -60.0);
+    assert_eq!(peak(&p), 0.0);
+}
+
+#[test]
 fn export_layered_project() {
     let project = layered_project();
     let out = tmp("layered.mp4");

@@ -10,7 +10,7 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, PartialEq)]
 pub struct CopiedClip {
     /// The clip as it was, with its media or generator, source offset,
-    /// length, transform, fades and `audio_detached` flag.
+    /// length, transform, fades, volume and `audio_detached` flag.
     pub clip: Clip,
     /// The lane the clip was copied from, if that lane still exists.
     pub track: TrackId,

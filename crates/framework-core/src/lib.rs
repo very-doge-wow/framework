@@ -12,6 +12,7 @@ pub mod project;
 pub mod settings;
 pub mod time;
 pub mod transition;
+pub mod volume;
 
 pub use clipboard::{Clipboard, CopiedClip, PasteTarget};
 pub use generator::{Generator, GeneratorCategory, GeneratorType, GradientKind, Point, Rgba};
@@ -24,3 +25,4 @@ pub use project::{
 pub use settings::{ASPECT_RATIOS, PreviewScale, PreviewSettings, ProjectSettings, SHORT_SIDES};
 pub use time::{Rational, Time};
 pub use transition::{Cut, Direction, Shape, Transition, TransitionKind, crossfade_gains};
+pub use volume::{MAX_GAIN_DB, MIN_GAIN_DB, gain_factor};

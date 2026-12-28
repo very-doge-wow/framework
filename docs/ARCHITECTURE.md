@@ -44,7 +44,10 @@ framework-app    egui/eframe desktop editor (wgpu renderer)
   of the frame when the project's resolution changes. Clips may share a `GroupId`
   (moved, split and deleted together); `audio_detached` marks a video clip
   whose audio sits on its own audio lane. Tracks have `muted` and `solo`
-  (`Project::lane_active`).
+  (`Project::lane_active`). Clips and tracks have a volume in decibels
+  (`gain_db`, -60 = silent to +12; other values than 0 raise the file's format
+  version to 9), which `AudioMixer` applies in playback and export. Changing it
+  while playing swaps the project in `AudioEngine` instead of restarting audio.
 - `Generator` (`generator`) – a clip's picture computed from parameters
   (solid colour, linear and radial gradient) instead of read from media. A
   linear gradient's line is two `Point`s in picture proportions (`[0, 0]` top

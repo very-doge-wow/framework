@@ -1,7 +1,7 @@
 use framework_core::{
-    Clip, ClipId, Clipboard, ExportProfile, Generator, MediaAsset, MediaId, PasteTarget, Project,
-    ProjectError, ProjectSettings, SaveMode, Time, TrackId, TrackKind, Transform, Transition,
-    TransitionKind,
+    Clip, ClipId, Clipboard, ExportProfile, Generator, MAX_GAIN_DB, MIN_GAIN_DB, MediaAsset,
+    MediaId, PasteTarget, Project, ProjectError, ProjectSettings, SaveMode, Time, TrackId,
+    TrackKind, Transform, Transition, TransitionKind,
 };
 use std::path::{Path, PathBuf};
 
@@ -330,6 +330,56 @@ impl EditorState {
         if changed {
             self.dirty = true;
         }
+        changed
+    }
+
+    /// The clips that play the sound of the selected ones: a video whose audio
+    /// is on its own lane stands for the audio clip it is grouped with.
+    pub fn selected_audible(&self) -> Vec<ClipId> {
+        let project = &self.project;
+        let mut audible: Vec<ClipId> = Vec::new();
+        for clip in self
+            .selected_clips
+            .iter()
+            .filter_map(|id| project.clip(*id))
+        {
+            let linked =
+                project.tracks.iter().flat_map(|t| &t.clips).filter(|c| {
+                    clip.audio_detached && c.group == clip.group && c.media == clip.media
+                });
+            for c in std::iter::once(clip).chain(linked.filter(|_| clip.group.is_some())) {
+                if project.sound_of(c).is_some() && !audible.contains(&c.id) {
+                    audible.push(c.id);
+                }
+            }
+        }
+        audible
+    }
+
+    /// Sets the volume of clips, without an undo step like [`Self::update_transforms`].
+    pub fn set_clip_volume(&mut self, ids: &[ClipId], db: f64) -> bool {
+        let db = db.clamp(MIN_GAIN_DB, MAX_GAIN_DB);
+        let mut changed = false;
+        for &id in ids {
+            if let Some((t, c)) = self.project.locate(id) {
+                let gain = &mut self.project.tracks[t].clips[c].gain_db;
+                changed |= *gain != db;
+                *gain = db;
+            }
+        }
+        self.dirty |= changed;
+        changed
+    }
+
+    /// Sets the volume of a lane, without an undo step like [`Self::update_transforms`].
+    pub fn set_lane_volume(&mut self, id: TrackId, db: f64) -> bool {
+        let db = db.clamp(MIN_GAIN_DB, MAX_GAIN_DB);
+        let Some(track) = self.project.tracks.iter_mut().find(|t| t.id == id) else {
+            return false;
+        };
+        let changed = track.gain_db != db;
+        track.gain_db = db;
+        self.dirty |= changed;
         changed
     }
 
@@ -1632,6 +1682,34 @@ mod tests {
         assert_eq!(st.status, "Nothing to paste");
         assert_eq!(st.project.tracks, before, "none of this changed anything");
         assert!(!st.can_undo(), "and none of it is an undo step");
+    }
+
+    #[test]
+    fn a_video_stands_for_its_linked_audio() {
+        let info = framework_core::MediaInfo {
+            kind: MediaKind::Video,
+            duration: Some(Time::from_seconds(2.0)),
+            video: None,
+            audio: Some(framework_core::AudioStreamInfo {
+                sample_rate: 48_000,
+                channels: 2,
+                codec: "aac".into(),
+            }),
+        };
+        let mut st = EditorState::default();
+        let media = st.project.add_media(MediaAsset::new("v.mp4", info));
+        let clips = st.project.place_media(media).unwrap();
+        st.selected_clips = vec![clips[0]];
+        assert_eq!(st.selected_audible(), [clips[1]]);
+        st.selected_clips = clips.clone();
+        assert_eq!(st.selected_audible(), [clips[1]]);
+        assert!(st.set_clip_volume(&clips[1..], -100.0));
+        assert_eq!(st.project.clip(clips[1]).unwrap().gain_db, MIN_GAIN_DB);
+        assert!(!st.set_clip_volume(&clips[1..], MIN_GAIN_DB));
+        assert!(!st.set_lane_volume(TrackId::new(), 0.0));
+        st.project.ungroup_clips(&clips);
+        st.selected_clips = vec![clips[0]];
+        assert!(st.selected_audible().is_empty());
     }
 
     #[test]

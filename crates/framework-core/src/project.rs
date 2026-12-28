@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 /// Current on-disk project format version. Bump when the schema changes in a
 /// way that older readers cannot handle and add a migration in [`Project::from_json`].
-pub const PROJECT_FORMAT_VERSION: u32 = 8;
+pub const PROJECT_FORMAT_VERSION: u32 = 9;
 /// Version 3 added clip transforms; projects without them are still written as 2.
 const TRANSFORM_FORMAT_VERSION: u32 = 3;
 /// First format version with clip fades.
@@ -19,6 +19,8 @@ const GENERATOR_FORMAT_VERSION: u32 = 6;
 const PREVIEW_FORMAT_VERSION: u32 = 7;
 /// First format version with clips scaled to different widths and heights.
 const STRETCH_FORMAT_VERSION: u32 = 8;
+/// First format version with volumes of clips and lanes.
+const VOLUME_FORMAT_VERSION: u32 = 9;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProjectError {
@@ -318,6 +320,9 @@ pub struct Clip {
     /// this clip starts. Ignored while the clips do not touch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition_in: Option<crate::transition::Transition>,
+    /// Volume in decibels; see [`crate::volume`] for the limits.
+    #[serde(default, skip_serializing_if = "crate::volume::is_unity")]
+    pub gain_db: f64,
 }
 
 impl Clip {
@@ -335,6 +340,7 @@ impl Clip {
             fade_in: Time::ZERO,
             fade_out: Time::ZERO,
             transition_in: None,
+            gain_db: 0.0,
         }
     }
 
@@ -410,6 +416,9 @@ pub struct Track {
     /// While any lane of a kind is soloed, only soloed lanes of that kind play.
     #[serde(default)]
     pub solo: bool,
+    /// Volume of the whole lane in decibels, on top of that of its clips.
+    #[serde(default, skip_serializing_if = "crate::volume::is_unity")]
+    pub gain_db: f64,
     /// Clips sorted by start time, never overlapping.
     pub clips: Vec<Clip>,
 }
@@ -423,6 +432,7 @@ impl Track {
             muted: false,
             hidden: false,
             solo: false,
+            gain_db: 0.0,
             clips: Vec::new(),
         }
     }
@@ -493,6 +503,14 @@ impl Project {
 
     pub fn track(&self, id: TrackId) -> Option<&Track> {
         self.tracks.iter().find(|t| t.id == id)
+    }
+
+    /// The media whose sound `clip` plays; `None` for pictures and for videos
+    /// whose audio is on its own lane.
+    pub fn sound_of(&self, clip: &Clip) -> Option<&MediaAsset> {
+        let asset = self.media(clip.media?)?;
+        (asset.kind() != MediaKind::Image && asset.info.audio.is_some() && !clip.audio_detached)
+            .then_some(asset)
     }
 
     pub fn add_media(&mut self, asset: MediaAsset) -> MediaId {
@@ -576,7 +594,11 @@ impl Project {
     pub fn to_json(&self) -> Result<String, ProjectError> {
         let clips = || self.tracks.iter().flat_map(|t| &t.clips);
         let mut value = serde_json::to_value(self)?;
-        value["format_version"] = if clips().any(|c| c.transform.aspect != 1.0) {
+        let has_volume =
+            self.tracks.iter().any(|t| t.gain_db != 0.0) || clips().any(|c| c.gain_db != 0.0);
+        value["format_version"] = if has_volume {
+            VOLUME_FORMAT_VERSION
+        } else if clips().any(|c| c.transform.aspect != 1.0) {
             STRETCH_FORMAT_VERSION
         } else if !self.settings.preview.is_default() {
             PREVIEW_FORMAT_VERSION
@@ -798,6 +820,25 @@ mod tests {
         // Old files have no aspect: the picture keeps its proportions.
         let old: Transform = serde_json::from_str(r#"{"scale": 0.5}"#).unwrap();
         assert_eq!(old.aspect, 1.0);
+    }
+
+    #[test]
+    fn volumes_raise_the_format_version_and_round_trip() {
+        let version = |p: &Project| {
+            let v: serde_json::Value = serde_json::from_str(&p.to_json().unwrap()).unwrap();
+            v["format_version"].as_u64().unwrap()
+        };
+        let mut lane = Project::new("lane");
+        assert_eq!(version(&lane), 2);
+        lane.tracks[0].gain_db = -6.0;
+        let mut clip = Project::new("clip");
+        let solid = Clip::generated(Generator::SOLID, Time::ZERO, Time::from_seconds(1.0));
+        clip.add_clip(clip.tracks[0].id, solid).unwrap();
+        clip.tracks[0].clips[0].gain_db = 3.0;
+        for p in [lane, clip] {
+            assert_eq!(version(&p), 9);
+            assert_eq!(Project::from_json(&p.to_json().unwrap()).unwrap(), p);
+        }
     }
 
     #[test]
