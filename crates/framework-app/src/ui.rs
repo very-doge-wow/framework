@@ -847,7 +847,6 @@ impl FrameworkApp {
                 playback::timecode(self.state.playhead, rate),
                 playback::timecode(end, rate)
             ));
-            self.level_meter(ui);
             if self.transport.is_playing() && self.transport.speed != 1.0 {
                 ui.label(
                     egui::RichText::new(format!("{}×", self.transport.speed)).color(theme::ACCENT),
@@ -987,6 +986,7 @@ impl FrameworkApp {
                     {
                         self.export_window = true;
                     }
+                    self.level_meter(ui);
                 });
             });
         });

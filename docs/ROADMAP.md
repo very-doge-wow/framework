@@ -132,7 +132,7 @@ publishes a tagged release.
   - [x] Volume per clip (inspector) and per audio lane (lane header), same in
         playback and export.
   - [x] Waveforms on timeline clips that follow volume and fades, and a level
-        meter of the mix next to the timecode.
+        meter of the mix at the top right.
 - [ ] Effects system: per-clip and per-lane effect stacks (keyframable
       parameters, GPU rendered), one effect inspector next to the preview for
       every effect, and the **Effects** browser tab. — [#19](https://github.com/very-doge-wow/framework/issues/19)
