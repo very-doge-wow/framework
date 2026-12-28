@@ -24,6 +24,8 @@ struct Inner {
     produced: i64,
     consumed: i64,
     buffer: VecDeque<f32>,
+    /// Loudest sample per channel since the last [`AudioEngine::take_peaks`].
+    peaks: [f32; OUTPUT_CHANNELS],
     error: Option<String>,
     quit: bool,
     /// The mixer thread is waiting without any open media files.
@@ -106,6 +108,7 @@ impl AudioEngine {
         let mut g = self.shared.inner.lock().expect("audio lock");
         g.generation += 1;
         g.buffer.clear();
+        g.peaks = Default::default();
         g.produced = 0;
         g.consumed = 0;
         f(&mut g);
@@ -165,6 +168,12 @@ impl AudioEngine {
         self.shared.inner.lock().expect("audio lock").error.take()
     }
 
+    /// The loudest sample of each channel played since the last call. Above 1
+    /// the output is clipped, as it is in an exported file.
+    pub fn take_peaks(&self) -> [f32; OUTPUT_CHANNELS] {
+        std::mem::take(&mut self.shared.inner.lock().expect("audio lock").peaks)
+    }
+
     /// Fills an interleaved device buffer with `channels` channels; silence on underrun.
     pub fn pull(&self, out: &mut [f32], channels: usize) {
         let mut g = self.shared.inner.lock().expect("audio lock");
@@ -177,6 +186,9 @@ impl AudioEngine {
                 g.buffer.pop_front().unwrap_or(0.0),
                 g.buffer.pop_front().unwrap_or(0.0),
             );
+            for (peak, s) in g.peaks.iter_mut().zip([l, r]) {
+                *peak = peak.max(s.abs());
+            }
             match frame {
                 [mono] => *mono = (l + r) * 0.5,
                 [left, right, ..] => (*left, *right) = (l, r),
@@ -305,6 +317,9 @@ mod tests {
         let stereo = pull_until_audible(&engine, 2);
         assert!(stereo.chunks(2).any(|f| f[0] != 0.0 && f[0] == f[1]));
         assert!(engine.position().unwrap() > Time::from_seconds(0.25));
+        let loudest = stereo.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert_eq!(engine.take_peaks(), [loudest; 2]);
+        assert_eq!(engine.take_peaks(), [0.0; 2]);
 
         // Mono and surround devices get a down- or up-mix.
         let mono = pull_until_audible(&engine, 1);

@@ -144,8 +144,11 @@ by preview and export) and adds rotation, crop and keyframes.
   `ExportJob` (background export with progress and cancel). The preview
   worker is restarted whenever the project's `preview_size` changes (edited
   settings, a preset, an opened project).
-- `media_previews` – thumbnails and waveforms of the media pool, made on two
-  background threads when an item first comes into view and kept in memory.
+- `media_previews` – thumbnails and waveforms for the media pool and the
+  timeline, made on two background threads when an item first comes into view
+  and kept in memory. Waveforms hold the peaks of the source; volume and fades
+  are applied when a clip is painted.
+- `meter` – level meter of the samples `AudioEngine` hands to the sound device.
 - Project settings – `EditorState::change_settings` is the one way to change
   `ProjectSettings` (marks the project as changed; not an undo step, like
   the media bin). The export's resolution and frame rate are always the

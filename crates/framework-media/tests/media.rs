@@ -275,6 +275,25 @@ fn clip_and_lane_volume_scale_mixed_audio() {
 }
 
 #[test]
+fn exported_audio_is_as_loud_as_in_playback() {
+    let mut p = layered_project();
+    p.tracks.iter_mut().for_each(|t| t.gain_db = -6.0);
+    let mut buf = vec![0.0f32; 48_000 * 2];
+    AudioMixer::new(48_000).mix(&p, 0, &mut buf).unwrap();
+    let played = buf.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    assert!(played > 0.01, "{played}");
+
+    let out = tmp("loudness.mp4");
+    let stop = AtomicBool::new(false);
+    export(&p, &tiny_profile(), &out, &stop, |_| {}).unwrap();
+    let mut exported = AudioReader::open(&out, 48_000).unwrap();
+    buf.fill(0.0);
+    exported.mix_into(0, &mut buf, |_| 1.0).unwrap();
+    let heard = buf.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    assert!((heard / played - 1.0).abs() < 0.15, "{heard} {played}");
+}
+
+#[test]
 fn export_layered_project() {
     let project = layered_project();
     let out = tmp("layered.mp4");
