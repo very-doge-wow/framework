@@ -343,15 +343,27 @@ impl EditorState {
             .iter()
             .filter_map(|id| project.clip(*id))
         {
-            let linked = project.tracks.iter().flat_map(|t| &t.clips).filter(|c| {
-                // The same media may be in the group more than once.
-                clip.audio_detached
-                    && c.group == clip.group
-                    && c.media == clip.media
-                    && clip.source_time(c.start) == c.source_in
-                    && c.overlaps(clip.start, clip.end())
-            });
-            for c in std::iter::once(clip).chain(linked.filter(|_| clip.group.is_some())) {
+            // The same media may be in the group more than once. The sound that
+            // is in sync belongs to the picture; one that was shifted is only
+            // meant when there is no such clip.
+            let mut linked: Vec<_> = project
+                .tracks
+                .iter()
+                .flat_map(|t| &t.clips)
+                .filter(|c| {
+                    clip.audio_detached
+                        && clip.group.is_some()
+                        && c.group == clip.group
+                        && c.media == clip.media
+                        && c.overlaps(clip.start, clip.end())
+                        && project.sound_of(c).is_some()
+                })
+                .collect();
+            let in_sync = |c: &&Clip| clip.source_time(c.start) == c.source_in;
+            if linked.iter().any(in_sync) {
+                linked.retain(in_sync);
+            }
+            for c in std::iter::once(clip).chain(linked) {
                 if project.sound_of(c).is_some() && !audible.contains(&c.id) {
                     audible.push(c.id);
                 }
@@ -1715,6 +1727,9 @@ mod tests {
         let all = [clips.clone(), again.clone()].concat();
         st.project.group_clips(&all).unwrap();
         st.selected_clips = vec![again[0]];
+        assert_eq!(st.selected_audible(), [again[1]]);
+        let (t, c) = st.project.locate(again[1]).unwrap();
+        st.project.tracks[t].clips[c].start += Time::from_seconds(0.1);
         assert_eq!(st.selected_audible(), [again[1]]);
         st.project.ungroup_clips(&clips);
         st.selected_clips = vec![clips[0]];
