@@ -15,8 +15,8 @@ all='[
 filter='.'
 if [[ "${1:?event name}" == "pull_request" ]]; then
   changed="$(git diff --name-only HEAD^1 HEAD -- \
-    Cargo.lock vcpkg.json vcpkg-triplets rust-toolchain.toml \
-    .github/workflows/build.yml scripts/ci-platforms.sh)"
+    Cargo.lock ':(glob)**/Cargo.toml' vcpkg.json vcpkg-triplets rust-toolchain.toml \
+    .github/workflows/build.yml scripts packaging)"
   if [[ -z "$changed" ]]; then
     filter='map(select(.name | endswith("-arm64")))'
   fi
