@@ -183,7 +183,7 @@ publishes a tagged release.
       definition as the in-window menu bar on Windows/Linux.
 - [ ] Consolidate clips: join through edits, compound clips, render in
       place. — [#35](https://github.com/very-doge-wow/framework/issues/35)
-- [ ] "Set clip duration…" in the clip context menu: trims or extends a clip
+- [x] "Set clip duration…" in the clip context menu: trims or extends a clip
       (and its group) from its current start. — [#43](https://github.com/very-doge-wow/framework/issues/43)
 - [ ] UI redesign: design system (palette, typography, spacing, motion),
       bundled UI font and icon set, custom controls, cleaner layout; mockups

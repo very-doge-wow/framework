@@ -1,7 +1,7 @@
 use framework_core::{
     Clip, ClipId, Clipboard, ExportProfile, Generator, MAX_GAIN_DB, MIN_GAIN_DB, MediaAsset,
     MediaId, PasteTarget, Project, ProjectError, ProjectSettings, SaveMode, Time, TrackId,
-    TrackKind, Transform, Transition, TransitionKind,
+    TrackKind, Transform, Transition, TransitionKind, edit::DurationLimit,
 };
 use std::path::{Path, PathBuf};
 
@@ -730,6 +730,42 @@ impl EditorState {
             Ok(())
         })
         .is_some()
+    }
+
+    /// Gives these clips and those grouped with them the same duration, as far
+    /// as their source media and the next clip allow.
+    pub fn set_clip_durations(&mut self, ids: &[ClipId], duration: Time) -> bool {
+        let min = self.min_clip_length();
+        let Some(sets) = self.edit("Set clip duration", |p| {
+            p.set_clip_durations(ids, duration, min)
+        }) else {
+            return false;
+        };
+        let limited: Vec<_> = sets.iter().filter(|s| s.limit.is_some()).collect();
+        let reasons: Vec<&str> = [
+            (DurationLimit::SourceEnd, "the source media ends there"),
+            (DurationLimit::NextClip, "the next clip starts there"),
+        ]
+        .into_iter()
+        .filter(|(limit, _)| limited.iter().any(|s| s.limit == Some(*limit)))
+        .map(|(_, reason)| reason)
+        .collect();
+        let reasons = reasons.join(" or ");
+        match (&limited[..], sets.len()) {
+            ([], _) => {}
+            ([only], 1) => {
+                let rate = self.project.settings.frame_rate;
+                let length = crate::playback::timecode(only.duration, rate);
+                self.status = format!("Longest possible duration is {length}: {reasons}");
+            }
+            (_, total) => {
+                self.status = format!(
+                    "{} of {total} got their longest possible duration: {reasons}",
+                    limited.len()
+                );
+            }
+        }
+        true
     }
 
     /// Shortest clip a trim can leave: one frame.

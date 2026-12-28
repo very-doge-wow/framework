@@ -25,6 +25,56 @@ const TRACK_HEIGHT: f32 = 48.0;
 const HEADER_WIDTH: f32 = 146.0;
 const RULER_HEIGHT: f32 = 22.0;
 
+/// The "Set clip duration" dialog.
+struct DurationDialog {
+    clips: Vec<ClipId>,
+    /// `None` while the text that is being typed is not a duration.
+    duration: Option<Time>,
+    timecode: String,
+    seconds: String,
+    /// The timecode field gets the keyboard in the next frame.
+    opening: bool,
+}
+
+impl DurationDialog {
+    fn new(clips: Vec<ClipId>, duration: Time, rate: framework_core::Rational) -> Self {
+        Self {
+            clips,
+            duration: Some(duration),
+            timecode: playback::timecode(duration, rate),
+            seconds: seconds_text(duration),
+            opening: true,
+        }
+    }
+
+    fn timecode_typed(&mut self, rate: framework_core::Rational) {
+        self.duration = playback::parse_timecode(&self.timecode, rate).filter(|t| *t > Time::ZERO);
+        if let Some(t) = self.duration {
+            self.seconds = seconds_text(t);
+        }
+    }
+
+    /// Rounds to whole frames, so that both fields show the same duration.
+    fn seconds_typed(&mut self, rate: framework_core::Rational) {
+        self.duration = self
+            .seconds
+            .trim()
+            .replace(',', ".")
+            .parse::<f64>()
+            .ok()
+            .filter(|s| *s > 0.0 && *s <= 3_600_000.0)
+            .map(|s| Time::from_frames(((s * rate.as_f64()).round() as i64).max(1), rate));
+        if let Some(t) = self.duration {
+            self.timecode = playback::timecode(t, rate);
+        }
+    }
+}
+
+fn seconds_text(t: Time) -> String {
+    let text = format!("{:.3}", t.as_seconds());
+    text.trim_end_matches('0').trim_end_matches('.').into()
+}
+
 /// A drag on a canvas handle in the preview.
 #[derive(Debug, Clone, Copy)]
 struct CanvasDrag {
@@ -157,6 +207,7 @@ pub struct FrameworkApp {
     lane_drag: Option<LaneDrag>,
     /// The lane whose name is being edited.
     lane_rename: Option<LaneRename>,
+    duration_dialog: Option<DurationDialog>,
     /// Fixed point of the ongoing wheel or pinch zoom.
     zoom_anchor: Option<ZoomAnchor>,
     marquee: Option<Marquee>,
@@ -257,6 +308,7 @@ impl FrameworkApp {
             lane_scroll: 0.0,
             lane_drag: None,
             lane_rename: None,
+            duration_dialog: None,
             zoom_anchor: None,
             marquee: None,
             scrubbing: false,
@@ -451,6 +503,7 @@ impl FrameworkApp {
         self.preview_panel(ui);
         self.project_settings_dialog(&ctx);
         self.export_dialog(&ctx);
+        self.duration_dialog(&ctx);
         self.unsaved_dialog(&ctx);
         self.handle_shortcuts(&ctx);
         let actions = std::mem::take(&mut self.actions);
@@ -654,7 +707,7 @@ impl FrameworkApp {
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let fps = self.state.project.settings.frame_rate;
         let step = fps.frame_duration();
-        let typing = ctx.egui_wants_keyboard_input();
+        let typing = ctx.egui_wants_keyboard_input() || self.duration_dialog.is_some();
         let (playhead, end) = (self.state.playhead, self.state.project.duration());
         let mut seek = None;
         let mut command: Option<fn(&mut Transport)> = None;
@@ -2682,7 +2735,7 @@ impl FrameworkApp {
                 if body.secondary_clicked() && !self.state.selected_clips.contains(&id) {
                     select = Some((id, false));
                 }
-                body.context_menu(|ui| clip_menu(ui, commands));
+                body.context_menu(|ui| clip_menu(ui, id, commands));
             }
             for (id, r, at) in transitions {
                 let response = ui.interact(
@@ -2992,6 +3045,19 @@ impl FrameworkApp {
                     }
                     Some(_) => {}
                     None => st.status = "Click a lane to rename it".into(),
+                }
+            }
+            TimelineCommand::SetDuration(id) => {
+                let rate = st.project.settings.frame_rate;
+                let ids = st.selected_clips.clone();
+                match id
+                    .or(ids.first().copied())
+                    .and_then(|id| st.project.clip(id))
+                {
+                    Some(clip) if !ids.is_empty() => {
+                        self.duration_dialog = Some(DurationDialog::new(ids, clip.duration, rate));
+                    }
+                    _ => st.status = "Select a clip to set its duration".into(),
                 }
             }
             TimelineCommand::Mute(id) => st.toggle_mute(id),
@@ -3377,6 +3443,81 @@ impl FrameworkApp {
                 [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
                 Stroke::new(2.0, theme::PLAYHEAD),
             );
+        }
+    }
+
+    fn duration_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.duration_dialog.take() else {
+            return;
+        };
+        dialog
+            .clips
+            .retain(|id| self.state.project.clip(*id).is_some());
+        if dialog.clips.is_empty() {
+            return;
+        }
+        let rate = self.state.project.settings.frame_rate;
+        let (mut set, mut cancel) = (false, false);
+        let modal = egui::Modal::new(egui::Id::unique("clip-duration")).show(ctx, |ui| {
+            ui.set_width(260.0);
+            ui.heading("Set clip duration");
+            ui.add_space(6.0);
+            egui::Grid::new("clip-duration-fields")
+                .num_columns(2)
+                .show(ui, |ui| {
+                    ui.label("Timecode");
+                    let field = egui::TextEdit::singleline(&mut dialog.timecode)
+                        .desired_width(120.0)
+                        .show(ui);
+                    if dialog.opening {
+                        dialog.opening = false;
+                        field.response.request_focus();
+                        let mut state = field.state;
+                        let all = egui::text::CCursorRange::two(
+                            egui::text::CCursor::new(0),
+                            egui::text::CCursor::new(dialog.timecode.chars().count()),
+                        );
+                        state.cursor.set_char_range(Some(all));
+                        state.store(ui.ctx(), field.response.id);
+                    }
+                    if field.response.changed() {
+                        dialog.timecode_typed(rate);
+                    }
+                    ui.end_row();
+                    ui.label("Seconds");
+                    let seconds = egui::TextEdit::singleline(&mut dialog.seconds);
+                    if ui.add(seconds.desired_width(120.0)).changed() {
+                        dialog.seconds_typed(rate);
+                    }
+                    ui.end_row();
+                });
+            ui.label(
+                egui::RichText::new("Hours : minutes : seconds : frames")
+                    .small()
+                    .color(theme::TEXT_DIM),
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let button = egui::Button::new("Set").fill(theme::ACCENT);
+                set = ui.add_enabled(dialog.duration.is_some(), button).clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if cancel || modal.should_close() {
+            return;
+        }
+        set |= ctx.input(|i| i.key_pressed(egui::Key::Enter));
+        match dialog.duration {
+            Some(duration) if set => {
+                if self.state.set_clip_durations(&dialog.clips, duration) {
+                    self.touch();
+                }
+            }
+            _ => {
+                // Enter took the focus from the field.
+                dialog.opening |= set;
+                self.duration_dialog = Some(dialog);
+            }
         }
     }
 
@@ -4274,6 +4415,9 @@ pub enum TimelineCommand {
     MoveLane(TrackId, bool),
     /// Edit the name of a lane, or of the one that became active last.
     RenameLane(Option<TrackId>),
+    /// Ask for the duration of the selected clips, starting from that of this
+    /// one or of the first.
+    SetDuration(Option<ClipId>),
     Mute(TrackId),
     Solo(TrackId),
     /// Fade the clips under the playhead in up to it.
@@ -4590,7 +4734,7 @@ fn paint_fades(
     }
 }
 
-fn clip_menu(ui: &mut egui::Ui, commands: &mut Vec<TimelineCommand>) {
+fn clip_menu(ui: &mut egui::Ui, clip: ClipId, commands: &mut Vec<TimelineCommand>) {
     use TimelineCommand as C;
     let items = [
         ("Cut", shortcut_label(true, false, "X"), C::Cut),
@@ -4611,6 +4755,11 @@ fn clip_menu(ui: &mut egui::Ui, commands: &mut Vec<TimelineCommand>) {
             "Trim end to playhead",
             shortcut_label(false, false, "W"),
             C::TrimEnd,
+        ),
+        (
+            "Set clip duration…",
+            String::new(),
+            C::SetDuration(Some(clip)),
         ),
         ("Fade in to playhead", String::new(), C::FadeIn),
         ("Fade out from playhead", String::new(), C::FadeOut),
@@ -4636,7 +4785,7 @@ fn clip_menu(ui: &mut egui::Ui, commands: &mut Vec<TimelineCommand>) {
         ("Select all clips in group", String::new(), C::SelectGroups),
     ];
     for (i, (label, shortcut, command)) in items.into_iter().enumerate() {
-        if i == 4 || i == 7 || i == 10 || i == 13 {
+        if i == 4 || i == 8 || i == 11 || i == 14 {
             ui.separator();
         }
         if menu_item(ui, label, shortcut) {
@@ -7836,6 +7985,89 @@ mod tests {
     }
 
     #[test]
+    fn the_duration_of_clips_is_typed() {
+        let (ctx, mut app) = app_with_project();
+        frame(&mut app, &ctx, vec![]);
+        let open = TimelineCommand::SetDuration(None);
+        app.state.selected_clips.clear();
+        app.timeline_command(open);
+        assert!(app.duration_dialog.is_none());
+        assert_eq!(app.state.status, "Select a clip to set its duration");
+
+        let id = app.state.project.tracks[0].clips[0].id;
+        let length = |app: &FrameworkApp| app.state.project.clip(id).unwrap().duration;
+        let original = length(&app);
+        app.state.selected_clips = vec![id];
+        let press = |k| vec![key(k, Modifiers::NONE)];
+        let undo = app.state.undo_depth();
+        // Enter without typing changes nothing, nor does Escape after typing.
+        for (text, end) in [("", egui::Key::Enter), ("0:10", egui::Key::Escape)] {
+            app.timeline_command(open);
+            frame(&mut app, &ctx, vec![]);
+            frame(&mut app, &ctx, vec![Event::Text(text.into())]);
+            frame(&mut app, &ctx, press(end));
+            assert!(app.duration_dialog.is_none());
+            assert_eq!(length(&app), original);
+        }
+        assert_eq!(app.state.undo_depth(), undo);
+        // The old timecode is selected, so typing replaces it.
+        let rate = app.state.project.settings.frame_rate;
+        app.timeline_command(TimelineCommand::SetDuration(Some(id)));
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![Event::Text("x".into())]);
+        frame(&mut app, &ctx, press(egui::Key::Enter));
+        assert!(app.duration_dialog.is_some());
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![Event::Text("0:10".into())]);
+        assert_eq!(app.state.undo_depth(), undo);
+        frame(&mut app, &ctx, press(egui::Key::Enter));
+        assert!(app.duration_dialog.is_none());
+        assert_eq!(length(&app), Time::from_frames(10, rate));
+        assert_eq!(app.state.undo_depth(), undo + 1);
+        // Too long: the status says why it stopped.
+        app.state
+            .set_clip_durations(&[id], Time::from_seconds(5000.0));
+        assert!(
+            app.state.status.starts_with("Longest possible duration is"),
+            "{}",
+            app.state.status
+        );
+        let clips = app.state.project.tracks.iter().flat_map(|t| &t.clips);
+        let all: Vec<_> = clips.map(|c| c.id).collect();
+        app.state.ungroup_selection();
+        app.state
+            .set_clip_durations(&all, Time::from_seconds(5000.0));
+        assert!(app.state.status.contains("longest possible duration"));
+        // A clip deleted meanwhile closes the dialog.
+        app.timeline_command(open);
+        app.state.project.remove_clips(&[id], false).unwrap();
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.duration_dialog.is_none());
+    }
+
+    #[test]
+    fn duration_fields_follow_each_other() {
+        let rate = framework_core::Rational::new(25, 1);
+        let mut d = DurationDialog::new(vec![], Time::from_seconds(2.5), rate);
+        assert_eq!((&*d.timecode, &*d.seconds), ("00:00:02:12", "2.5"));
+        d.seconds = "10,01".into();
+        d.seconds_typed(rate);
+        assert_eq!(d.duration, Some(Time::from_seconds(10.0)));
+        assert_eq!(d.timecode, "00:00:10:00");
+        d.timecode = "1:05".into();
+        d.timecode_typed(rate);
+        assert_eq!(d.seconds, "1.2");
+        for bad in ["0", "-1", "nan", "inf", ""] {
+            d.seconds = bad.into();
+            d.seconds_typed(rate);
+            assert_eq!(d.duration, None, "{bad}");
+        }
+        d.timecode = "0:00".into();
+        d.timecode_typed(rate);
+        assert_eq!(d.duration, None);
+    }
+
+    #[test]
     fn native_menu_actions_respect_text_fields() {
         use crate::menu::MenuAction;
         let (ctx, mut app) = app_with_project();
@@ -7875,7 +8107,7 @@ mod tests {
         for y in (0..900).step_by(3) {
             let mut commands = Vec::new();
             let mut out = ctx.run_ui(input(click(pos2(40.0, y as f32))), |ui| {
-                clip_menu(ui, &mut commands);
+                clip_menu(ui, ClipId::new(), &mut commands);
                 ui.separator();
                 lane_menu(
                     ui,
@@ -7898,6 +8130,7 @@ mod tests {
                     TimelineCommand::RemoveLane(_) => "RemoveLane".to_string(),
                     TimelineCommand::MoveLane(_, up) => format!("MoveLane {up}"),
                     TimelineCommand::RenameLane(_) => "RenameLane".to_string(),
+                    TimelineCommand::SetDuration(_) => "SetDuration".to_string(),
                     c => format!("{c:?}"),
                 };
                 if !found.contains(&c) {
@@ -7905,7 +8138,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(found.len(), 18 + 6, "{found:?}");
+        assert_eq!(found.len(), 19 + 6, "{found:?}");
         assert_eq!(shortcut_label(true, true, "G").split(' ').count(), 3);
     }
 

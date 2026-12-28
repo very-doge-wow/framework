@@ -94,6 +94,26 @@ pub fn timecode(t: Time, rate: Rational) -> String {
     )
 }
 
+/// Reads a [`timecode`]; leading parts can be left out (`SS:FF`).
+pub fn parse_timecode(text: &str, rate: Rational) -> Option<Time> {
+    const MAX_SECONDS: i64 = 1000 * 3600;
+    let parts: Vec<&str> = text.trim().split(':').collect();
+    if parts.len() > 4 {
+        return None;
+    }
+    let mut numbers = [0i64; 4];
+    for (n, part) in numbers.iter_mut().rev().zip(parts.iter().rev()) {
+        if part.is_empty() || part.len() > 7 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        *n = part.parse().ok()?;
+    }
+    let [h, m, s, f] = numbers;
+    let fps = rate.as_f64().round().max(1.0) as i64;
+    let frames = (h * 3600 + m * 60 + s) * fps + f;
+    (frames <= MAX_SECONDS * fps).then(|| Time::from_frames(frames, rate))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,5 +180,16 @@ mod tests {
         let rate = Rational::new(25, 1);
         assert_eq!(timecode(s(3725.5), rate), "01:02:05:12");
         assert_eq!(timecode(s(1.0), Rational::new(30000, 1001)), "00:00:00:29");
+        for rate in [rate, Rational::new(30000, 1001)] {
+            for frames in [0, 1, 29, 1799, 111_111] {
+                let t = Time::from_frames(frames, rate);
+                assert_eq!(parse_timecode(&timecode(t, rate), rate), Some(t));
+            }
+        }
+        assert_eq!(parse_timecode(" 5:00 ", rate), Some(s(5.0)));
+        assert_eq!(parse_timecode("1:00:00", rate), Some(s(60.0)));
+        for bad in ["", "a", "1:", "-1:00", "1:2:3:4:5", "9999999:00:00:00"] {
+            assert_eq!(parse_timecode(bad, rate), None, "{bad}");
+        }
     }
 }
