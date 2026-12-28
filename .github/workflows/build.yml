@@ -18,29 +18,27 @@ env:
   VCPKG_DISABLE_METRICS: "1"
 
 jobs:
+  platforms:
+    runs-on: ubuntu-24.04-arm
+    outputs:
+      matrix: ${{ steps.platforms.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+      - id: platforms
+        run: |
+          matrix="$(scripts/ci-platforms.sh "$GITHUB_EVENT_NAME")"
+          echo "matrix=$matrix" | tee -a "$GITHUB_OUTPUT"
+
   build:
     name: ${{ matrix.name }}
+    needs: platforms
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: linux-x86_64
-            os: ubuntu-24.04
-            triplet: x64-linux-dynamic-release
-            coverage: true
-          - name: linux-arm64
-            os: ubuntu-24.04-arm
-            triplet: arm64-linux-dynamic-release
-          - name: macos-arm64
-            os: macos-15
-            triplet: arm64-osx-dynamic-release
-          - name: windows-x86_64
-            os: windows-2025
-            triplet: x64-windows-release
-          - name: windows-arm64
-            os: windows-11-arm
-            triplet: arm64-windows-release
+        include: ${{ fromJSON(needs.platforms.outputs.matrix) }}
     defaults:
       run:
         shell: bash
