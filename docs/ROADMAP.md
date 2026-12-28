@@ -70,7 +70,7 @@ publishes a tagged release.
       clipboard. The clipboard holds the clips inside the app; copying between
       projects and through the system clipboard is out of
       scope. — [#83](https://github.com/very-doge-wow/framework/issues/83)
-- [ ] Bug: Space sometimes needs several presses to start playback after an
+- [x] Bug: Space sometimes needs several presses to start playback after an
       edit in the timeline. — [#81](https://github.com/very-doge-wow/framework/issues/81)
 - [ ] Prerender the timeline or a range marked with I and O (Enter renders),
       with progress, shown on the ruler and in the preview when played from
@@ -78,6 +78,16 @@ publishes a tagged release.
       — [#82](https://github.com/very-doge-wow/framework/issues/82)
 - [ ] Timeline polish: ripple trim/insert, marquee selection, dragging media
       from the pool onto lanes, vertical lane scrolling. — [#3](https://github.com/very-doge-wow/framework/issues/3)
+- [x] Lanes are dragged by a handle in their header: the lane follows the
+      pointer, the others make room, a line marks where it lands, the edges
+      scroll, and Escape cancels. — [#40](https://github.com/very-doge-wow/framework/issues/40)
+- [x] Timeline and dialog fixes: lanes are reordered by dragging
+      or with the arrows in their header and renamed (double-click, menu or Cmd/Ctrl+R), a camera or loudspeaker icon marks video and audio
+      lanes, Mute and Solo exclude each other on a lane, Cmd/Ctrl + wheel
+      returns to the time under the pointer after running into the start of
+      the timeline, and the settings and export windows keep their sizes when
+      the preset browser is toggled.
+      — [#90](https://github.com/very-doge-wow/framework/issues/90)
 - [ ] Compositing: per-clip transform (position, scale, rotation, crop,
       opacity), keyframes, transparency for images (alpha). Done: all visible
       lanes are layered with alpha; position, scale, rotation and opacity are
