@@ -5,7 +5,7 @@ use ffmpeg_next::{
     ChannelLayout, Dictionary, Packet, codec, color, encoder, format, frame, software::scaling,
     util::format::sample::Type,
 };
-use framework_core::{ClipId, ExportProfile, MediaKind, Project, Time, crossfade_gains};
+use framework_core::{ClipId, ExportProfile, Project, Time, crossfade_gains, gain_factor};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -249,13 +249,11 @@ impl AudioMixer {
         for track in project.tracks.iter().filter(|t| project.lane_active(t)) {
             let cuts: Vec<_> = track.cuts().collect();
             for clip in &track.clips {
-                let Some(asset) = clip.media.and_then(|id| project.media(id)) else {
+                let Some(asset) = project.sound_of(clip) else {
                     continue;
                 };
-                if asset.kind() == MediaKind::Image
-                    || asset.info.audio.is_none()
-                    || clip.audio_detached
-                {
+                let volume = gain_factor(track.gain_db) * gain_factor(clip.gain_db);
+                if volume == 0.0 {
                     continue;
                 }
                 // Transitions extend a clip into the neighbouring one's time.
@@ -292,7 +290,7 @@ impl AudioMixer {
                     if (t < clip.start && outside(into)) || (t >= clip.end() && outside(out_of)) {
                         return 0.0;
                     }
-                    let mut gain = clip.fade_gain(t.max(clip.start).min(clip.end()));
+                    let mut gain = volume * clip.fade_gain(t.max(clip.start).min(clip.end()));
                     if let Some(cut) = into.filter(|c| c.contains(t)) {
                         gain *= crossfade_gains(cut.progress(t)).1;
                     }

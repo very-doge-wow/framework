@@ -122,6 +122,15 @@ impl AudioEngine {
         });
     }
 
+    /// Goes on playing with an edited project, without the gap of a restart.
+    /// Audio that is already mixed is still heard. Does nothing while stopped.
+    pub fn replace_project(&self, project: &Project) {
+        let mut g = self.shared.inner.lock().expect("audio lock");
+        if g.project.is_some() {
+            g.project = Some(Arc::new(project.clone()));
+        }
+    }
+
     pub fn stop(&self) {
         self.update(|g| g.project = None);
     }
@@ -314,6 +323,31 @@ mod tests {
         engine.stop();
         assert_eq!(engine.position(), None);
         assert_eq!(engine.take_error(), None);
+    }
+
+    #[test]
+    fn a_replaced_project_is_heard_without_a_restart() {
+        let engine = AudioEngine::new(8000);
+        let mut p = project_with_tone();
+        engine.replace_project(&p);
+        assert_eq!(engine.position(), None);
+        engine.play(&p, Time::ZERO);
+        pull_until_audible(&engine, 2);
+        let before = engine.position().unwrap();
+        p.tracks.iter_mut().for_each(|t| t.gain_db = -60.0);
+        engine.replace_project(&p);
+        assert!(engine.position().unwrap() >= before);
+        let mut buf = vec![0.0; 80 * 2];
+        let silent = (0..500).any(|_| {
+            let pulled = engine.position();
+            engine.pull(&mut buf, 2);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            // The tone goes on for a second; it is silenced well before that.
+            pulled < Some(Time::from_seconds(0.9))
+                && engine.position() > pulled
+                && buf.iter().all(|s| *s == 0.0)
+        });
+        assert!(silent);
     }
 
     #[test]
