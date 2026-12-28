@@ -101,8 +101,9 @@ publishes a tagged release.
       that shows whether it is animated, a keyframe lane between preview and
       timeline, and removing keyframes per setting, per clip or everywhere.
       — [#41](https://github.com/very-doge-wow/framework/issues/41)
-- [ ] Media management: import of video/image/audio, thumbnails, waveforms,
-      relinking missing media, optional proxy generation. — [#5](https://github.com/very-doge-wow/framework/issues/5)
+- [ ] Media management: import of video/image/audio, relinking missing media,
+      optional proxy generation. — [#5](https://github.com/very-doge-wow/framework/issues/5)
+  - [x] Thumbnails and waveforms in the media pool.
 - [x] Transitions: cross dissolve, dip to colour, wipes, slide/push, zoom,
       audio crossfade; draggable duration, editable in the inspector. Moving
       transition parameters into the shared effect inspector is part of the

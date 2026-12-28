@@ -17,6 +17,8 @@ pub enum MediaError {
     NoAudio(PathBuf),
     #[error("{0}: not the kind of media the project expects")]
     UnexpectedKind(PathBuf),
+    #[error("{0}: the length of the audio is unknown")]
+    UnknownLength(PathBuf),
     #[error("encoder '{0}' is not available in this FFmpeg build")]
     MissingEncoder(&'static str),
     #[error("the timeline is empty")]

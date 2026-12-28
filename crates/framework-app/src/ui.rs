@@ -2,6 +2,7 @@ use crate::audio_out::{AudioEngine, AudioOutput};
 use crate::playback::{self, Transport};
 mod generators;
 
+use crate::media_previews::{MediaPreview, MediaPreviews};
 use crate::presets::BrowserAction;
 use crate::state::{EditorState, MAX_ZOOM, MIN_ZOOM};
 use crate::theme;
@@ -89,6 +90,9 @@ pub enum UiAction {
 pub struct FrameworkApp {
     pub state: EditorState,
     preview: Option<PreviewWorker>,
+    media_previews: MediaPreviews,
+    /// Rows of the media pool drawn in the last frame.
+    media_rows: Vec<(framework_core::MediaId, Rect)>,
     preview_texture: Option<TextureHandle>,
     preview_requested: Option<(Time, u64)>,
     project_revision: u64,
@@ -206,6 +210,8 @@ impl FrameworkApp {
         let mut app = Self {
             state: EditorState::default(),
             preview: None,
+            media_previews: MediaPreviews::new(ctx),
+            media_rows: Vec::new(),
             preview_texture: None,
             preview_requested: None,
             project_revision: 0,
@@ -392,6 +398,9 @@ impl FrameworkApp {
     /// Opens a project file (e.g. passed on the command line).
     pub fn open_project(&mut self, path: &std::path::Path) -> bool {
         let ok = self.state.open(path);
+        if ok {
+            self.media_previews.clear();
+        }
         self.touch();
         ok
     }
@@ -509,12 +518,15 @@ impl FrameworkApp {
             UiAction::New => {
                 self.seek(Time::ZERO);
                 self.state.replace(EditorState::default());
+                self.media_previews.clear();
                 self.touch();
             }
             UiAction::Open => {
                 if let Some(path) = self.pick_file(&[PROJECT_EXTENSION, "json"]) {
                     self.seek(Time::ZERO);
-                    self.state.open(&path);
+                    if self.state.open(&path) {
+                        self.media_previews.clear();
+                    }
                     self.touch();
                 }
             }
@@ -609,6 +621,7 @@ impl FrameworkApp {
         if let Some(worker) = &self.preview {
             worker.release_media();
         }
+        self.media_previews.release_media();
         if let Some(audio) = &self.audio {
             audio.release();
         }
@@ -1141,21 +1154,20 @@ impl FrameworkApp {
             self.actions.push(UiAction::Import);
         }
         let mut add = false;
+        self.media_previews.poll();
+        self.media_rows.clear();
         egui::ScrollArea::vertical()
             .max_height(ui.available_height() - 40.0)
             .show(ui, |ui| {
                 for asset in &self.state.project.media {
                     let selected = self.state.selected_media == Some(asset.id);
-                    let detail = match (&asset.info.video, asset.info.duration) {
-                        (Some(v), Some(d)) => format!("{}×{} · {}", v.width, v.height, d),
-                        (Some(v), None) => format!("{}×{} · image", v.width, v.height),
-                        (None, Some(d)) => format!("audio · {d}"),
-                        (None, None) => String::new(),
-                    };
-                    let response = ui.selectable_label(
-                        selected,
-                        format!("{}\n{}", asset.display_name(), detail),
-                    );
+                    let size = Vec2::new(ui.available_width(), MEDIA_THUMB.y + 8.0);
+                    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+                    self.media_rows.push((asset.id, rect));
+                    response.widget_info(|| {
+                        let kind = egui::Role::Button;
+                        egui::WidgetInfo::selected(kind, true, selected, asset.display_name())
+                    });
                     if response.clicked() {
                         self.state.selected_media = Some(asset.id);
                     }
@@ -1163,6 +1175,17 @@ impl FrameworkApp {
                         self.state.selected_media = Some(asset.id);
                         add = true;
                     }
+                    // Files are only read once their row comes into view.
+                    if !ui.is_rect_visible(rect) {
+                        continue;
+                    }
+                    let preview = self.media_previews.get(asset);
+                    paint_media_row(ui, rect, asset, preview, selected, response.hovered());
+                    let mut tip = asset.path.display().to_string();
+                    if let MediaPreview::Failed(e) = preview {
+                        tip = format!("{tip}\nNo preview: {e}");
+                    }
+                    response.on_hover_text(tip);
                 }
             });
         ui.separator();
@@ -3719,6 +3742,82 @@ const EDGE_PX: f32 = 6.0;
 const FADE_HANDLE_PX: f32 = 10.0;
 /// Distance within which dragged clips snap to edges and the playhead.
 const SNAP_PX: f32 = 8.0;
+/// Size of the previews in the media pool.
+const MEDIA_THUMB: Vec2 = Vec2::new(80.0, 45.0);
+
+/// One item of the media pool: its preview, name and technical details.
+fn paint_media_row(
+    ui: &egui::Ui,
+    rect: Rect,
+    asset: &framework_core::MediaAsset,
+    preview: &MediaPreview,
+    selected: bool,
+    hovered: bool,
+) {
+    let painter = ui.painter_at(rect);
+    let (text, dim) = if selected {
+        painter.rect_filled(rect, 6.0, theme::ACCENT);
+        (Color32::WHITE, Color32::from_white_alpha(200))
+    } else {
+        if hovered {
+            painter.rect_filled(rect, 6.0, theme::ACTIVE_LANE);
+        }
+        (ui.visuals().widgets.inactive.text_color(), theme::TEXT_DIM)
+    };
+    let thumb = Rect::from_min_size(rect.min + Vec2::splat(4.0), MEDIA_THUMB);
+    painter.rect_filled(thumb, 3.0, theme::BG);
+    match preview {
+        MediaPreview::Loading => {}
+        MediaPreview::Picture(texture) => {
+            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+            painter.image(texture.id(), thumb, uv, Color32::WHITE);
+        }
+        MediaPreview::Waveform(peaks) => paint_waveform(&painter, thumb, peaks),
+        MediaPreview::Failed(_) => {
+            painter.text(
+                thumb.center(),
+                Align2::CENTER_CENTER,
+                "No preview",
+                FontId::proportional(11.0),
+                theme::TEXT_DIM,
+            );
+        }
+    }
+    let detail = match (&asset.info.video, asset.info.duration) {
+        (Some(v), Some(d)) => format!("{}×{} · {d}", v.width, v.height),
+        (Some(v), None) => format!("{}×{} · image", v.width, v.height),
+        (None, Some(d)) => format!("audio · {d}"),
+        (None, None) => String::new(),
+    };
+    let left = thumb.right() + 8.0;
+    for (line, size, color, y) in [
+        (asset.display_name(), 13.0, text, thumb.top() + 5.0),
+        (detail, 11.0, dim, thumb.top() + 25.0),
+    ] {
+        let mut job =
+            egui::text::LayoutJob::simple_singleline(line, FontId::proportional(size), color);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(rect.right() - 6.0 - left);
+        painter.galley(Pos2::new(left, y), painter.layout_job(job), color);
+    }
+}
+
+/// Draws peaks (0 to 1) as bars around the middle of `r`.
+fn paint_waveform(painter: &egui::Painter, r: Rect, peaks: &[f32]) {
+    const STEP: f32 = 2.0;
+    let bars = (r.width() / STEP) as usize;
+    for i in 0..bars {
+        let part = &peaks[i * peaks.len() / bars..(i + 1) * peaks.len() / bars];
+        let peak = part.iter().copied().fold(0.0, f32::max);
+        let half = (peak * (r.height() / 2.0 - 3.0)).max(0.5);
+        let x = r.left() + (i as f32 + 0.5) * STEP;
+        painter.vline(
+            x,
+            r.center().y - half..=r.center().y + half,
+            Stroke::new(1.2, theme::AUDIO_CLIP),
+        );
+    }
+}
+
 /// Opacity of the lane that follows the pointer while it is dragged.
 const LANE_GHOST_OPACITY: f32 = 0.8;
 
@@ -5831,6 +5930,44 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(app.state.status.starts_with("Preview error"));
+    }
+
+    #[test]
+    fn media_pool_shows_previews() {
+        let (ctx, mut app) = app_with_project();
+        let mut gone = app.state.project.media[1].clone();
+        gone.id = framework_core::MediaId::new();
+        gone.path = "gone.png".into();
+        app.state.project.add_media(gone);
+        let media = app.state.project.media.clone();
+        for _ in 0..2000 {
+            frame(&mut app, &ctx, vec![]);
+            let loading = |a| matches!(app.media_previews.get(a), MediaPreview::Loading);
+            if !media.iter().any(loading) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let previews = &mut app.media_previews;
+        assert!(matches!(previews.get(&media[0]), MediaPreview::Picture(_)));
+        assert!(matches!(previews.get(&media[1]), MediaPreview::Picture(_)));
+        assert!(matches!(previews.get(&media[2]), MediaPreview::Waveform(_)));
+        assert!(matches!(previews.get(&media[3]), MediaPreview::Failed(_)));
+        frame(&mut app, &ctx, vec![]);
+
+        // Rows are selected with a click and added with a double-click.
+        assert_eq!(app.media_rows.len(), 4);
+        let (id, row) = app.media_rows[2];
+        frame(&mut app, &ctx, click(row.center()));
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.state.selected_media, Some(id));
+        let clips = |app: &FrameworkApp| -> usize {
+            app.state.project.tracks.iter().map(|t| t.clips.len()).sum()
+        };
+        let before = clips(&app);
+        frame(&mut app, &ctx, click(row.center()));
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(clips(&app), before + 1);
     }
 
     #[test]

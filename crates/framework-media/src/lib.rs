@@ -10,6 +10,7 @@ mod export;
 mod preview;
 mod probe;
 pub mod synthetic;
+mod thumbnail;
 mod video;
 
 pub use audio::AudioReader;
@@ -19,6 +20,7 @@ pub use error::MediaError;
 pub use export::{AudioMixer, ExportProgress, export};
 pub use preview::{PreviewRenderer, RgbaImage};
 pub use probe::{check_collectable, probe};
+pub use thumbnail::{thumbnail, waveform};
 pub use video::{VideoReader, fitted_size};
 
 use std::sync::Once;

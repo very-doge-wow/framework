@@ -118,6 +118,8 @@ framework-app    egui/eframe desktop editor (wgpu renderer)
   MP4 (`+faststart`). Cancellable, reports progress.
 - `PreviewRenderer` – renders single RGBA frames for the editor preview,
   keeping decoders open for cheap scrubbing.
+- `thumbnail`, `waveform` – a small picture of a video or image, and the peaks
+  of an audio source.
 - `synthetic` – generates test videos/images/WAVs (used by tests and
   `framework-cli self-test`).
 
@@ -139,6 +141,8 @@ by preview and export) and adds rotation, crop and keyframes.
   `ExportJob` (background export with progress and cancel). The preview
   worker is restarted whenever the project's `preview_size` changes (edited
   settings, a preset, an opened project).
+- `media_previews` – thumbnails and waveforms of the media pool, made on two
+  background threads when an item first comes into view and kept in memory.
 - Project settings – `EditorState::change_settings` is the one way to change
   `ProjectSettings` (marks the project as changed; not an undo step, like
   the media bin). The export's resolution and frame rate are always the
