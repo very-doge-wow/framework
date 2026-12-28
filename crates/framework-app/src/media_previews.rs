@@ -1,4 +1,4 @@
-//! Thumbnails and waveforms of the media pool, made in the background.
+//! Thumbnails and waveforms of media items, made in the background.
 
 use framework_core::{MediaAsset, MediaId, MediaKind};
 use framework_media::{MediaError, RgbaImage};
@@ -10,10 +10,10 @@ use std::thread::JoinHandle;
 
 /// Pixel size of the thumbnails, twice the size they are shown at.
 const THUMBNAIL_SIZE: (u32, u32) = (160, 90);
-/// Number of peaks in a waveform.
-const WAVEFORM_BINS: usize = 320;
+/// Peaks per second of a waveform, enough for the timeline zoomed in.
+const WAVEFORM_RATE: f64 = 100.0;
 
-/// What the media pool shows for an item.
+/// The picture or waveform of a media item.
 pub enum MediaPreview {
     Loading,
     Picture(egui::TextureHandle),
@@ -34,6 +34,8 @@ enum Made {
 
 type Outcome = (MediaId, Result<Made, MediaError>);
 
+type Make = fn(&MediaAsset, &AtomicBool) -> Result<Made, MediaError>;
+
 struct Worker {
     requests: Option<Sender<Request>>,
     results: Receiver<Outcome>,
@@ -42,7 +44,7 @@ struct Worker {
 }
 
 impl Worker {
-    fn spawn(wake: impl Fn() + Send + 'static) -> Self {
+    fn spawn(make: Make, wake: impl Fn() + Send + 'static) -> Self {
         let (req_tx, req_rx) = mpsc::channel();
         let (res_tx, results) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -103,50 +105,73 @@ impl Drop for Worker {
     }
 }
 
-fn make(asset: &MediaAsset, cancel: &AtomicBool) -> Result<Made, MediaError> {
-    // FFmpeg also opens URLs. A project from someone else must not make the
-    // app contact a server just because an item is listed.
+/// FFmpeg also opens URLs. A project from someone else must not make the app
+/// contact a server just because an item is shown.
+fn check_file(asset: &MediaAsset) -> Result<(), MediaError> {
     if asset.location.is_none() {
         std::fs::metadata(&asset.path)?;
     }
-    if asset.kind() == MediaKind::Audio {
-        framework_media::waveform(asset, WAVEFORM_BINS, cancel).map(Made::Waveform)
-    } else {
-        let (w, h) = THUMBNAIL_SIZE;
-        framework_media::thumbnail(asset, w, h).map(Made::Picture)
+    Ok(())
+}
+
+fn make_picture(asset: &MediaAsset, _cancel: &AtomicBool) -> Result<Made, MediaError> {
+    check_file(asset)?;
+    let (w, h) = THUMBNAIL_SIZE;
+    framework_media::thumbnail(asset, w, h).map(Made::Picture)
+}
+
+fn make_waveform(asset: &MediaAsset, cancel: &AtomicBool) -> Result<Made, MediaError> {
+    check_file(asset)?;
+    let secs = asset.info.duration.map_or(0.0, |d| d.as_seconds());
+    let bins = (secs * WAVEFORM_RATE).ceil().max(1.0) as usize;
+    framework_media::waveform(asset, bins, cancel).map(Made::Waveform)
+}
+
+struct Previews {
+    made: HashMap<MediaId, MediaPreview>,
+    worker: Worker,
+}
+
+impl Previews {
+    fn get(&mut self, asset: &MediaAsset) -> &MediaPreview {
+        self.made.entry(asset.id).or_insert_with(|| {
+            self.worker.send(Request::Make(Box::new(asset.clone())));
+            MediaPreview::Loading
+        })
     }
 }
 
 /// Previews by media item. An item is only read once it is asked for, that
-/// is, when its row comes into view.
+/// is, when its row or a clip of it comes into view.
 pub struct MediaPreviews {
     ctx: egui::Context,
-    previews: HashMap<MediaId, MediaPreview>,
-    pictures: Worker,
+    pictures: Previews,
     /// Separate, so that long recordings do not hold up the thumbnails.
-    waveforms: Worker,
+    waveforms: Previews,
 }
 
 impl MediaPreviews {
     pub fn new(ctx: &egui::Context) -> Self {
-        let worker = || {
+        let previews = |make| {
             let wake = ctx.clone();
-            Worker::spawn(move || wake.request_repaint())
+            Previews {
+                made: HashMap::new(),
+                worker: Worker::spawn(make, move || wake.request_repaint()),
+            }
         };
         Self {
             ctx: ctx.clone(),
-            previews: HashMap::new(),
-            pictures: worker(),
-            waveforms: worker(),
+            pictures: previews(make_picture),
+            waveforms: previews(make_waveform),
         }
     }
 
     /// Takes over the previews that were finished since the last call.
     pub fn poll(&mut self) {
-        for worker in [&self.pictures, &self.waveforms] {
-            for (id, made) in worker.results.try_iter() {
+        for previews in [&mut self.pictures, &mut self.waveforms] {
+            for (id, made) in previews.worker.results.try_iter() {
                 // Items of a project that was closed meanwhile are gone.
-                let Some(entry) = self.previews.get_mut(&id) else {
+                let Some(entry) = previews.made.get_mut(&id) else {
                     continue;
                 };
                 *entry = match made {
@@ -165,30 +190,44 @@ impl MediaPreviews {
 
     /// The preview of `asset`, which is requested the first time.
     pub fn get(&mut self, asset: &MediaAsset) -> &MediaPreview {
-        self.previews.entry(asset.id).or_insert_with(|| {
-            let worker = match asset.kind() {
-                MediaKind::Audio => &self.waveforms,
-                MediaKind::Video | MediaKind::Image => &self.pictures,
-            };
-            worker.send(Request::Make(Box::new(asset.clone())));
-            MediaPreview::Loading
-        })
+        match asset.kind() {
+            MediaKind::Audio => self.waveforms.get(asset),
+            MediaKind::Video | MediaKind::Image => self.pictures.get(asset),
+        }
+    }
+
+    /// Requests the waveform of `asset`, also of the sound of a video.
+    pub fn request_waveform(&mut self, asset: &MediaAsset) {
+        self.waveforms.get(asset);
+    }
+
+    /// The waveform of a media item once it is made: peaks (0 to 1) of equally
+    /// long parts of the whole item.
+    pub fn waveform(&self, id: MediaId) -> Option<&[f32]> {
+        match self.waveforms.made.get(&id)? {
+            MediaPreview::Waveform(peaks) => Some(peaks),
+            _ => None,
+        }
     }
 
     /// Closes all media files, so the project file can be replaced. Previews
     /// that were not finished are requested again when they are next shown.
     pub fn release_media(&mut self) {
-        self.pictures.release();
-        self.waveforms.release();
+        self.pictures.worker.release();
+        self.waveforms.worker.release();
         self.poll();
-        self.previews
-            .retain(|_, p| !matches!(p, MediaPreview::Loading));
+        for previews in [&mut self.pictures, &mut self.waveforms] {
+            previews
+                .made
+                .retain(|_, p| !matches!(p, MediaPreview::Loading));
+        }
     }
 
     /// Forgets all previews, for a different project.
     pub fn clear(&mut self) {
         self.release_media();
-        self.previews.clear();
+        self.pictures.made.clear();
+        self.waveforms.made.clear();
     }
 }
 
@@ -238,9 +277,11 @@ mod tests {
         let MediaPreview::Waveform(peaks) = previews.get(&audio) else {
             panic!("no waveform");
         };
-        assert_eq!(peaks.len(), WAVEFORM_BINS);
+        assert_eq!(peaks.len(), 50);
         assert!(peaks.iter().any(|p| *p > 0.2));
         assert!(matches!(previews.get(&gone), MediaPreview::Failed(_)));
+        assert!(previews.waveform(audio.id).is_some());
+        assert!(previews.waveform(image.id).is_none());
     }
 
     #[test]
@@ -249,8 +290,10 @@ mod tests {
         server.set_nonblocking(true).unwrap();
         let (mut image, _) = assets();
         image.path = format!("http://{}/a.png", server.local_addr().unwrap()).into();
-        let result = make(&image, &AtomicBool::new(false));
-        assert!(matches!(result, Err(MediaError::Io(_))));
+        for make in [make_picture, make_waveform] {
+            let result = make(&image, &AtomicBool::new(false));
+            assert!(matches!(result, Err(MediaError::Io(_))));
+        }
         assert!(server.accept().is_err(), "the server was contacted");
     }
 
@@ -262,10 +305,11 @@ mod tests {
         previews.get(&audio);
         previews.release_media();
         let loading = |p: &MediaPreview| matches!(p, MediaPreview::Loading);
-        assert!(!previews.previews.values().any(loading));
+        assert!(!previews.pictures.made.values().any(loading));
+        assert!(!previews.waveforms.made.values().any(loading));
         wait(&mut previews, &image);
         wait(&mut previews, &audio);
         previews.clear();
-        assert!(previews.previews.is_empty());
+        assert!(previews.pictures.made.is_empty() && previews.waveforms.made.is_empty());
     }
 }

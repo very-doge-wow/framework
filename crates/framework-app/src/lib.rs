@@ -4,6 +4,7 @@ pub mod audio_out;
 pub mod canvas;
 pub mod media_previews;
 pub mod menu;
+pub mod meter;
 pub mod playback;
 pub mod presets;
 pub mod state;

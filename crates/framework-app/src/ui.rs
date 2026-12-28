@@ -3,6 +3,7 @@ use crate::playback::{self, Transport};
 mod generators;
 
 use crate::media_previews::{MediaPreview, MediaPreviews};
+use crate::meter::Meter;
 use crate::presets::BrowserAction;
 use crate::state::{EditorState, MAX_ZOOM, MIN_ZOOM};
 use crate::theme;
@@ -13,7 +14,7 @@ use egui::{
 use framework_core::{
     ASPECT_RATIOS, ClipId, Generator, GeneratorType, MAX_GAIN_DB, MIN_GAIN_DB, MediaKind,
     PROJECT_EXTENSION, PreviewScale, PreviewSettings, SHORT_SIDES, SaveMode, Time, TrackId,
-    TrackKind, Transition,
+    TrackKind, Transition, gain_factor,
     settings::{MAX_DIMENSION, MIN_DIMENSION},
 };
 use std::path::PathBuf;
@@ -92,6 +93,7 @@ pub struct FrameworkApp {
     pub state: EditorState,
     preview: Option<PreviewWorker>,
     media_previews: MediaPreviews,
+    meter: Meter,
     /// Rows of the media pool drawn in the last frame.
     media_rows: Vec<(framework_core::MediaId, Rect)>,
     preview_texture: Option<TextureHandle>,
@@ -218,6 +220,7 @@ impl FrameworkApp {
             state: EditorState::default(),
             preview: None,
             media_previews: MediaPreviews::new(ctx),
+            meter: Meter::default(),
             media_rows: Vec::new(),
             preview_texture: None,
             preview_requested: None,
@@ -791,6 +794,15 @@ impl FrameworkApp {
         }
     }
 
+    fn level_meter(&mut self, ui: &mut egui::Ui) {
+        let peaks = self.audio.as_ref().map_or([0.0; 2], |a| a.take_peaks());
+        self.meter.update(peaks, ui.input(|i| i.stable_dt));
+        if self.meter.level().is_some() {
+            ui.ctx().request_repaint();
+        }
+        self.meter.show(ui);
+    }
+
     fn transport_bar(&mut self, ui: &mut egui::Ui) {
         let rate = self.state.project.settings.frame_rate;
         let end = self.state.project.duration();
@@ -835,6 +847,7 @@ impl FrameworkApp {
                 playback::timecode(self.state.playhead, rate),
                 playback::timecode(end, rate)
             ));
+            self.level_meter(ui);
             if self.transport.is_playing() && self.transport.speed != 1.0 {
                 ui.label(
                     egui::RichText::new(format!("{}×", self.transport.speed)).color(theme::ACCENT),
@@ -1966,6 +1979,7 @@ impl FrameworkApp {
                 for command in commands {
                     self.timeline_command(command);
                 }
+                self.request_waveforms(rect);
                 self.paint_timeline(ui, rect);
                 self.lane_volumes(ui, rect);
                 self.lane_name_field(ui, rect);
@@ -2242,6 +2256,21 @@ impl FrameworkApp {
                 Pos2::new(x1.min(rect.right()), bottom),
             )
         })
+    }
+
+    /// Has the waveforms of the clips in view made.
+    fn request_waveforms(&mut self, rect: Rect) {
+        let project = &self.state.project;
+        for &(id, lane) in &self.lane_rects {
+            let clips = project.track(id).map_or(&[][..], |t| &t.clips);
+            for clip in clips {
+                if self.clip_rect(rect, lane, clip).is_some()
+                    && let Some(asset) = project.sound_of(clip)
+                {
+                    self.media_previews.request_waveform(asset);
+                }
+            }
+        }
     }
 
     /// Mute and solo buttons in a lane header.
@@ -3125,6 +3154,21 @@ impl FrameworkApp {
             if let Some(generator) = &clip.generator {
                 generators::paint_clip_band(painter, r, generator, active);
             }
+            if let Some(asset) = project.sound_of(clip)
+                && let Some(peaks) = self.media_previews.waveform(asset.id)
+            {
+                let secs = asset.info.duration.unwrap_or(Time::ZERO).as_seconds();
+                let volume = gain_factor(track.gain_db) * gain_factor(clip.gain_db);
+                let start = self.clip_span(rect, clip).0;
+                let color = Color32::from_black_alpha(if active { 130 } else { 60 });
+                paint_waveform(painter, r, start, color, |from, to| {
+                    let at = |x: f32| f64::from(x / self.state.zoom);
+                    let source = clip.source_in.as_seconds();
+                    let peak = peak_between(peaks, secs, source + at(from), source + at(to));
+                    let middle = clip.start + Time::from_seconds(at((from + to) / 2.0));
+                    (f64::from(peak) * volume * clip.fade_gain(middle)) as f32
+                });
+            }
             let selected = self.state.selected_clips.contains(&clip.id);
             let span = self.clip_span(rect, clip);
             paint_fades(painter, r, span, clip, self.state.zoom, selected);
@@ -3910,7 +3954,16 @@ fn paint_media_row(
             let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
             painter.image(texture.id(), thumb, uv, Color32::WHITE);
         }
-        MediaPreview::Waveform(peaks) => paint_waveform(&painter, thumb, peaks),
+        MediaPreview::Waveform(peaks) => {
+            let width = f64::from(thumb.width());
+            paint_waveform(
+                &painter,
+                thumb,
+                thumb.left(),
+                theme::AUDIO_CLIP,
+                |from, to| peak_between(peaks, width, from.into(), to.into()),
+            );
+        }
         MediaPreview::Failed(_) => {
             painter.text(
                 thumb.center(),
@@ -3939,19 +3992,36 @@ fn paint_media_row(
     }
 }
 
-/// Draws peaks (0 to 1) as bars around the middle of `r`.
-fn paint_waveform(painter: &egui::Painter, r: Rect, peaks: &[f32]) {
+/// The loudest of `peaks`, which cover `length`, in a part of that length.
+fn peak_between(peaks: &[f32], length: f64, from: f64, to: f64) -> f32 {
+    let index = |at: f64| at.max(0.0) / length * peaks.len() as f64;
+    let first = index(from) as usize;
+    let end = (index(to).ceil() as usize).clamp(first + 1, peaks.len().max(first + 1));
+    let part = peaks.get(first..end).unwrap_or_default();
+    part.iter().copied().fold(0.0, f32::max)
+}
+
+/// Draws bars around the middle of `r`. `peak` tells their height, 0 to 1, for
+/// the part between two distances from `start`. The bars keep their place
+/// relative to `start` when `r` shows only part of a clip.
+fn paint_waveform(
+    painter: &egui::Painter,
+    r: Rect,
+    start: f32,
+    color: Color32,
+    peak: impl Fn(f32, f32) -> f32,
+) {
     const STEP: f32 = 2.0;
-    let bars = (r.width() / STEP) as usize;
-    for i in 0..bars {
-        let part = &peaks[i * peaks.len() / bars..(i + 1) * peaks.len() / bars];
-        let peak = part.iter().copied().fold(0.0, f32::max);
+    let first = ((r.left() - start) / STEP).ceil() as usize;
+    let end = ((r.right() - start) / STEP).floor() as usize;
+    for i in first..end {
+        let from = i as f32 * STEP;
+        let peak = peak(from, from + STEP).min(1.0);
         let half = (peak * (r.height() / 2.0 - 3.0)).max(0.5);
-        let x = r.left() + (i as f32 + 0.5) * STEP;
         painter.vline(
-            x,
+            start + from + STEP / 2.0,
             r.center().y - half..=r.center().y + half,
-            Stroke::new(1.2, theme::AUDIO_CLIP),
+            Stroke::new(1.2, color),
         );
     }
 }
@@ -6111,6 +6181,97 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(app.state.status.starts_with("Preview error"));
+    }
+
+    #[test]
+    fn peaks_of_a_part() {
+        let peaks = [0.1, 0.9, 0.2, 0.3];
+        assert_eq!(peak_between(&peaks, 2.0, 0.0, 0.5), 0.1);
+        assert_eq!(peak_between(&peaks, 2.0, 0.0, 2.0), 0.9);
+        assert_eq!(peak_between(&peaks, 2.0, 1.1, 1.2), 0.2);
+        assert_eq!(peak_between(&peaks, 2.0, 1.6, 9.0), 0.3);
+        assert_eq!(peak_between(&peaks, 2.0, 3.0, 4.0), 0.0);
+        assert_eq!(peak_between(&[], 2.0, 0.0, 1.0), 0.0);
+    }
+
+    /// Heights of the waveform bars drawn for a clip on the timeline.
+    fn waveform_bars(app: &mut FrameworkApp, ctx: &egui::Context, clip: ClipId) -> Vec<f32> {
+        let mut out = ctx.run_ui(input(vec![]), |ui| app.ui(ui));
+        out.textures_delta.clear();
+        let shapes = out.shapes;
+        let (track, index) = app.state.project.locate(clip).unwrap();
+        let track = &app.state.project.tracks[track];
+        let lane = app.lane_rects.iter().find(|(id, _)| *id == track.id);
+        let r = app
+            .clip_rect(app.timeline_rect, lane.unwrap().1, &track.clips[index])
+            .unwrap();
+        let bars = shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::LineSegment { points, stroke }
+                if stroke.width == 1.2 && r.contains(points[0]) && r.contains(points[1]) =>
+            {
+                Some(points[1].y - points[0].y)
+            }
+            _ => None,
+        });
+        bars.collect()
+    }
+
+    #[test]
+    fn timeline_waveforms_follow_the_volume() {
+        let (ctx, mut app) = app_with_project();
+        let wav = app.state.project.media[2].path.with_file_name("loud.wav");
+        framework_media::synthetic::write_test_wav(&wav, 8000, 1, 1.0, 16_000).unwrap();
+        let info = framework_media::probe(&wav).unwrap();
+        let id = app.state.project.add_media(MediaAsset::new(wav, info));
+        let lane = app.state.project.add_track(TrackKind::Audio);
+        let clip = app.state.project.append_media(lane, id).unwrap();
+        for _ in 0..2000 {
+            frame(&mut app, &ctx, vec![]);
+            if app.media_previews.waveform(id).is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let full = waveform_bars(&mut app, &ctx, clip);
+        assert!(full.len() > 10, "{}", full.len());
+        let middle = |bars: &[f32]| bars[bars.len() / 2];
+        assert!(middle(&full) > 5.0, "{full:?}");
+
+        app.state.set_lane_volume(lane, -6.0);
+        let lane_down = waveform_bars(&mut app, &ctx, clip);
+        assert!((middle(&lane_down) / middle(&full) - 0.501).abs() < 0.01);
+        app.state.set_clip_volume(&[clip], MIN_GAIN_DB);
+        let silent = waveform_bars(&mut app, &ctx, clip);
+        assert!(silent.iter().all(|h| *h <= 1.01), "{silent:?}");
+
+        app.state.set_clip_volume(&[clip], 0.0);
+        let (t, c) = app.state.project.locate(clip).unwrap();
+        app.state.project.tracks[t].clips[c].fade_in = Time::from_seconds(1.0);
+        let faded = waveform_bars(&mut app, &ctx, clip);
+        assert!(faded[1] < 0.2 * faded[faded.len() - 1], "{faded:?}");
+    }
+
+    #[test]
+    fn the_meter_shows_what_is_played() {
+        let (ctx, mut app) = app_with_project();
+        let engine = Arc::new(AudioEngine::new(8000));
+        app.audio = Some(engine.clone());
+        app.transport_action(Transport::toggle);
+        let mut buf = vec![0.0; 80 * 2];
+        for _ in 0..500 {
+            engine.pull(&mut buf, 2);
+            frame(&mut app, &ctx, vec![]);
+            if app.meter.level().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(app.meter.level().is_some());
+        app.transport_action(Transport::toggle);
+        for _ in 0..500 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(app.meter.level(), None);
     }
 
     #[test]

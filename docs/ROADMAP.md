@@ -126,11 +126,13 @@ publishes a tagged release.
   - [x] Clip fade in and fade out: draggable handles on each clip, "Fade
         in/out to playhead" and "Remove fades"; fades video opacity and audio
         volume in preview and export.
-- [ ] Audio editing: clip gain, fades, per-lane volume (waveforms reflect the
+- [x] Audio editing: clip gain, fades, per-lane volume (waveforms reflect the
       gain), mute/solo, level meters.
       — [#6](https://github.com/very-doge-wow/framework/issues/6)
   - [x] Volume per clip (inspector) and per audio lane (lane header), same in
         playback and export.
+  - [x] Waveforms on timeline clips that follow volume and fades, and a level
+        meter of the mix next to the timecode.
 - [ ] Effects system: per-clip and per-lane effect stacks (keyframable
       parameters, GPU rendered), one effect inspector next to the preview for
       every effect, and the **Effects** browser tab. — [#19](https://github.com/very-doge-wow/framework/issues/19)
