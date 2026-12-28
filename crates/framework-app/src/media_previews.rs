@@ -12,6 +12,9 @@ use std::thread::JoinHandle;
 const THUMBNAIL_SIZE: (u32, u32) = (160, 90);
 /// Peaks per second of a waveform, enough for the timeline zoomed in.
 const WAVEFORM_RATE: f64 = 100.0;
+/// Longer items get coarser peaks. The length comes from the project file, so
+/// it must not decide alone how much memory is used.
+const MAX_WAVEFORM_BINS: f64 = 2_000_000.0;
 
 /// The picture or waveform of a media item.
 pub enum MediaPreview {
@@ -120,11 +123,14 @@ fn make_picture(asset: &MediaAsset, _cancel: &AtomicBool) -> Result<Made, MediaE
     framework_media::thumbnail(asset, w, h).map(Made::Picture)
 }
 
+fn waveform_bins(asset: &MediaAsset) -> usize {
+    let secs = asset.info.duration.map_or(0.0, |d| d.as_seconds());
+    (secs * WAVEFORM_RATE).ceil().clamp(1.0, MAX_WAVEFORM_BINS) as usize
+}
+
 fn make_waveform(asset: &MediaAsset, cancel: &AtomicBool) -> Result<Made, MediaError> {
     check_file(asset)?;
-    let secs = asset.info.duration.map_or(0.0, |d| d.as_seconds());
-    let bins = (secs * WAVEFORM_RATE).ceil().max(1.0) as usize;
-    framework_media::waveform(asset, bins, cancel).map(Made::Waveform)
+    framework_media::waveform(asset, waveform_bins(asset), cancel).map(Made::Waveform)
 }
 
 struct Previews {
@@ -282,6 +288,14 @@ mod tests {
         assert!(matches!(previews.get(&gone), MediaPreview::Failed(_)));
         assert!(previews.waveform(audio.id).is_some());
         assert!(previews.waveform(image.id).is_none());
+    }
+
+    #[test]
+    fn a_wrong_length_does_not_exhaust_memory() {
+        let (_, mut audio) = assets();
+        assert_eq!(waveform_bins(&audio), 50);
+        audio.info.duration = Some(framework_core::Time::from_flicks(i64::MAX));
+        assert_eq!(waveform_bins(&audio), MAX_WAVEFORM_BINS as usize);
     }
 
     #[test]
