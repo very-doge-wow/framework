@@ -19,7 +19,7 @@ env:
 
 jobs:
   platforms:
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     outputs:
       matrix: ${{ steps.platforms.outputs.matrix }}
     steps:
