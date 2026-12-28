@@ -343,10 +343,14 @@ impl EditorState {
             .iter()
             .filter_map(|id| project.clip(*id))
         {
-            let linked =
-                project.tracks.iter().flat_map(|t| &t.clips).filter(|c| {
-                    clip.audio_detached && c.group == clip.group && c.media == clip.media
-                });
+            let linked = project.tracks.iter().flat_map(|t| &t.clips).filter(|c| {
+                // The same media may be in the group more than once.
+                clip.audio_detached
+                    && c.group == clip.group
+                    && c.media == clip.media
+                    && clip.source_time(c.start) == c.source_in
+                    && c.overlaps(clip.start, clip.end())
+            });
             for c in std::iter::once(clip).chain(linked.filter(|_| clip.group.is_some())) {
                 if project.sound_of(c).is_some() && !audible.contains(&c.id) {
                     audible.push(c.id);
@@ -1707,6 +1711,11 @@ mod tests {
         assert_eq!(st.project.clip(clips[1]).unwrap().gain_db, MIN_GAIN_DB);
         assert!(!st.set_clip_volume(&clips[1..], MIN_GAIN_DB));
         assert!(!st.set_lane_volume(TrackId::new(), 0.0));
+        let again = st.project.place_media(media).unwrap();
+        let all = [clips.clone(), again.clone()].concat();
+        st.project.group_clips(&all).unwrap();
+        st.selected_clips = vec![again[0]];
+        assert_eq!(st.selected_audible(), [again[1]]);
         st.project.ungroup_clips(&clips);
         st.selected_clips = vec![clips[0]];
         assert!(st.selected_audible().is_empty());
