@@ -127,13 +127,16 @@ impl Keyframes {
         })
     }
 
-    /// The keyframe closest to `t`, at most `tolerance` away.
+    /// The keyframe that sets the value at `t`: the closest one, at most
+    /// `tolerance` away. A keyframe that ends a hold counts from its time on.
     pub fn index_near(&self, param: Param, t: Time, tolerance: Time) -> Option<usize> {
         let distance = |k: &Keyframe| (k.time - t).flicks().abs();
-        self.of(param)
-            .iter()
+        let keys = self.of(param);
+        let held = |i: usize| i > 0 && keys[i - 1].interpolation == Interpolation::Hold;
+        keys.iter()
             .enumerate()
             .filter(|(_, k)| distance(k) <= tolerance.flicks())
+            .filter(|(i, k)| k.time <= t || !held(*i))
             .min_by_key(|(_, k)| distance(k))
             .map(|(i, _)| i)
     }
@@ -436,6 +439,21 @@ mod tests {
         assert_eq!((key.time, key.value), (s(2.1), 0.2));
         c.keyframes.move_key(Param::X, 0, s(1.0), 0.0, NEAR);
         assert!(!c.is_animated(Param::X));
+    }
+
+    #[test]
+    fn edits_before_the_end_of_a_hold_change_the_held_value() {
+        let mut c = clip();
+        let param = Param::Opacity;
+        let end = c.keyframes.of(param)[1];
+        let t = end.time - Time::from_flicks(1);
+        assert_eq!(c.keyframes.index_near(param, t, NEAR), Some(1));
+        c.keyframes.set_interpolation(param, 0, Interpolation::Hold);
+        assert_eq!(c.keyframes.index_near(param, t, NEAR), None);
+        assert_eq!(c.keyframes.index_near(param, end.time, NEAR), Some(1));
+        c.set_value_at(param, c.start + t, 0.77, NEAR);
+        assert_eq!(c.value_at(param, c.start + t), 0.77);
+        assert_eq!(c.keyframes.of(param)[2], end);
     }
 
     #[test]
