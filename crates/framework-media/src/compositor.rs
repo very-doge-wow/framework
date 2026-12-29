@@ -1,8 +1,9 @@
 use crate::MediaError;
+use crate::effects::{self, Region};
 use crate::video::{Fitter, VideoReader};
 use ffmpeg_next::{format, frame};
 use framework_core::{
-    Clip, ClipId, Crop, Cut, Generator, MediaKind, Project, Time, TrackKind, Transform,
+    Clip, ClipId, Crop, Cut, Effect, Generator, MediaKind, Project, Time, TrackKind, Transform,
     TransitionKind,
 };
 use std::collections::HashMap;
@@ -32,6 +33,8 @@ pub(crate) struct Compositor {
     incoming: Vec<u8>,
     /// Last picture region rendered per generator clip, reused while it is unchanged.
     generated: HashMap<ClipId, (GeneratedKey, frame::Video, u32, u32)>,
+    /// Last picture with effects per clip, reused while nothing changes.
+    affected: HashMap<ClipId, (AffectedKey, frame::Video, (u32, u32))>,
     boxes: Vec<LayerBox>,
     /// Whether invisible clips are still decoded for their [`LayerBox`].
     handles: bool,
@@ -47,6 +50,7 @@ impl Compositor {
             outgoing: Vec::new(),
             incoming: Vec::new(),
             generated: HashMap::new(),
+            affected: HashMap::new(),
             boxes: Vec::new(),
             handles: true,
         }
@@ -100,6 +104,7 @@ impl Compositor {
                 .any(|c| c.id == *id && keep(c))
         });
         let drawn: Vec<ClipId> = self.boxes.iter().map(|b| b.clip).collect();
+        self.affected.retain(|id, _| drawn.contains(id));
         self.layers.retain(|id, (_, _, fitter)| {
             let exists = project
                 .tracks
@@ -275,8 +280,18 @@ impl Compositor {
         if invisible && !self.handles {
             return Ok(());
         }
+        let effects = Effects {
+            list: project.effects_at(clip, t),
+            frame: t.to_frames_floor(project.settings.frame_rate),
+        };
         if let Some(generator) = clip.generator_at(t) {
-            self.draw_generated(clip.id, generator, target, (transform, crop), opacity);
+            let layer = Layer {
+                clip: clip.id,
+                target,
+                opacity,
+                effects,
+            };
+            self.draw_generated(layer, generator, transform, crop);
             return Ok(());
         }
         let Some(asset) = clip.media.and_then(|id| project.media(id)) else {
@@ -319,9 +334,13 @@ impl Compositor {
             (transform.scale, transform.height_scale()),
         );
         let placement = Placement::new((width, height), size, &transform).cropped(crop);
-        if let Some(region) = placement.region() {
+        if let Some(region) = placement.region(&effects.list) {
             let (picture, px, py) =
                 fitter.picture_region((frame, src), orientation, size, region)?;
+            let source = PictureId::Frame(frame, region);
+            let affected = &mut self.affected;
+            let (picture, (px, py)) =
+                effects.apply(affected, clip.id, (source, picture), (px, py), &placement);
             let canvas = match target {
                 Target::Canvas => &mut self.canvas,
                 Target::Outgoing => &mut self.outgoing,
@@ -337,12 +356,12 @@ impl Compositor {
     /// Draws a generator picture, which fills the frame at scale 1, like media.
     fn draw_generated(
         &mut self,
-        id: ClipId,
+        layer: Layer,
         generator: Generator,
-        target: Target,
-        (transform, crop): (Transform, Crop),
-        opacity: f64,
+        transform: Transform,
+        crop: Crop,
     ) {
+        let id = layer.clip;
         let generator = generator.clamped();
         let scale = (transform.scale, transform.height_scale());
         let size = if scale == (1.0, 1.0) {
@@ -356,11 +375,11 @@ impl Compositor {
             width: 1.0,
             height: 1.0,
         });
-        if opacity <= 0.0 {
+        if layer.opacity <= 0.0 {
             return;
         }
         let placement = Placement::new((self.width, self.height), size, &transform).cropped(crop);
-        let Some(region) = placement.region() else {
+        let Some(region) = placement.region(&layer.effects.list) else {
             return;
         };
         let key = (generator, size, region);
@@ -373,12 +392,86 @@ impl Compositor {
             self.generated.insert(id, (key, picture, x0, y0));
         }
         let (_, picture, px, py) = &self.generated[&id];
-        let canvas = match target {
+        let (affected, source) = (&mut self.affected, PictureId::Generated(generator, region));
+        let effects = &layer.effects;
+        let (picture, at) = effects.apply(affected, id, (source, picture), (*px, *py), &placement);
+        let canvas = match layer.target {
             Target::Canvas => &mut self.canvas,
             Target::Outgoing => &mut self.outgoing,
             Target::Incoming => &mut self.incoming,
         };
-        placement.draw(canvas, picture, (*px, *py), opacity);
+        placement.draw(canvas, picture, at, layer.opacity);
+    }
+}
+
+/// How a clip's picture is drawn.
+struct Layer {
+    clip: ClipId,
+    target: Target,
+    opacity: f64,
+    effects: Effects,
+}
+
+/// The effects on a clip's picture in one frame.
+struct Effects {
+    list: Vec<Effect>,
+    frame: i64,
+}
+
+/// What a picture without effects shows, and which part of it.
+#[derive(PartialEq)]
+enum PictureId {
+    Frame(u64, [u32; 4]),
+    Generated(Generator, [u32; 4]),
+}
+
+#[derive(PartialEq)]
+struct AffectedKey {
+    source: PictureId,
+    size: (f64, f64),
+    kept: [f64; 4],
+    effects: Vec<Effect>,
+    /// Only for effects that change from frame to frame.
+    frame: Option<i64>,
+}
+
+impl Effects {
+    /// Returns `picture`, whose top-left corner is at `at`, with the effects.
+    fn apply<'a>(
+        &self,
+        affected: &'a mut HashMap<ClipId, (AffectedKey, frame::Video, (u32, u32))>,
+        clip: ClipId,
+        (source, picture): (PictureId, &'a frame::Video),
+        at: (u32, u32),
+        placement: &Placement,
+    ) -> (&'a frame::Video, (u32, u32)) {
+        if self.list.is_empty() {
+            return (picture, at);
+        }
+        let key = AffectedKey {
+            source,
+            size: placement.size,
+            kept: placement.kept,
+            effects: self.list.clone(),
+            frame: effects::is_moving(&self.list).then_some(self.frame),
+        };
+        if affected.get(&clip).is_none_or(|(k, ..)| *k != key) {
+            let mut region = Region {
+                pixels: Vec::new(),
+                width: 0,
+                origin: at,
+                kept: placement.kept,
+                scale: placement.size.1,
+                frame: self.frame,
+            };
+            if !region.read(picture, at, effects::mirrored(&self.list)) {
+                return (picture, at);
+            }
+            region.apply(&self.list);
+            affected.insert(clip, (key, region.write(), region.origin));
+        }
+        let (_, picture, at) = &affected[&clip];
+        (picture, *at)
     }
 }
 
@@ -515,8 +608,8 @@ impl Placement {
     }
 
     /// The part of the picture that lands on the canvas, in picture pixels,
-    /// with a pixel of margin for filtering.
-    fn region(&self) -> Option<[u32; 4]> {
+    /// with a pixel of margin for filtering and what `list` looks at around it.
+    fn region(&self, list: &[Effect]) -> Option<[u32; 4]> {
         let [x0, y0, x1, y1] = self.canvas_bounds()?.map(|v| v as f64);
         let corners = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)].map(|(x, y)| self.to_picture(x, y));
         let (mut u0, mut v0, mut u1, mut v1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
@@ -527,11 +620,19 @@ impl Placement {
         if left >= right || top >= bottom {
             return None;
         }
+        let (across, down) = effects::mirrored(list);
+        if across {
+            (u0, u1) = (left + right - u1, left + right - u0);
+        }
+        if down {
+            (v0, v1) = (top + bottom - v1, top + bottom - v0);
+        }
+        let margin = 1.0 + effects::margin(list, self.size.1);
         let r = [
-            (u0.floor() - 1.0).clamp(left, right) as u32,
-            (v0.floor() - 1.0).clamp(top, bottom) as u32,
-            (u1.ceil() + 1.0).clamp(left, right) as u32,
-            (v1.ceil() + 1.0).clamp(top, bottom) as u32,
+            (u0.floor() - margin).clamp(left, right) as u32,
+            (v0.floor() - margin).clamp(top, bottom) as u32,
+            (u1.ceil() + margin).clamp(left, right) as u32,
+            (v1.ceil() + margin).clamp(top, bottom) as u32,
         ];
         (r[0] < r[2] && r[1] < r[3]).then_some(r)
     }
@@ -721,14 +822,14 @@ mod tests {
         let t = Transform::IDENTITY;
         let p = Placement::new((8, 8), (4, 4), &t);
         assert_eq!(p.canvas_bounds(), Some([2, 2, 6, 6]));
-        assert_eq!(p.region(), Some([0, 0, 4, 4]));
+        assert_eq!(p.region(&[]), Some([0, 0, 4, 4]));
         // Mostly off the left edge: only the right part is needed.
         let left = Transform { x: -0.6, ..t };
         let p = Placement::new((8, 8), (4, 4), &left);
         assert_eq!(p.canvas_bounds(), Some([0, 2, 2, 6]));
-        assert_eq!(p.region(), Some([1, 0, 4, 4]));
+        assert_eq!(p.region(&[]), Some([1, 0, 4, 4]));
         let gone = Transform { x: 2.0, ..t };
-        assert_eq!(Placement::new((8, 8), (4, 4), &gone).region(), None);
+        assert_eq!(Placement::new((8, 8), (4, 4), &gone).region(&[]), None);
         // A quarter turn swaps the extents of a wide picture.
         let turned = Transform {
             rotation: 90.0,

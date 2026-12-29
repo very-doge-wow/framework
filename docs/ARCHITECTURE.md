@@ -65,6 +65,14 @@ framework-app    egui/eframe desktop editor (wgpu renderer)
   compositor, the inspector swatches and the tests share one implementation.
   New generator kinds (text, #8) are new variants; each `GeneratorType`
   belongs to a `GeneratorCategory`, which is a section of the Generators tab.
+- `Effect` (`effect`) – a kind with a value for each of its settings.
+  `EffectParam::spec` describes a setting (name, limits, default, unit), and
+  the inspector is built from it, so a new effect needs no UI of its own.
+  Clips and lanes each have a stack; `Project::effects_at` gives those that
+  are on at a time, the clip's before the lane's. Their settings are keyed by
+  `Param::Effect(EffectId, EffectParam)`. The trait `Animated` is what clips
+  and lanes share for effects and keyframes; keyframes of a lane count from
+  the start of the timeline. Stored from format version 12 on.
 - `edit` – all timeline edits (`split_clips`, `trim_start`/`trim_end`,
   `move_clips`, `remove_clips` with ripple, groups, lanes, `place_media`).
   Each either succeeds completely or leaves the project unchanged; the app
@@ -121,6 +129,11 @@ framework-app    egui/eframe desktop editor (wgpu renderer)
   the overlap (`Project::move_clips_blending`). The transition, centred on the
   cut, plays the trimmed-off media on both sides, so the picture is that of
   the overlap. Grouped clips (a video and its audio) are trimmed along.
+- `effects` – applies a stack to the visible part of a clip's picture, after
+  cropping and before placing it, in 32-bit float on all processor cores.
+  Lengths are relative to the picture's height, so the preview at a lower
+  resolution shows the same as the export. `effects::margin` says how far
+  around that part an effect looks. The result is cached per clip.
 - `export` – renders a project: each composited frame is converted to YUV and
   encoded with libx264; audio
   from all unmuted tracks is mixed and encoded with FFmpeg's AAC encoder into
@@ -144,6 +157,7 @@ and leaves the rest in place (format version 11).
   UI code is exercised headlessly in tests through `egui::Context::run`.
   `ui::generators` holds the Generators tab (one collapsible section per
   category), dropping generators on the timeline and their inspector section.
+  `ui::effects` does the same for effects.
   The line of a selected linear gradient is dragged in the preview through
   `canvas::drag_line`, which works in screen space so Shift snaps to 15° on
   the rotated picture.

@@ -1,7 +1,8 @@
 use framework_core::{
-    Clip, ClipId, Clipboard, ExportProfile, Generator, MAX_GAIN_DB, MIN_GAIN_DB, MediaAsset,
-    MediaId, Param, PasteTarget, Project, ProjectError, ProjectSettings, SaveMode, Time, TrackId,
-    TrackKind, Transform, Transition, TransitionKind, edit::DurationLimit,
+    Animated, Clip, ClipId, Clipboard, Effect, EffectId, EffectKind, ExportProfile, Generator,
+    MAX_GAIN_DB, MIN_GAIN_DB, MediaAsset, MediaId, Owner, Param, PasteTarget, Project,
+    ProjectError, ProjectSettings, SaveMode, Time, TrackId, TrackKind, Transform, Transition,
+    TransitionKind, edit::DurationLimit,
 };
 use std::path::{Path, PathBuf};
 
@@ -377,18 +378,18 @@ impl EditorState {
     /// The time at which the settings of `clip` are shown and changed: the
     /// playhead, or the first or last frame of the clip beside it. It stays the same
     /// during a drag, also when the project is playing.
-    pub fn edit_time(&self, clip: &Clip) -> Time {
+    pub fn edit_time(&self, clip: &dyn Animated) -> Time {
         let playhead = match self.gesture {
             Some(_) => self.gesture_playhead,
             None => self.playhead,
         };
-        if clip.contains(playhead) || playhead < clip.start {
-            return playhead.max(clip.start);
+        if playhead < clip.end_time() {
+            return playhead.max(clip.start_time());
         }
         // The clip may end between two frames.
         let rate = self.project.settings.frame_rate;
-        let before_end = clip.end() - Time::from_flicks(1);
-        Time::from_frames(before_end.to_frames_floor(rate), rate).max(clip.start)
+        let before_end = clip.end_time() - Time::from_flicks(1);
+        Time::from_frames(before_end.to_frames_floor(rate), rate).max(clip.start_time())
     }
 
     /// Keyframes closer than this are on the same frame.
@@ -396,19 +397,29 @@ impl EditorState {
         Time::from_flicks(self.min_clip_length().flicks() / 2)
     }
 
-    /// Changes one clip as an undo step.
-    pub fn edit_clip(&mut self, label: &str, id: ClipId, f: impl FnOnce(&mut Clip)) {
-        self.edit(label, |p| p.clip_mut(id).map(f));
+    /// Changes a clip or the effects of a lane as an undo step.
+    pub fn edit_owner(&mut self, label: &str, owner: Owner, f: impl FnOnce(&mut dyn Animated)) {
+        self.edit(label, |p| {
+            p.animated_mut(owner).map(f);
+            Ok(())
+        });
     }
 
-    /// Changes clips as an undo step; `f` also gets the time shown of each.
-    fn edit_clips_at(&mut self, label: &str, ids: &[ClipId], f: impl Fn(&mut Clip, Time)) {
-        let clips = ids.iter().filter_map(|id| self.project.clip(*id));
-        let times: Vec<_> = clips.map(|c| (c.id, self.edit_time(c))).collect();
+    /// Changes several as an undo step; `f` also gets the time shown of each.
+    fn edit_owners_at(
+        &mut self,
+        label: &str,
+        owners: &[impl Into<Owner> + Copy],
+        f: impl Fn(&mut dyn Animated, Time),
+    ) {
+        let owners = owners.iter().map(|o| (*o).into());
+        let times: Vec<_> = owners
+            .filter_map(|o| Some((o, self.edit_time(self.project.animated(o)?))))
+            .collect();
         self.edit(label, |p| {
-            for (id, t) in times {
-                if let Ok(clip) = p.clip_mut(id) {
-                    f(clip, t);
+            for (owner, t) in times {
+                if let Some(of) = p.animated_mut(owner) {
+                    f(of, t);
                 }
             }
             Ok(())
@@ -416,20 +427,26 @@ impl EditorState {
     }
 
     /// Adds keyframes at the playhead with the values shown there.
-    pub fn add_keyframes(&mut self, ids: &[ClipId], params: &[Param]) {
+    pub fn add_keyframes(&mut self, ids: &[impl Into<Owner> + Copy], params: &[Param]) {
         let near = self.keyframe_tolerance();
-        self.edit_clips_at("Added keyframe", ids, |clip, t| {
+        self.edit_owners_at("Added keyframe", ids, |clip, t| {
             for param in params {
                 clip.add_keyframe(*param, t, near);
             }
         });
     }
 
-    pub fn remove_keyframes_at_playhead(&mut self, ids: &[ClipId], params: &[Param]) {
+    pub fn remove_keyframes_at_playhead(
+        &mut self,
+        ids: &[impl Into<Owner> + Copy],
+        params: &[Param],
+    ) {
         let near = self.keyframe_tolerance();
-        self.edit_clips_at("Removed keyframe", ids, |clip, t| {
+        self.edit_owners_at("Removed keyframe", ids, |clip, t| {
             for param in params {
-                let key = clip.keyframes.index_near(*param, t - clip.start, near);
+                let key = clip
+                    .keyframes()
+                    .index_near(*param, t - clip.start_time(), near);
                 if let Some(index) = key {
                     clip.remove_keyframe(*param, index);
                 }
@@ -438,8 +455,8 @@ impl EditorState {
     }
 
     /// Removes all keyframes of some settings, which keep the values shown.
-    pub fn remove_keyframes_of(&mut self, ids: &[ClipId], params: &[Param]) {
-        self.edit_clips_at("Removed keyframes", ids, |clip, t| {
+    pub fn remove_keyframes_of(&mut self, ids: &[impl Into<Owner> + Copy], params: &[Param]) {
+        self.edit_owners_at("Removed keyframes", ids, |clip, t| {
             for param in params {
                 clip.remove_keyframes(*param, t);
             }
@@ -450,16 +467,20 @@ impl EditorState {
     /// whole project.
     pub fn remove_all_keyframes(&mut self, everywhere: bool) {
         let clips = self.project.tracks.iter().flat_map(|t| &t.clips);
-        let ids: Vec<ClipId> = clips
+        let clips = clips
             .filter(|c| everywhere || self.selected_clips.contains(&c.id))
             .filter(|c| !c.keyframes.is_empty())
-            .map(|c| c.id)
-            .collect();
+            .map(|c| Owner::Clip(c.id));
+        let lanes = self.project.tracks.iter();
+        let lanes = lanes.filter(|t| everywhere && !t.keyframes.is_empty());
+        let ids: Vec<Owner> = clips.chain(lanes.map(|t| Owner::Lane(t.id))).collect();
         if ids.is_empty() {
             self.status = "There are no keyframes to remove".into();
             return;
         }
-        self.edit_clips_at("Removed all keyframes", &ids, Clip::remove_all_keyframes);
+        self.edit_owners_at("Removed all keyframes", &ids, |of, t| {
+            of.remove_all_keyframes(t)
+        });
     }
 
     /// The clips that play the sound of the selected ones: a video whose audio
@@ -503,25 +524,52 @@ impl EditorState {
 
     /// Sets the volume of clips, without an undo step like [`Self::update_transforms`].
     pub fn set_clip_volume(&mut self, ids: &[ClipId], db: f64) -> bool {
-        self.set_clip_value(ids, Param::Volume, db)
+        self.set_value(ids, Param::Volume, db)
     }
 
-    /// Sets a setting of clips at the playhead, without an undo step like
-    /// [`Self::update_transforms`].
-    pub fn set_clip_value(&mut self, ids: &[ClipId], param: Param, value: f64) -> bool {
+    /// Sets a setting at the playhead, without an undo step like
+    /// [`Self::update_transforms`]. Those that do not have it stay the same.
+    pub fn set_value(
+        &mut self,
+        owners: &[impl Into<Owner> + Copy],
+        param: Param,
+        value: f64,
+    ) -> bool {
         let value = param.limit(value);
         let mut changed = false;
         let near = self.keyframe_tolerance();
-        for &id in ids {
-            if let Some((t, c)) = self.project.locate(id) {
-                let at = self.edit_time(&self.project.tracks[t].clips[c]);
-                let clip = &mut self.project.tracks[t].clips[c];
-                changed |= clip.value_at(param, at) != value;
-                clip.set_value_at(param, at, value, near);
+        for &owner in owners {
+            let owner = owner.into();
+            let of = self.project.animated(owner);
+            let Some(of) = of.filter(|o| o.has_setting(param)) else {
+                continue;
+            };
+            let at = self.edit_time(of);
+            changed |= of.value_at(param, at) != value;
+            if let Some(of) = self.project.animated_mut(owner) {
+                of.set_value_at(param, at, value, near);
             }
         }
         self.dirty |= changed;
         changed
+    }
+
+    /// Adds an effect to each of `owners`, with settings that are changed together.
+    pub fn add_effect(&mut self, owners: &[Owner], kind: EffectKind) {
+        let effect = Effect::new(kind);
+        let label = format!("Added {}", kind.label());
+        self.edit_owners_at(&label, owners, |of, _| {
+            of.effects_mut().push(effect.clone())
+        });
+    }
+
+    pub fn remove_effect(&mut self, owners: &[Owner], id: EffectId) {
+        self.edit_owners_at("Removed effect", owners, |of, _| of.remove_effect(id));
+    }
+
+    /// Moves an effect one place, `up` to be applied earlier.
+    pub fn move_effect(&mut self, owners: &[Owner], id: EffectId, up: bool) {
+        self.edit_owners_at("Moved effect", owners, |of, _| of.move_effect(id, up));
     }
 
     /// Sets the volume of a lane, without an undo step like [`Self::update_transforms`].

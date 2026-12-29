@@ -5,7 +5,9 @@ use ffmpeg_next::{
     ChannelLayout, Dictionary, Packet, codec, color, encoder, format, frame, software::scaling,
     util::format::sample::Type,
 };
-use framework_core::{ClipId, ExportProfile, Project, Time, crossfade_gains, gain_factor};
+use framework_core::{
+    Animated, ClipId, ExportProfile, Project, Time, crossfade_gains, gain_factor,
+};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};

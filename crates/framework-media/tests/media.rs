@@ -1,4 +1,6 @@
-use framework_core::{Clip, ExportProfile, MediaAsset, MediaKind, Project, Time, TrackKind};
+use framework_core::{
+    Animated, Clip, ExportProfile, MediaAsset, MediaKind, Project, Time, TrackKind,
+};
 use framework_media::{
     AudioMixer, AudioReader, ExportProgress, MediaError, PreviewRenderer, VideoReader, export,
     ffmpeg_version_info, probe, synthetic,
@@ -808,6 +810,76 @@ fn crops_cut_off_the_edges_of_the_picture() {
     let clip = p.clip_mut(id).unwrap();
     clip.set_value_at(Param::CropRight, clip.start, 0.75, Time::ZERO);
     assert_eq!(at(&p, 5, 12), off);
+}
+
+#[test]
+fn effects_change_clips_and_whole_lanes() {
+    use framework_core::{Crop, Effect, EffectKind, EffectParam, Generator, GradientKind, Param};
+    let (mut p, id) = generator_project(Generator::Gradient {
+        kind: GradientKind::Linear,
+        from: [0, 0, 0, 255],
+        to: [255, 255, 255, 255],
+        start: [0.0, 0.5],
+        end: [1.0, 0.5],
+    });
+    let mut r = PreviewRenderer::new(64, 36);
+    let mut row = |p: &Project, t: f64| {
+        let frame = r.render(p, Time::from_seconds(t)).unwrap();
+        (0..64).map(|x| rgb(&frame, x, 18)[0]).collect::<Vec<_>>()
+    };
+    let plain = row(&p, 1.0);
+    assert!(plain[0] < 10 && plain[63] > 245);
+    // The mirrored picture loses the edge on the side where it is cropped.
+    let mirror = Effect::new(EffectKind::Mirror);
+    p.clip_mut(id).unwrap().effects = vec![mirror.clone()];
+    p.clip_mut(id).unwrap().crop = Crop {
+        left: 0.25,
+        ..Crop::default()
+    };
+    let cropped = row(&p, 1.0);
+    let expected: Vec<u8> = [vec![0; 16], plain[16..].iter().rev().copied().collect()].concat();
+    assert_eq!(cropped, expected);
+    // The same on the lane, until it is switched off there.
+    p.clip_mut(id).unwrap().effects.clear();
+    let on = Param::Effect(mirror.id, EffectParam::Enabled);
+    let lane = p
+        .tracks
+        .iter_mut()
+        .find(|t| t.clips.iter().any(|c| c.id == id))
+        .unwrap();
+    lane.effects = vec![mirror];
+    lane.add_keyframe(on, Time::ZERO, Time::ZERO);
+    lane.set_value_at(on, Time::from_seconds(1.5), 0.0, Time::ZERO);
+    assert_eq!(row(&p, 1.0), expected);
+    assert_eq!(row(&p, 1.5)[16..], plain[16..]);
+}
+
+#[test]
+fn effects_look_the_same_where_only_a_part_of_the_picture_is_rendered() {
+    use framework_core::{Effect, EffectKind, EffectParam};
+    let f = fixtures();
+    let mut p = Project::new("part");
+    let media = p.add_media(MediaAsset::new(f.video.clone(), probe(&f.video).unwrap()));
+    let track = p.add_track(TrackKind::Video);
+    let id = p.append_media(track, media).unwrap();
+    let clip = p.clip_mut(id).unwrap();
+    for kind in [
+        EffectKind::Blur,
+        EffectKind::Pixelate,
+        EffectKind::Vignette,
+        EffectKind::Mirror,
+    ] {
+        clip.effects.push(Effect::new(kind));
+    }
+    clip.effects[0].set(EffectParam::BlurRadius, 0.05);
+    let whole = PreviewRenderer::new(64, 36).render(&p, Time::ZERO).unwrap();
+    // Moved half out of the frame.
+    p.clip_mut(id).unwrap().transform.x = 0.5;
+    let part = PreviewRenderer::new(64, 36).render(&p, Time::ZERO).unwrap();
+    for (x, y) in [(0, 0), (1, 20), (15, 9), (30, 35)] {
+        let (a, b) = (rgb(&whole, x, y), rgb(&part, x + 32, y));
+        assert!(a.iter().zip(b).all(|(a, b)| close(*a, b)), "{a:?} {b:?}");
+    }
 }
 
 #[test]

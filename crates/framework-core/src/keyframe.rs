@@ -4,16 +4,18 @@
 //! ignores it and follows them instead. The times of keyframes count from the
 //! clip's start, so they move with the clip.
 
+use crate::effect::{Effect, EffectId, EffectParam, Unit, param_key, parse_param_key};
 use crate::generator::{Generator, GeneratorType};
-use crate::project::{Clip, Crop, Transform};
+use crate::project::{Clip, Crop, Track, Transform};
 use crate::time::Time;
 use crate::volume::{MAX_GAIN_DB, MIN_GAIN_DB};
+use serde::de::IntoDeserializer;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// A setting that can have keyframes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", remote = "Self")]
 pub enum Param {
     X,
     Y,
@@ -45,6 +47,28 @@ pub enum Param {
     StartY,
     EndX,
     EndY,
+    #[serde(skip)]
+    Effect(EffectId, EffectParam),
+}
+
+/// Written as a string, also for effects, because it is a key in project files.
+impl Serialize for Param {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match *self {
+            Self::Effect(id, param) => serializer.serialize_str(&param_key(id, param)),
+            _ => Self::serialize(self, serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Param {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let key = String::deserialize(deserializer)?;
+        match parse_param_key(&key) {
+            Some((id, param)) => Ok(Self::Effect(id, param)),
+            None => Self::deserialize(key.into_deserializer()),
+        }
+    }
 }
 
 impl Param {
@@ -127,11 +151,34 @@ impl Param {
             Self::StartX | Self::StartY | Self::EndX | Self::EndY => {
                 (-Generator::LINE_REACH, Generator::LINE_REACH)
             }
+            Self::Effect(_, param) => {
+                let spec = param.spec();
+                (spec.min, spec.max)
+            }
             _ => (0.0, 255.0),
         }
     }
 
+    /// The closest to `wanted` that this can have.
+    fn interpolation(self, wanted: Interpolation) -> Interpolation {
+        if self.is_toggle() {
+            Interpolation::Hold
+        } else {
+            wanted.clamped()
+        }
+    }
+
+    /// Whether this is only on (1) or off (0) and changes at once.
+    pub fn is_toggle(self) -> bool {
+        matches!(self, Self::Effect(_, param) if param.spec().unit == Unit::Toggle)
+    }
+
     pub fn limit(self, value: f64) -> f64 {
+        let value = if self.is_toggle() {
+            value.round()
+        } else {
+            value
+        };
         let (min, max) = self.limits();
         value.clamp(min, max)
     }
@@ -358,7 +405,7 @@ impl Keyframes {
         let key = Keyframe {
             time: t,
             value,
-            interpolation,
+            interpolation: param.interpolation(interpolation),
         };
         keys.insert(at, key);
     }
@@ -383,7 +430,7 @@ impl Keyframes {
 
     pub fn set_interpolation(&mut self, param: Param, index: usize, to: Interpolation) {
         if let Some(key) = self.0.get_mut(&param).and_then(|k| k.get_mut(index)) {
-            key.interpolation = to.clamped();
+            key.interpolation = param.interpolation(to);
         }
     }
 
@@ -394,15 +441,164 @@ impl Keyframes {
             keys.dedup_by_key(|k| k.time);
             for key in keys {
                 key.value = param.limit(key.value);
-                key.interpolation = key.interpolation.clamped();
+                key.interpolation = param.interpolation(key.interpolation);
             }
         }
         self.0.retain(|_, keys| !keys.is_empty());
     }
 }
 
-impl Clip {
+/// Something on the timeline with settings that can have keyframes: a clip,
+/// or a lane with its effects.
+pub trait Animated {
+    /// What the times of the keyframes count from.
+    fn start_time(&self) -> Time;
+    fn length(&self) -> Time;
+    fn keyframes(&self) -> &Keyframes;
+    fn keyframes_mut(&mut self) -> &mut Keyframes;
+    fn effects(&self) -> &[Effect];
+    fn effects_mut(&mut self) -> &mut Vec<Effect>;
     /// The value `param` has when it is not animated.
+    fn plain_value(&self, param: Param) -> f64;
+    fn set_plain_value(&mut self, param: Param, value: f64);
+    /// Whether this has the setting; those of generators depend on their type.
+    fn has_setting(&self, param: Param) -> bool;
+
+    /// A copy of everything about its settings.
+    fn snapshot(&self) -> Box<dyn Animated>;
+
+    fn end_time(&self) -> Time {
+        self.start_time() + self.length()
+    }
+
+    fn has_effect_setting(&self, param: Param) -> bool {
+        let Param::Effect(id, own) = param else {
+            return false;
+        };
+        self.effects().iter().any(|e| e.id == id && e.has(own))
+    }
+
+    /// The effects that are on at timeline time `t`, as they are then.
+    fn effects_at(&self, t: Time) -> Vec<Effect>
+    where
+        Self: Sized,
+    {
+        crate::effect::effects_at(self, t)
+    }
+
+    /// Removes an effect together with its keyframes.
+    fn remove_effect(&mut self, id: EffectId) {
+        self.effects_mut().retain(|e| e.id != id);
+        let of_it = |p: &Param| matches!(p, Param::Effect(of, _) if *of == id);
+        self.keyframes_mut().0.retain(|p, _| !of_it(p));
+    }
+
+    /// Moves an effect one place, `up` to be applied earlier.
+    fn move_effect(&mut self, id: EffectId, up: bool) {
+        let effects = self.effects_mut();
+        let Some(from) = effects.iter().position(|e| e.id == id) else {
+            return;
+        };
+        let to = if up { from.wrapping_sub(1) } else { from + 1 };
+        if to < effects.len() {
+            effects.swap(from, to);
+        }
+    }
+
+    fn is_animated(&self, param: Param) -> bool {
+        !self.keyframes().of(param).is_empty()
+    }
+
+    /// The value of a setting at timeline time `t`.
+    fn value_at(&self, param: Param, t: Time) -> f64 {
+        self.keyframes()
+            .value_at(param, t - self.start_time())
+            .unwrap_or_else(|| self.plain_value(param))
+    }
+
+    /// Changes a setting at timeline time `t`: its keyframe there when it is
+    /// animated, else the plain value.
+    fn set_value_at(&mut self, param: Param, t: Time, value: f64, tolerance: Time) {
+        if self.is_animated(param) {
+            let at = t - self.start_time();
+            self.keyframes_mut().set(param, at, value, tolerance);
+        } else {
+            self.set_plain_value(param, param.limit(value));
+        }
+    }
+
+    /// Adds a keyframe with the value the setting has at timeline time `t`.
+    /// Settings the clip does not have stay without.
+    fn add_keyframe(&mut self, param: Param, t: Time, tolerance: Time) {
+        if !self.has_setting(param) {
+            return;
+        }
+        let value = self.value_at(param, t);
+        let at = t - self.start_time();
+        self.keyframes_mut().set(param, at, value, tolerance);
+    }
+
+    /// Removes a keyframe. Without its last one, the setting keeps that value.
+    fn remove_keyframe(&mut self, param: Param, index: usize) {
+        let Some(keys) = self.keyframes_mut().0.get_mut(&param) else {
+            return;
+        };
+        if index < keys.len() {
+            let key = keys.remove(index);
+            if keys.is_empty() {
+                self.keyframes_mut().0.remove(&param);
+                self.set_plain_value(param, key.value);
+            }
+        }
+    }
+
+    /// Removes the keyframes of a setting, which keeps its value at timeline
+    /// time `t`.
+    fn remove_keyframes(&mut self, param: Param, t: Time) {
+        let value = self.value_at(param, t);
+        if self.keyframes_mut().0.remove(&param).is_some() {
+            self.set_plain_value(param, value);
+        }
+    }
+
+    /// Removes the keyframes of all settings like [`Self::remove_keyframes`].
+    fn remove_all_keyframes(&mut self, t: Time) {
+        let params: Vec<Param> = self.keyframes().params().collect();
+        for param in params {
+            self.remove_keyframes(param, t);
+        }
+    }
+}
+
+impl Animated for Clip {
+    fn snapshot(&self) -> Box<dyn Animated> {
+        Box::new(self.clone())
+    }
+
+    fn start_time(&self) -> Time {
+        self.start
+    }
+
+    fn length(&self) -> Time {
+        self.duration
+    }
+
+    fn keyframes(&self) -> &Keyframes {
+        &self.keyframes
+    }
+
+    fn keyframes_mut(&mut self) -> &mut Keyframes {
+        &mut self.keyframes
+    }
+
+    fn effects(&self) -> &[Effect] {
+        &self.effects
+    }
+
+    fn effects_mut(&mut self) -> &mut Vec<Effect> {
+        &mut self.effects
+    }
+
     fn plain_value(&self, param: Param) -> f64 {
         let generator = self.generator.as_ref();
         param
@@ -414,6 +610,10 @@ impl Clip {
                 Param::CropTop => self.crop.top,
                 Param::CropRight => self.crop.right,
                 Param::CropBottom => self.crop.bottom,
+                Param::Effect(id, param) => {
+                    let effect = self.effects.iter().find(|e| e.id == id);
+                    effect.map_or(0.0, |e| e.get(param))
+                }
                 _ => 0.0,
             })
     }
@@ -432,6 +632,11 @@ impl Clip {
             Param::CropRight => self.crop.right = value,
             Param::CropBottom => self.crop.bottom = value,
             Param::Volume => self.gain_db = value,
+            Param::Effect(id, param) => {
+                if let Some(effect) = self.effects.iter_mut().find(|e| e.id == id) {
+                    effect.set(param, value);
+                }
+            }
             _ => {
                 if let Some(generator) = &mut self.generator {
                     param.set_in_generator(generator, value);
@@ -440,17 +645,86 @@ impl Clip {
         }
     }
 
-    pub fn is_animated(&self, param: Param) -> bool {
-        !self.keyframes.of(param).is_empty()
+    fn has_setting(&self, param: Param) -> bool {
+        let generator = self.generator.as_ref();
+        param == Param::Volume
+            || self.has_effect_setting(param)
+            || Param::CROP.contains(&param)
+            || param.of(&self.transform).is_some()
+            || generator.is_some_and(|g| param.of_generator(g).is_some())
+    }
+}
+
+/// The effects of a lane. Their keyframes count from the start of the timeline.
+impl Animated for Track {
+    fn snapshot(&self) -> Box<dyn Animated> {
+        let mut copy = Self::new(self.kind, self.name.as_str());
+        copy.effects.clone_from(&self.effects);
+        copy.keyframes.clone_from(&self.keyframes);
+        Box::new(copy)
     }
 
-    /// The value of a setting at timeline time `t`.
-    pub fn value_at(&self, param: Param, t: Time) -> f64 {
-        self.keyframes
-            .value_at(param, t - self.start)
-            .unwrap_or_else(|| self.plain_value(param))
+    fn start_time(&self) -> Time {
+        Time::ZERO
     }
 
+    fn length(&self) -> Time {
+        // As long as any timeline, with room to add to it.
+        Time::from_flicks(i64::MAX / 4)
+    }
+
+    fn keyframes(&self) -> &Keyframes {
+        &self.keyframes
+    }
+
+    fn keyframes_mut(&mut self) -> &mut Keyframes {
+        &mut self.keyframes
+    }
+
+    fn effects(&self) -> &[Effect] {
+        &self.effects
+    }
+
+    fn effects_mut(&mut self) -> &mut Vec<Effect> {
+        &mut self.effects
+    }
+
+    fn plain_value(&self, param: Param) -> f64 {
+        let Param::Effect(id, param) = param else {
+            return 0.0;
+        };
+        let effect = self.effects.iter().find(|e| e.id == id);
+        effect.map_or(0.0, |e| e.get(param))
+    }
+
+    fn set_plain_value(&mut self, param: Param, value: f64) {
+        if let Param::Effect(id, param) = param
+            && let Some(effect) = self.effects.iter_mut().find(|e| e.id == id)
+        {
+            effect.set(param, value);
+        }
+    }
+
+    fn has_setting(&self, param: Param) -> bool {
+        self.has_effect_setting(param)
+    }
+}
+
+/// Repairs what a project file may contain but an edit never makes.
+pub(crate) fn normalize(of: &mut dyn Animated) {
+    for effect in of.effects_mut() {
+        effect.normalize();
+    }
+    let params: Vec<Param> = of.keyframes().params().collect();
+    for param in params {
+        if matches!(param, Param::Effect(..)) && !of.has_setting(param) {
+            of.keyframes_mut().0.remove(&param);
+        }
+    }
+    of.keyframes_mut().normalize();
+}
+
+impl Clip {
     /// The transform at timeline time `t`.
     pub fn transform_at(&self, t: Time) -> Transform {
         let mut now = self.transform;
@@ -469,15 +743,6 @@ impl Clip {
             now.aspect = height / now.scale;
         }
         now
-    }
-
-    /// Whether the clip has this setting; those of generators depend on their type.
-    pub fn has_setting(&self, param: Param) -> bool {
-        let generator = self.generator.as_ref();
-        param == Param::Volume
-            || Param::CROP.contains(&param)
-            || param.of(&self.transform).is_some()
-            || generator.is_some_and(|g| param.of_generator(g).is_some())
     }
 
     /// The parts cut off at timeline time `t`.
@@ -543,57 +808,6 @@ impl Clip {
     /// The volume in decibels at timeline time `t`.
     pub fn gain_db_at(&self, t: Time) -> f64 {
         self.value_at(Param::Volume, t)
-    }
-
-    /// Changes a setting at timeline time `t`: its keyframe there when it is
-    /// animated, else the plain value.
-    pub fn set_value_at(&mut self, param: Param, t: Time, value: f64, tolerance: Time) {
-        if self.is_animated(param) {
-            self.keyframes.set(param, t - self.start, value, tolerance);
-        } else {
-            self.set_plain_value(param, param.limit(value));
-        }
-    }
-
-    /// Adds a keyframe with the value the setting has at timeline time `t`.
-    /// Settings the clip does not have stay without.
-    pub fn add_keyframe(&mut self, param: Param, t: Time, tolerance: Time) {
-        if !self.has_setting(param) {
-            return;
-        }
-        let value = self.value_at(param, t);
-        self.keyframes.set(param, t - self.start, value, tolerance);
-    }
-
-    /// Removes a keyframe. Without its last one, the setting keeps that value.
-    pub fn remove_keyframe(&mut self, param: Param, index: usize) {
-        let Some(keys) = self.keyframes.0.get_mut(&param) else {
-            return;
-        };
-        if index < keys.len() {
-            let key = keys.remove(index);
-            if keys.is_empty() {
-                self.keyframes.0.remove(&param);
-                self.set_plain_value(param, key.value);
-            }
-        }
-    }
-
-    /// Removes the keyframes of a setting, which keeps its value at timeline
-    /// time `t`.
-    pub fn remove_keyframes(&mut self, param: Param, t: Time) {
-        let value = self.value_at(param, t);
-        if self.keyframes.0.remove(&param).is_some() {
-            self.set_plain_value(param, value);
-        }
-    }
-
-    /// Removes the keyframes of all settings like [`Self::remove_keyframes`].
-    pub fn remove_all_keyframes(&mut self, t: Time) {
-        let params: Vec<Param> = self.keyframes.params().collect();
-        for param in params {
-            self.remove_keyframes(param, t);
-        }
     }
 
     /// Moves the clip's start by `by` and leaves its source and keyframes

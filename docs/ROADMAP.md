@@ -102,7 +102,7 @@ publishes a tagged release.
       that shows whether it is animated, a keyframe lane between preview and
       timeline, and removing keyframes per setting, per clip or everywhere.
       Done: position, size, rotation, opacity, crop, volume and generator
-      settings; linear, held, eased or with a custom Bézier curve. Open: effects,
+      settings, effects; linear, held, eased or with a custom Bézier curve. Open:
       grading and titles, each together with the feature itself.
       — [#41](https://github.com/very-doge-wow/framework/issues/41)
 - [ ] Media management: import of video/image/audio, relinking missing media,
@@ -140,6 +140,10 @@ publishes a tagged release.
 - [ ] Effects system: per-clip and per-lane effect stacks (keyframable
       parameters, GPU rendered), one effect inspector next to the preview for
       every effect, and the **Effects** browser tab. — [#19](https://github.com/very-doge-wow/framework/issues/19)
+  - [x] Effect stacks on clips and video lanes, with keyframes for every
+        setting and for switching an effect on and off; blur, sharpen,
+        pixelate, vignette, film grain, mirror and chroma key.
+  - [ ] Rendering on the GPU, together with the compositor (#4).
 - [ ] Generators: clips whose picture is computed from parameters instead of
       read from a media file, and the **Generators** browser tab. — [#20](https://github.com/very-doge-wow/framework/issues/20)
   - [x] Solid colour, linear gradient and radial gradient clips:

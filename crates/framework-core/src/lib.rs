@@ -5,6 +5,7 @@
 
 pub mod clipboard;
 pub mod edit;
+pub mod effect;
 pub mod generator;
 pub mod keyframe;
 pub mod package;
@@ -16,13 +17,14 @@ pub mod transition;
 pub mod volume;
 
 pub use clipboard::{Clipboard, CopiedClip, PasteTarget};
+pub use effect::{Effect, EffectId, EffectKind, EffectParam, ParamSpec, Unit};
 pub use generator::{Generator, GeneratorCategory, GeneratorType, GradientKind, Point, Rgba};
-pub use keyframe::{Interpolation, Keyframe, Keyframes, Param};
+pub use keyframe::{Animated, Interpolation, Keyframe, Keyframes, Param};
 pub use package::{PROJECT_EXTENSION, PROJECT_MIME, SaveMode};
 pub use profile::{AudioCodec, AudioSettings, Container, ExportProfile, VideoCodec, VideoSettings};
 pub use project::{
     AudioStreamInfo, Clip, ClipId, Crop, EmbeddedLocation, GroupId, MediaAsset, MediaId, MediaInfo,
-    MediaKind, Project, ProjectError, Track, TrackId, TrackKind, Transform, VideoStreamInfo,
+    MediaKind, Owner, Project, ProjectError, Track, TrackId, TrackKind, Transform, VideoStreamInfo,
 };
 pub use settings::{ASPECT_RATIOS, PreviewScale, PreviewSettings, ProjectSettings, SHORT_SIDES};
 pub use time::{Rational, Time};
