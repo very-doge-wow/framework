@@ -100,9 +100,9 @@ publishes a tagged release.
       parameters and toggles, grading, volume): a keyframe icon per setting
       that shows whether it is animated, a keyframe lane between preview and
       timeline, and removing keyframes per setting, per clip or everywhere.
-      Done: position, size, rotation, opacity and volume, linear or held. Open:
-      generator settings, easing, and effects, grading and titles once they
-      exist.
+      Done: position, size, rotation, opacity, volume and generator settings;
+      linear, held, eased or with a custom Bézier curve. Open: crop, effects,
+      grading and titles, each together with the feature itself.
       — [#41](https://github.com/very-doge-wow/framework/issues/41)
 - [ ] Media management: import of video/image/audio, relinking missing media,
       optional proxy generation. — [#5](https://github.com/very-doge-wow/framework/issues/5)

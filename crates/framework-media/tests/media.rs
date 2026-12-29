@@ -784,6 +784,26 @@ fn generators_fill_the_frame_and_need_no_media() {
 }
 
 #[test]
+fn animated_generator_colours_are_rendered() {
+    use framework_core::{Generator, Param};
+    let (mut p, id) = generator_project(Generator::Solid {
+        colour: [200, 100, 50, 255],
+    });
+    let near = Time::from_flicks(1);
+    let clip = p.clip_mut(id).unwrap();
+    for param in Param::FROM {
+        clip.add_keyframe(param, clip.start, near);
+    }
+    let end = Time::from_seconds(2.0);
+    clip.update_generator_at(end, near, |g| g.set_from([0, 200, 250, 255]));
+    let mut r = PreviewRenderer::new(32, 16);
+    let mut at = |t| rgb(&r.render(&p, Time::from_seconds(t)).unwrap(), 5, 5);
+    assert_eq!(at(0.0), [200, 100, 50]);
+    assert_eq!(at(1.0), [100, 150, 150]);
+    assert_eq!(at(3.0), [0, 200, 250]);
+}
+
+#[test]
 fn generators_honour_transform_opacity_and_stacking() {
     use framework_core::{Generator, Transform};
     let (mut p, base) = generator_project(Generator::Solid {

@@ -435,6 +435,14 @@ impl Clip {
         now
     }
 
+    /// Whether the clip has this setting; those of generators depend on their type.
+    pub fn has_setting(&self, param: Param) -> bool {
+        let generator = self.generator.as_ref();
+        param == Param::Volume
+            || param.of(&self.transform).is_some()
+            || generator.is_some_and(|g| param.of_generator(g).is_some())
+    }
+
     /// The generator at timeline time `t`.
     pub fn generator_at(&self, t: Time) -> Option<Generator> {
         let mut now = self.generator?;
@@ -458,11 +466,12 @@ impl Clip {
         let after = after.clamped();
         if after.generator_type() != before.generator_type() {
             self.generator = Some(plain.converted(after.generator_type()));
-            self.keyframes.0.retain(|param, _| {
-                param.of(&self.transform).is_some()
-                    || *param == Param::Volume
-                    || param.of_generator(&after).is_some()
-            });
+            let params: Vec<Param> = self.keyframes.params().collect();
+            for param in params {
+                if !self.has_setting(param) {
+                    self.keyframes.0.remove(&param);
+                }
+            }
         }
         for group in [Param::FROM, Param::TO, Param::LINE] {
             let values = group.map(|p| p.of_generator(&after));

@@ -46,8 +46,11 @@ framework-app    egui/eframe desktop editor (wgpu renderer)
   whose audio sits on its own audio lane. Tracks have `muted` and `solo`
   (`Project::lane_active`). Clips can have keyframes per
   setting (`Clip::keyframes`), with times counted from the clip's start;
-  `Clip::transform_at` and `Clip::gain_db_at` give the values that preview and
-  export use. Clips and tracks have a volume in decibels
+  `Clip::transform_at`, `Clip::generator_at` and `Clip::gain_db_at` give the
+  values that preview and export use. Settings made of several values, such as
+  the channels of a colour (`Param::group`), get their keyframes together.
+  `Interpolation` is chosen per keyframe; cutting an eased section in two
+  splits its curve, so the motion stays the same. Clips and tracks have a volume in decibels
   (`gain_db`, -60 = silent to +12; other values than 0 raise the file's format
   version to 9), which `AudioMixer` applies in playback and export. Changing it
   while playing swaps the project in `AudioEngine` instead of restarting audio.

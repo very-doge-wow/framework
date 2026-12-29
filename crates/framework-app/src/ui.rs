@@ -1368,7 +1368,7 @@ impl FrameworkApp {
         let current_generator = generator_ids
             .first()
             .and_then(|&id| self.state.project.clip(id))
-            .and_then(|c| c.generator);
+            .and_then(|c| c.generator_at(self.state.edit_time(c)));
         let picture = &self.state.project.settings;
         // Gradient angles are measured on the picture as it is shown.
         let (frame_width, frame_height) = (picture.width, f64::from(picture.height));
@@ -1513,14 +1513,19 @@ impl FrameworkApp {
                 reset = r.clicked();
                 self.inspector_controls.push(r.rect);
                 if let Some(generator) = &current_generator {
+                    let mut drawing_line = self.drawing_line;
+                    let mut controls = std::mem::take(&mut self.inspector_controls);
                     (generator_edit, generator_active) = generators::controls(
                         ui,
                         generator,
                         picture_size,
                         generator_ids.len() == 1 && self.state.selected_clips.len() == 1,
-                        &mut self.drawing_line,
-                        &mut self.inspector_controls,
+                        &mut drawing_line,
+                        &mut controls,
+                        |ui, param| self.keyframe_icon(ui, &generator_ids, param),
                     );
+                    self.drawing_line = drawing_line;
+                    self.inspector_controls = controls;
                 }
                 if let Some(volume) = volume {
                     ui.add_space(12.0);
@@ -1949,7 +1954,8 @@ impl FrameworkApp {
             }
         }
         if let Some((id, o, l)) = self.gradient_line(&outlines) {
-            let colours = self.state.project.clip(id).and_then(|c| c.generator);
+            let clip = self.state.project.clip(id);
+            let colours = clip.and_then(|c| c.generator_at(self.state.edit_time(c)));
             if let Some(Generator::Gradient { from, to, .. }) = colours {
                 let colour = |c: [u8; 4]| Color32::from_rgb(c[0], c[1], c[2]);
                 canvas::paint_line(&painter, &o, l, (colour(from), colour(to)));
@@ -1967,7 +1973,8 @@ impl FrameworkApp {
         let [id] = self.state.selected_clips[..] else {
             return None;
         };
-        let generator = self.state.project.clip(id)?.generator?;
+        let clip = self.state.project.clip(id)?;
+        let generator = clip.generator_at(self.state.edit_time(clip))?;
         let (_, outline) = outlines.iter().find(|(c, _)| *c == id)?;
         (generator.generator_type() == GeneratorType::Linear)
             .then(|| Some((id, *outline, generator.line()?)))
@@ -3259,7 +3266,7 @@ impl FrameworkApp {
                 Stroke::new(CLIP_EDGE_PX, theme::BG),
                 StrokeKind::Inside,
             );
-            if let Some(generator) = &clip.generator {
+            if let Some(generator) = &clip.generator_at(clip.start) {
                 generators::paint_clip_band(painter, r, generator, active);
             }
             if let Some(asset) = project.sound_of(clip)
