@@ -524,7 +524,11 @@ impl Clip {
     }
 
     /// Adds a keyframe with the value the setting has at timeline time `t`.
+    /// Settings the clip does not have stay without.
     pub fn add_keyframe(&mut self, param: Param, t: Time, tolerance: Time) {
+        if !self.has_setting(param) {
+            return;
+        }
         let value = self.value_at(param, t);
         self.keyframes.set(param, t - self.start, value, tolerance);
     }
@@ -671,6 +675,8 @@ mod tests {
     fn generators_are_animated() {
         let mut c = clip();
         assert_eq!(c.generator_at(s(3.0)), None);
+        c.add_keyframe(Param::ToRed, s(3.0), NEAR);
+        assert!(!c.is_animated(Param::ToRed), "a clip without colours");
         c.update_generator_at(s(3.0), NEAR, |_| unreachable!());
         c.media = None;
         c.generator = Some(Generator::LINEAR_GRADIENT);
