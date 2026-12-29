@@ -157,6 +157,8 @@ pub fn menus() -> Vec<Menu> {
             None,
         ),
         item("Rename lane", T(C::RenameLane(None)), cmd("R")),
+        Entry::Separator,
+        item("Set clip duration…", T(C::SetDuration(None)), None),
     ];
     vec![
         Menu {

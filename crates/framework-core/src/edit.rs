@@ -19,6 +19,21 @@ fn towards(wanted: Time, delta: Time) -> Time {
 /// Far beyond any real timeline, used as "no limit".
 const UNLIMITED: Time = Time::from_flicks(i64::MAX / 4);
 
+/// What keeps a clip from getting longer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DurationLimit {
+    SourceEnd,
+    NextClip,
+}
+
+/// The outcome of [`Project::set_clip_durations`] for a clip or group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DurationSet {
+    pub duration: Time,
+    /// Set when the clips could not get as long as asked for.
+    pub limit: Option<DurationLimit>,
+}
+
 impl Project {
     /// Track and clip index of a clip.
     pub fn locate(&self, id: ClipId) -> Option<(usize, usize)> {
@@ -307,6 +322,69 @@ impl Project {
             self.clip_mut(m)?.duration += delta;
         }
         Ok(end + delta)
+    }
+
+    /// Longest duration a clip can have from its current start. A clip that
+    /// already is longer than that may keep its length.
+    fn longest_duration(&self, id: ClipId) -> Result<(Time, DurationLimit), ProjectError> {
+        let (ti, ci) = self.locate(id).ok_or(ProjectError::UnknownClip(id))?;
+        let clips = &self.tracks[ti].clips;
+        let clip = &clips[ci];
+        let next = clips
+            .get(ci + 1)
+            .map_or(UNLIMITED, |n| n.start - clip.start);
+        let source = self
+            .source_length(clip)
+            .map_or(UNLIMITED, |len| len - clip.source_in);
+        let (longest, limit) = if source <= next {
+            (source, DurationLimit::SourceEnd)
+        } else {
+            (next, DurationLimit::NextClip)
+        };
+        Ok((longest.max(clip.duration), limit))
+    }
+
+    /// Gives the clips and everything grouped with them the same duration,
+    /// at least `min`, by moving their right edges. Clips stop at the next
+    /// clip and the end of their source media, and a group stops where its
+    /// first member does. Returns one entry per group or ungrouped clip.
+    pub fn set_clip_durations(
+        &mut self,
+        ids: &[ClipId],
+        duration: Time,
+        min: Time,
+    ) -> Result<Vec<DurationSet>, ProjectError> {
+        let wanted = duration.max(min);
+        let mut done: HashSet<ClipId> = HashSet::new();
+        let mut plan = Vec::new();
+        for id in ids {
+            if done.contains(id) {
+                continue;
+            }
+            let (mut longest, mut limit) = self.longest_duration(*id)?;
+            let members = self.with_groups(&[*id]);
+            for m in &members {
+                let (l, by) = self.longest_duration(*m)?;
+                if l < longest {
+                    (longest, limit) = (l, by);
+                }
+            }
+            done.extend(&members);
+            let set = DurationSet {
+                duration: wanted.min(longest),
+                limit: (longest < wanted).then_some(limit),
+            };
+            plan.push((members, set));
+        }
+        if plan.is_empty() {
+            return Err(ProjectError::InvalidEdit("no clip selected"));
+        }
+        for (members, set) in &plan {
+            for m in members {
+                self.clip_mut(*m)?.duration = set.duration;
+            }
+        }
+        Ok(plan.into_iter().map(|(_, set)| set).collect())
     }
 
     /// Indices into [`Project::tracks`] of all lanes of a kind, bottom to top
@@ -838,6 +916,75 @@ mod tests {
         assert_eq!(p.trim_end(piece, s(5.0), min).unwrap(), s(6.0));
         assert_eq!(p.trim_start(piece, s(7.0), min).unwrap(), s(6.0) - tiny);
         assert_eq!(p.clip(b).unwrap().start, s(6.0));
+    }
+
+    #[test]
+    fn durations_are_set_from_the_start() {
+        let min = s(0.1);
+        let set = |secs, limit| DurationSet {
+            duration: s(secs),
+            limit,
+        };
+        let (mut p, a, b) = project();
+        // Shorter and longer; the start and source position stay.
+        for secs in [1.5, 5.0] {
+            let done = p.set_clip_durations(&[a], s(secs), min).unwrap();
+            assert_eq!(done, [set(secs, None)]);
+            let clip = p.clip(a).unwrap();
+            assert_eq!(
+                (clip.start, clip.source_in, clip.duration),
+                (s(0.0), s(2.0), s(secs))
+            );
+        }
+        // The image starts at 6 s; without it the source ends after 8 s.
+        let done = p.set_clip_durations(&[a], s(20.0), min).unwrap();
+        assert_eq!(done, [set(6.0, Some(DurationLimit::NextClip))]);
+        let mut q = p.clone();
+        q.remove_clips(&[b], false).unwrap();
+        let done = q.set_clip_durations(&[a], s(20.0), min).unwrap();
+        assert_eq!(done, [set(8.0, Some(DurationLimit::SourceEnd))]);
+        // Stills have no limit, and no clip gets shorter than the minimum.
+        assert_eq!(
+            p.set_clip_durations(&[b], s(900.0), min).unwrap(),
+            [set(900.0, None)]
+        );
+        assert_eq!(
+            p.set_clip_durations(&[b], s(0.0), min).unwrap(),
+            [set(0.1, None)]
+        );
+        // Every clip of a selection gets the length it can have.
+        assert_eq!(
+            p.set_clip_durations(&[a, b], s(7.0), min).unwrap(),
+            [set(6.0, Some(DurationLimit::NextClip)), set(7.0, None)]
+        );
+        let before = p.clone();
+        assert!(p.set_clip_durations(&[], s(1.0), min).is_err());
+        assert!(
+            p.set_clip_durations(&[a, ClipId::new()], s(1.0), min)
+                .is_err()
+        );
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn groups_stop_at_the_first_limit_of_a_member() {
+        let (mut p, a, b) = project();
+        let min = s(0.1);
+        p.group_clips(&[a, b]).unwrap();
+        let done = p.set_clip_durations(&[b, a], s(30.0), min).unwrap();
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].limit, Some(DurationLimit::NextClip));
+        for id in [a, b] {
+            assert_eq!(p.clip(id).unwrap().duration, s(6.0));
+        }
+        p.set_clip_durations(&[a], s(1.0), min).unwrap();
+        assert_eq!(p.clip(b).unwrap().duration, s(1.0));
+        // A clip that is longer than its source keeps its length.
+        p.ungroup_clips(&[a]);
+        p.remove_clips(&[b], false).unwrap();
+        p.tracks[0].clips[0].duration = s(9.0);
+        p.set_clip_durations(&[a], s(20.0), min).unwrap();
+        assert_eq!(p.clip(a).unwrap().duration, s(9.0));
     }
 
     #[test]
