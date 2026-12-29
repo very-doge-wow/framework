@@ -2964,6 +2964,10 @@ impl FrameworkApp {
 
     /// Applies a timeline command from a shortcut, button or context menu.
     pub fn timeline_command(&mut self, command: TimelineCommand) {
+        // Shortcuts and the native menu still arrive while the dialog is open.
+        if self.duration_dialog.is_some() {
+            return;
+        }
         // A name that is being edited counts as entered, so that Undo takes it back.
         if !matches!(command, TimelineCommand::RenameLane(_))
             && let Some(rename) = self.lane_rename.take()
@@ -8019,6 +8023,9 @@ mod tests {
         assert!(app.duration_dialog.is_some());
         frame(&mut app, &ctx, vec![]);
         frame(&mut app, &ctx, vec![Event::Text("0:10".into())]);
+        // Shortcuts do not edit the timeline behind the dialog.
+        frame(&mut app, &ctx, vec![key(egui::Key::T, Modifiers::COMMAND)]);
+        app.timeline_command(TimelineCommand::Delete);
         assert_eq!(app.state.undo_depth(), undo);
         frame(&mut app, &ctx, press(egui::Key::Enter));
         assert!(app.duration_dialog.is_none());
