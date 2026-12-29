@@ -171,12 +171,9 @@ impl Keyframes {
         let Some(key) = keys.get_mut(index) else {
             return;
         };
-        let wanted = after.map_or(t, |hi| t.min(hi));
-        let wanted = before.map_or(wanted, |lo| wanted.max(lo));
-        // Between keyframes closer together than twice the gap it stays put.
-        if after.is_none_or(|hi| wanted <= hi) {
-            key.time = wanted;
-        }
+        // A keyframe that is closer already does not have to move away.
+        let wanted = after.map_or(t, |hi| t.min(hi.max(key.time)));
+        key.time = before.map_or(wanted, |lo| wanted.max(lo.min(key.time)));
         key.value = param.limit(value);
     }
 
@@ -433,6 +430,10 @@ mod tests {
         assert_eq!(to(1, 0.0, 0.5), (s(2.1), 0.5));
         assert_eq!(to(0, 2.05, 0.0), (s(2.0), 0.0));
         assert_eq!(to(9, 0.0, 0.0), (s(6.0), 1.0));
+        // Closer to its neighbours than the gap, it keeps its time.
+        c.keyframes.move_key(Param::Opacity, 1, s(2.1), 0.2, s(5.0));
+        let key = c.keyframes.of(Param::Opacity)[1];
+        assert_eq!((key.time, key.value), (s(2.1), 0.2));
         c.keyframes.move_key(Param::X, 0, s(1.0), 0.0, NEAR);
         assert!(!c.is_animated(Param::X));
     }
