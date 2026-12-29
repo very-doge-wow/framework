@@ -1,5 +1,5 @@
 use crate::generator::Generator;
-use crate::keyframe::Keyframes;
+use crate::keyframe::{Keyframes, Param};
 use crate::settings::ProjectSettings;
 use crate::time::{Rational, Time};
 use serde::{Deserialize, Serialize};
@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 /// Current on-disk project format version. Bump when the schema changes in a
 /// way that older readers cannot handle and add a migration in [`Project::from_json`].
-pub const PROJECT_FORMAT_VERSION: u32 = 10;
+pub const PROJECT_FORMAT_VERSION: u32 = 11;
 /// Version 3 added clip transforms; projects without them are still written as 2.
 const TRANSFORM_FORMAT_VERSION: u32 = 3;
 /// First format version with clip fades.
@@ -24,6 +24,8 @@ const STRETCH_FORMAT_VERSION: u32 = 8;
 const VOLUME_FORMAT_VERSION: u32 = 9;
 /// First format version with keyframes.
 const KEYFRAME_FORMAT_VERSION: u32 = 10;
+/// Oldest version that knows [`Clip::crop`].
+const CROP_FORMAT_VERSION: u32 = 11;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProjectError {
@@ -198,6 +200,40 @@ impl TrackKind {
     }
 }
 
+/// The parts of a picture cut off at its edges, as fractions of its width or
+/// height. The rest stays where it is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Crop {
+    pub left: f64,
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
+}
+
+impl Crop {
+    pub fn is_none(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The same with every value from 0 to 1.
+    pub fn clamped(self) -> Self {
+        let part = |v: f64| {
+            if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+        Self {
+            left: part(self.left),
+            top: part(self.top),
+            right: part(self.right),
+            bottom: part(self.bottom),
+        }
+    }
+}
+
 /// Where and how a video or image clip is drawn on the output frame.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -329,6 +365,8 @@ pub struct Clip {
     /// Settings that change over time instead of having the values above.
     #[serde(default, skip_serializing_if = "Keyframes::is_empty")]
     pub keyframes: Keyframes,
+    #[serde(default, skip_serializing_if = "Crop::is_none")]
+    pub crop: Crop,
 }
 
 impl Clip {
@@ -347,6 +385,7 @@ impl Clip {
             fade_out: Time::ZERO,
             transition_in: None,
             gain_db: 0.0,
+            crop: Crop::default(),
             keyframes: Keyframes::default(),
         }
     }
@@ -603,7 +642,10 @@ impl Project {
         let mut value = serde_json::to_value(self)?;
         let has_volume =
             self.tracks.iter().any(|t| t.gain_db != 0.0) || clips().any(|c| c.gain_db != 0.0);
-        value["format_version"] = if clips().any(|c| !c.keyframes.is_empty()) {
+        let crops = |c: &Clip| !c.crop.is_none() || Param::CROP.iter().any(|p| c.is_animated(*p));
+        value["format_version"] = if clips().any(crops) {
+            CROP_FORMAT_VERSION
+        } else if clips().any(|c| !c.keyframes.is_empty()) {
             KEYFRAME_FORMAT_VERSION
         } else if has_volume {
             VOLUME_FORMAT_VERSION

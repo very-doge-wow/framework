@@ -46,7 +46,7 @@ framework-app    egui/eframe desktop editor (wgpu renderer)
   whose audio sits on its own audio lane. Tracks have `muted` and `solo`
   (`Project::lane_active`). Clips can have keyframes per
   setting (`Clip::keyframes`), with times counted from the clip's start;
-  `Clip::transform_at`, `Clip::generator_at` and `Clip::gain_db_at` give the
+  `Clip::transform_at`, `Clip::crop_at`, `Clip::generator_at` and `Clip::gain_db_at` give the
   values that preview and export use. Settings made of several values, such as
   the channels of a colour (`Param::group`), get their keyframes together.
   `Interpolation` is chosen per keyframe; cutting an eased section in two
@@ -133,7 +133,8 @@ framework-app    egui/eframe desktop editor (wgpu renderer)
   `framework-cli self-test`).
 
 The compositor runs on the CPU. A later step moves it to wgpu (still shared
-by preview and export) and adds crop.
+by preview and export). `Clip::crop` cuts whole picture pixels off the edges
+and leaves the rest in place (format version 11).
 
 ### framework-app
 
