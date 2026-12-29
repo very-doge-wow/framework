@@ -3,7 +3,7 @@
 use super::{FrameworkApp, HEADER_WIDTH, SNAP_PX, volume_text};
 use crate::theme;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, vec2};
-use framework_core::{Clip, ClipId, Interpolation, Param, Time};
+use framework_core::{Clip, ClipId, Interpolation, Keyframe, Param, Time};
 
 pub(super) const LANE_HEIGHT: f32 = 64.0;
 /// Lanes shown at once; more are reached by scrolling.
@@ -25,11 +25,20 @@ pub(super) enum KeyState {
 struct Key {
     clip: ClipId,
     param: Param,
-    index: usize,
+    /// Unlike an index, it still means the same one after others are added.
+    time: Time,
+}
+
+impl Key {
+    fn index(self, clip: &Clip) -> Option<usize> {
+        let keys = clip.keyframes.of(self.param);
+        keys.iter().position(|k| k.time == self.time)
+    }
 }
 
 struct KeyDrag {
     key: Key,
+    index: usize,
     from: Pos2,
     time: Time,
     value: f64,
@@ -226,7 +235,7 @@ impl FrameworkApp {
             return false;
         };
         let clip = self.state.project.clip(key.clip);
-        if clip.is_none_or(|c| c.keyframes.of(key.param).len() <= key.index) {
+        if clip.and_then(|c| key.index(c)).is_none() {
             return false;
         }
         self.remove_key(key);
@@ -240,7 +249,9 @@ impl FrameworkApp {
     fn remove_key(&mut self, key: Key) {
         self.keyframes.selected = None;
         self.state.edit_clip("Removed keyframe", key.clip, |c| {
-            c.remove_keyframe(key.param, key.index);
+            if let Some(index) = key.index(c) {
+                c.remove_keyframe(key.param, index);
+            }
         });
         self.keyframes_changed(key.param);
     }
@@ -381,8 +392,7 @@ impl FrameworkApp {
         }
     }
 
-    fn key_pos(&self, body: Rect, range: (f64, f64), clip: &Clip, key: Key) -> Option<Pos2> {
-        let k = clip.keyframes.of(key.param).get(key.index)?;
+    fn key_pos(&self, body: Rect, range: (f64, f64), clip: &Clip, k: &Keyframe) -> Option<Pos2> {
         let shown = k.time >= Time::ZERO && k.time <= clip.duration;
         let x = body.left() + self.state.time_to_x(clip.start + k.time);
         shown.then(|| Pos2::new(x, y_of(body, range, k.value)))
@@ -397,16 +407,15 @@ impl FrameworkApp {
         param: Param,
         p: Pos2,
     ) -> Option<Key> {
-        (0..clip.keyframes.of(param).len())
-            .map(|index| Key {
-                clip: clip.id,
-                param,
-                index,
-            })
-            .filter_map(|key| Some((key, self.key_pos(body, range, clip, key)?.distance(p))))
+        let keys = clip.keyframes.of(param).iter();
+        keys.filter_map(|k| Some((k.time, self.key_pos(body, range, clip, k)?.distance(p))))
             .filter(|(_, d)| *d <= HIT_PX)
             .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(key, _)| key)
+            .map(|(time, _)| Key {
+                clip: clip.id,
+                param,
+                time,
+            })
     }
 
     /// The frame closest to `t`.
@@ -450,11 +459,13 @@ impl FrameworkApp {
         let clicked = pointer.map(|p| (p, time(p), on_line(p)));
         if response.drag_started()
             && let Some((from, key)) = pressed
+            && let Some(index) = key.index(&clip)
         {
-            let start = clip.keyframes.of(param)[key.index];
+            let start = clip.keyframes.of(param)[index];
             self.keyframes.selected = Some(key);
             self.keyframes.drag = Some(KeyDrag {
                 key,
+                index,
                 from,
                 time: start.time,
                 value: start.value,
@@ -483,10 +494,11 @@ impl FrameworkApp {
                     });
                     let clip = self.state.project.clip(id);
                     let index = clip.and_then(|c| c.keyframes.index_near(param, relative, near));
+                    let keys = clip.map_or(&[][..], |c| c.keyframes.of(param));
                     self.keyframes.selected = index.map(|index| Key {
                         clip: id,
                         param,
-                        index,
+                        time: keys[index].time,
                     });
                     self.keyframes_changed(param);
                 }
@@ -511,13 +523,13 @@ impl FrameworkApp {
             .menu
             .filter(|k| k.clip == clip.id && k.param == param);
         if let Some(key) = key
-            && let Some(current) = keys.get(key.index)
+            && let Some(index) = key.index(clip)
         {
             if ui.button("Remove keyframe").clicked() {
                 self.remove_key(key);
                 ui.close();
             }
-            let mut hold = current.interpolation == Interpolation::Hold;
+            let mut hold = keys[index].interpolation == Interpolation::Hold;
             if ui
                 .checkbox(&mut hold, "Hold value until the next keyframe")
                 .changed()
@@ -528,7 +540,7 @@ impl FrameworkApp {
                     Interpolation::Linear
                 };
                 self.state.edit_clip("Changed keyframe", clip.id, |c| {
-                    c.keyframes.set_interpolation(param, key.index, to);
+                    c.keyframes.set_interpolation(param, index, to);
                 });
                 self.keyframes_changed(param);
                 ui.close();
@@ -582,14 +594,18 @@ impl FrameworkApp {
             time = (t - clip.start).max(Time::ZERO).min(clip.duration);
         }
         let value = d.value - f64::from(moved.y) * value_per_px(body, d.range);
-        let index = d.key.index;
+        let index = d.index;
         let gap = self.state.min_clip_length();
         let Ok(clip) = self.state.project.clip_mut(clip.id) else {
             return;
         };
         let before = clip.keyframes.of(param).get(index).copied();
         clip.keyframes.move_key(param, index, time, value, gap);
-        if clip.keyframes.of(param).get(index).copied() != before {
+        let after = clip.keyframes.of(param).get(index).copied();
+        if let (Some(selected), Some(k)) = (&mut self.keyframes.selected, after) {
+            selected.time = k.time;
+        }
+        if after != before {
             self.keyframes_changed(param);
         }
     }
@@ -623,13 +639,13 @@ impl FrameworkApp {
             });
             painter.line(line.collect(), Stroke::new(1.5, color));
         }
-        for (index, k) in clip.keyframes.of(param).iter().enumerate() {
+        for k in clip.keyframes.of(param) {
             let key = Key {
                 clip: id,
                 param,
-                index,
+                time: k.time,
             };
-            let Some(p) = self.key_pos(body, range, clip, key) else {
+            let Some(p) = self.key_pos(body, range, clip, k) else {
                 continue;
             };
             let selected = self.keyframes.selected == Some(key);
@@ -888,6 +904,23 @@ mod tests {
         clip.start = frame_at(95);
         let clip = app.state.project.clip(id).unwrap();
         assert_eq!(app.state.edit_time(clip), frame_at(95));
+    }
+
+    #[test]
+    fn a_selected_keyframe_stays_selected_when_others_are_added() {
+        let (ctx, mut app, id) = app_with_image();
+        let param = Param::Opacity;
+        app.keyframe_action(&[id], (id, param), IconAction::Add);
+        frame(&mut app, &ctx, vec![]);
+        let lane = body(&app, param);
+        click_at(&mut app, &ctx, pos2(lane.left() + 100.0, lane.top() + PAD));
+        app.state.playhead = Time::ZERO;
+        app.state.begin_gesture();
+        app.state.update_transforms(&[id], |t| t.opacity = 0.5);
+        app.state.end_gesture("opacity");
+        assert_eq!(keys(&app, id, param), [(0.0, 0.5), (1.0, 1.0)]);
+        press(&mut app, &ctx, egui::Key::Delete);
+        assert_eq!(keys(&app, id, param), [(0.0, 0.5)]);
     }
 
     #[test]
