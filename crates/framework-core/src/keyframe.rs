@@ -153,7 +153,7 @@ pub enum Interpolation {
     /// Starts and ends slowly.
     EaseInOut,
     /// A cubic Bézier curve from `[0, 0]` to `[1, 1]` with the control points
-    /// `[x1, y1, x2, y2]`; x is the time and y the value, all from 0 to 1.
+    /// `[x1, y1, x2, y2]`; x is the time and y the value, usually from 0 to 1.
     Bezier([f64; 4]),
 }
 
@@ -197,7 +197,7 @@ impl Interpolation {
         let (yl, yr, y) = parts(y1, y2);
         let part = |v: f64, from: f64, to: f64| {
             if to - from > 1e-12 {
-                ((v - from) / (to - from)).clamp(0.0, 1.0)
+                (v - from) / (to - from)
             } else {
                 0.0
             }
@@ -221,10 +221,12 @@ impl Interpolation {
     /// The same with control points in their valid range.
     fn clamped(self) -> Self {
         match self {
-            Self::Bezier(c) if c.iter().all(|v| v.is_finite()) => {
-                Self::Bezier(c.map(|v| v.clamp(0.0, 1.0)))
+            Self::Bezier(c) if !c.iter().all(|v| v.is_finite()) => Self::Linear,
+            // Parts of a curve may have points outside, as long as neither
+            // the time nor the value turns back.
+            Self::Bezier([x1, y1, x2, y2]) if !(rises(x1, x2) && rises(y1, y2)) => {
+                Self::Bezier([x1, y1, x2, y2].map(|v| v.clamp(0.0, 1.0)))
             }
-            Self::Bezier(_) => Self::Linear,
             other => other,
         }
     }
@@ -238,6 +240,12 @@ impl Interpolation {
 fn bezier(c1: f64, c2: f64, s: f64) -> f64 {
     let r = 1.0 - s;
     3.0 * r * r * s * c1 + 3.0 * r * s * s * c2 + s * s * s
+}
+
+/// Whether such a curve never runs backwards, from its derivative.
+fn rises(c1: f64, c2: f64) -> bool {
+    let (start, middle, end) = (c1, c2 - c1, 1.0 - c2);
+    start >= -1e-9 && end >= -1e-9 && middle >= -(start * end).max(0.0).sqrt() - 1e-9
 }
 
 /// The parameter at which such a curve reaches `x`; it never runs backwards.
@@ -826,6 +834,8 @@ mod tests {
             (5.0, Interpolation::EaseIn),
             (6.5, Interpolation::EaseInOut),
             (7.5, steep),
+            (5.0, Interpolation::Bezier([1.0, 1.0, 0.0, 0.0])),
+            (6.5, Interpolation::Bezier([0.9, 1.0, 0.1, 0.0])),
         ] {
             let mut whole = clip();
             whole.keyframes.set_interpolation(Param::Opacity, 0, how);
