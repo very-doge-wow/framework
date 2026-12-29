@@ -44,6 +44,15 @@ struct KeyDrag {
     value: f64,
     /// Kept while dragging, so that the lane does not move under the pointer.
     range: (f64, f64),
+    /// The keyframe that follows while width and height are locked together.
+    linked: Option<LinkedKey>,
+}
+
+struct LinkedKey {
+    param: Param,
+    index: usize,
+    /// Its value relative to the dragged keyframe's.
+    ratio: f64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -194,15 +203,18 @@ impl FrameworkApp {
         }
     }
 
+    /// Locked together, width and height also get their keyframes together.
+    fn linked(&self, param: Param) -> Option<Param> {
+        match param {
+            Param::Width if self.keep_proportions => Some(Param::Height),
+            Param::Height if self.keep_proportions => Some(Param::Width),
+            _ => None,
+        }
+    }
+
     fn keyframe_action(&mut self, ids: &[ClipId], lane: (ClipId, Param), action: IconAction) {
         let param = lane.1;
-        // Locked together, width and height also get their keyframes together.
-        let params = match param {
-            Param::Width | Param::Height if self.keep_proportions => {
-                vec![Param::Width, Param::Height]
-            }
-            _ => vec![param],
-        };
+        let params: Vec<Param> = [param].into_iter().chain(self.linked(param)).collect();
         let open = self.keyframes.lanes.contains(&lane);
         match action {
             IconAction::ToggleLane if open => self.keyframes.lanes.retain(|l| *l != lane),
@@ -248,9 +260,13 @@ impl FrameworkApp {
 
     fn remove_key(&mut self, key: Key) {
         self.keyframes.selected = None;
+        let near = self.state.keyframe_tolerance();
+        let linked = self.linked(key.param);
         self.state.edit_clip("Removed keyframe", key.clip, |c| {
-            if let Some(index) = key.index(c) {
-                c.remove_keyframe(key.param, index);
+            for param in [key.param].into_iter().chain(linked) {
+                if let Some(index) = c.keyframes.index_near(param, key.time, near) {
+                    c.remove_keyframe(param, index);
+                }
             }
         });
         self.keyframes_changed(key.param);
@@ -462,6 +478,16 @@ impl FrameworkApp {
             && let Some(index) = key.index(&clip)
         {
             let start = clip.keyframes.of(param)[index];
+            let near = self.state.keyframe_tolerance();
+            let linked = self.linked(param).and_then(|param| {
+                let index = clip.keyframes.index_near(param, start.time, near)?;
+                let ratio = clip.keyframes.of(param)[index].value / start.value;
+                Some(LinkedKey {
+                    param,
+                    index,
+                    ratio,
+                })
+            });
             self.keyframes.selected = Some(key);
             self.keyframes.drag = Some(KeyDrag {
                 key,
@@ -470,6 +496,7 @@ impl FrameworkApp {
                 time: start.time,
                 value: start.value,
                 range,
+                linked,
             });
             self.state.begin_gesture();
         } else if (response.clicked() || response.double_clicked())
@@ -489,7 +516,13 @@ impl FrameworkApp {
                 Some(value) => {
                     let near = self.state.keyframe_tolerance();
                     let relative = t - clip.start;
+                    let linked = self.linked(param);
                     self.state.edit_clip("Added keyframe", id, |c| {
+                        let factor = value / c.value_at(param, t);
+                        if let Some(linked) = linked {
+                            let value = c.value_at(linked, t) * factor;
+                            c.keyframes.set(linked, relative, value, near);
+                        }
                         c.keyframes.set(param, relative, value, near);
                     });
                     let clip = self.state.project.clip(id);
@@ -539,8 +572,15 @@ impl FrameworkApp {
                 } else {
                     Interpolation::Linear
                 };
+                let near = self.state.keyframe_tolerance();
+                let linked = self.linked(param);
                 self.state.edit_clip("Changed keyframe", clip.id, |c| {
                     c.keyframes.set_interpolation(param, index, to);
+                    if let Some(linked) = linked
+                        && let Some(index) = c.keyframes.index_near(linked, key.time, near)
+                    {
+                        c.keyframes.set_interpolation(linked, index, to);
+                    }
                 });
                 self.keyframes_changed(param);
                 ui.close();
@@ -602,6 +642,10 @@ impl FrameworkApp {
         let before = clip.keyframes.of(param).get(index).copied();
         clip.keyframes.move_key(param, index, time, value, gap);
         let after = clip.keyframes.of(param).get(index).copied();
+        if let (Some(l), Some(k)) = (&d.linked, after) {
+            clip.keyframes
+                .move_key(l.param, l.index, k.time, k.value * l.ratio, gap);
+        }
         if let (Some(selected), Some(k)) = (&mut self.keyframes.selected, after) {
             selected.time = k.time;
         }
@@ -921,6 +965,44 @@ mod tests {
         assert_eq!(keys(&app, id, param), [(0.0, 0.5), (1.0, 1.0)]);
         press(&mut app, &ctx, egui::Key::Delete);
         assert_eq!(keys(&app, id, param), [(0.0, 0.5)]);
+    }
+
+    #[test]
+    fn width_and_height_locked_together_are_changed_together_in_a_lane() {
+        let (ctx, mut app, id) = app_with_image();
+        let (w, h) = (Param::Width, Param::Height);
+        app.state.project.clip_mut(id).unwrap().transform.aspect = 0.5;
+        app.keyframe_action(&[id], (id, w), IconAction::ToggleLane);
+        frame(&mut app, &ctx, vec![]);
+        let lane = body(&app, w);
+        let range = value_range(app.state.project.clip(id).unwrap(), w);
+        let on_line = pos2(lane.left() + 100.0, y_of(lane, range, 1.0));
+        click_at(&mut app, &ctx, on_line);
+        assert_eq!(keys(&app, id, w), [(1.0, 1.0)]);
+        assert_eq!(keys(&app, id, h), [(1.0, 0.5)]);
+        drag(&mut app, &ctx, on_line, on_line + vec2(100.0, -10.0));
+        let clip = app.state.project.clip(id).unwrap();
+        let (wide, high) = (clip.keyframes.of(w)[0], clip.keyframes.of(h)[0]);
+        assert!(wide.value > 1.05);
+        assert!((high.value / wide.value - 0.5).abs() < 1e-9);
+        assert_eq!((wide.time, high.time), (Time::from_seconds(2.0), wide.time));
+        assert_eq!(app.state.undo_depth(), 2);
+        // Each can still be changed alone when they are not locked.
+        app.keep_proportions = false;
+        let range = value_range(clip, w);
+        let key = pos2(lane.left() + 200.0, y_of(lane, range, wide.value));
+        for _ in 0..30 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        drag(&mut app, &ctx, key, key + vec2(50.0, 0.0));
+        let clip = app.state.project.clip(id).unwrap();
+        assert_eq!(clip.keyframes.of(w)[0].time, Time::from_seconds(2.5));
+        assert_eq!(clip.keyframes.of(h)[0], high);
+        app.state.undo();
+        app.keep_proportions = true;
+        click_at(&mut app, &ctx, key);
+        press(&mut app, &ctx, egui::Key::Delete);
+        assert!(app.state.project.clip(id).unwrap().keyframes.is_empty());
     }
 
     #[test]
