@@ -47,7 +47,7 @@ impl Project {
         self.locate(id).map(|(t, c)| &self.tracks[t].clips[c])
     }
 
-    fn clip_mut(&mut self, id: ClipId) -> Result<&mut Clip, ProjectError> {
+    pub fn clip_mut(&mut self, id: ClipId) -> Result<&mut Clip, ProjectError> {
         let (t, c) = self.locate(id).ok_or(ProjectError::UnknownClip(id))?;
         Ok(&mut self.tracks[t].clips[c])
     }
@@ -151,8 +151,9 @@ impl Project {
             }
             let mut right = clip.clone();
             right.id = ClipId::new();
-            right.start = at;
-            right.source_in = clip.source_time(at);
+            right.skip_start(at - clip.start);
+            right.cut_keyframes_before_start();
+            clip.cut_keyframes_after(at);
             right.duration = clip.end() - at;
             right.group = clip.group.map(|g| *groups.entry(g).or_default());
             right.fade_in = Time::ZERO;
@@ -212,8 +213,7 @@ impl Project {
         let delta = towards(t - start, (t - start).min(upper).max(lower));
         for m in members {
             let clip = self.clip_mut(m)?;
-            clip.start += delta;
-            clip.source_in += delta;
+            clip.skip_start(delta);
             clip.duration -= delta;
         }
         Ok(start + delta)
@@ -531,8 +531,7 @@ impl Project {
                 ));
             }
             if start {
-                clip.start += by;
-                clip.source_in += by;
+                clip.skip_start(by);
             }
             clip.duration -= by;
         }

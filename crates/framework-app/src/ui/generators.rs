@@ -3,7 +3,7 @@
 
 use super::{FrameworkApp, HEADER_WIDTH, PLANNED_GENERATORS, TimelineCommand, planned_list, theme};
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
-use framework_core::{Generator, GeneratorCategory, GeneratorType, Rgba, Time, TrackId};
+use framework_core::{Generator, GeneratorCategory, GeneratorType, Param, Rgba, Time, TrackId};
 
 /// Drag-and-drop payload of a generator from the Generators browser.
 pub(super) struct GeneratorPayload(pub GeneratorType);
@@ -104,7 +104,14 @@ pub(super) fn controls(
     line_editable: bool,
     drawing_line: &mut bool,
     rects: &mut Vec<Rect>,
+    mut keyframe_icon: impl FnMut(&mut egui::Ui, Param),
 ) -> (Option<GeneratorEdit>, bool) {
+    let mut label = |ui: &mut egui::Ui, param: Param, text: &str| {
+        ui.horizontal(|ui| {
+            keyframe_icon(ui, param);
+            ui.label(text);
+        });
+    };
     let mut edit = None;
     let mut active = ui.ctx().any_popup_open();
     ui.add_space(10.0);
@@ -131,23 +138,25 @@ pub(super) fn controls(
             ui.end_row();
 
             let gradient = current.end_colour().is_some();
-            ui.label(if gradient { "From" } else { "Colour" });
+            let name = if gradient { "From" } else { "Colour" };
+            label(ui, Param::FromRed, name);
             let mut from = current.primary_colour();
             let r = ui.color_edit_button_srgba_unmultiplied(&mut from);
             active |= r.dragged() || r.has_focus();
             rects.push(r.rect);
-            if from != current.primary_colour() {
+            // The picker rounds translucent colours without being used.
+            if r.changed() {
                 edit = Some(GeneratorEdit::From(from));
             }
             ui.end_row();
 
             if let Some(end) = current.end_colour() {
-                ui.label("To");
+                label(ui, Param::ToRed, "To");
                 let mut to = end;
                 let r = ui.color_edit_button_srgba_unmultiplied(&mut to);
                 active |= r.dragged() || r.has_focus();
                 rects.push(r.rect);
-                if to != end {
+                if r.changed() {
                     edit = Some(GeneratorEdit::To(to));
                 }
                 ui.end_row();
@@ -172,7 +181,7 @@ pub(super) fn controls(
                 }
                 ui.end_row();
 
-                ui.label("Line");
+                label(ui, Param::StartX, "Line");
                 ui.horizontal(|ui| {
                     let r = ui
                         .button("Fit")
