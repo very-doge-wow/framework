@@ -13,6 +13,14 @@ const HIT_PX: f32 = 7.0;
 /// Space between the edges of a lane and the ends of its value range.
 const PAD: f32 = 9.0;
 
+const PRESETS: [(&str, Interpolation); 5] = [
+    ("Linear", Interpolation::Linear),
+    ("Hold value", Interpolation::Hold),
+    ("Ease in", Interpolation::EaseIn),
+    ("Ease out", Interpolation::EaseOut),
+    ("Ease in and out", Interpolation::EaseInOut),
+];
+
 /// Where the playhead is in the animation of a setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum KeyState {
@@ -562,16 +570,21 @@ impl FrameworkApp {
                 self.remove_key(key);
                 ui.close();
             }
-            let mut hold = keys[index].interpolation == Interpolation::Hold;
-            if ui
-                .checkbox(&mut hold, "Hold value until the next keyframe")
-                .changed()
-            {
-                let to = if hold {
-                    Interpolation::Hold
-                } else {
-                    Interpolation::Linear
-                };
+            ui.separator();
+            ui.label(egui::RichText::new("Until the next keyframe").small());
+            let current = keys[index].interpolation;
+            let mut chosen = None;
+            for (label, to) in PRESETS {
+                if ui.radio(current == to, label).clicked() {
+                    chosen = Some(to);
+                }
+            }
+            let custom = matches!(current, Interpolation::Bezier(_));
+            if ui.radio(custom, "Custom curve").clicked() && !custom {
+                let curve = current.curve().unwrap_or([0.25, 0.25, 0.75, 0.75]);
+                chosen = Some(Interpolation::Bezier(curve));
+            }
+            if let Some(to) = chosen {
                 let near = self.state.keyframe_tolerance();
                 let linked = self.linked(param);
                 self.state.edit_clip("Changed keyframe", clip.id, |c| {
@@ -1019,7 +1032,7 @@ mod tests {
         let key = pos2(lane.left() + 100.0, lane.center().y);
         right_click(&mut app, &ctx, key);
         assert!(app.keyframes.menu.is_some());
-        click_at(&mut app, &ctx, key + vec2(30.0, 48.0));
+        click_at(&mut app, &ctx, key + vec2(30.0, 90.0));
         let clip = app.state.project.clip(id).unwrap();
         let hold = clip.keyframes.of(param)[0].interpolation;
         assert_eq!(hold, Interpolation::Hold);

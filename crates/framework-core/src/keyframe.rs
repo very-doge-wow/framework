@@ -67,19 +67,119 @@ impl Param {
 }
 
 /// How the value gets from one keyframe to the next.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Interpolation {
     #[default]
     Linear,
     /// Stays until the next keyframe.
     Hold,
+    /// Starts slowly.
+    EaseIn,
+    /// Ends slowly.
+    EaseOut,
+    /// Starts and ends slowly.
+    EaseInOut,
+    /// A cubic Bézier curve from `[0, 0]` to `[1, 1]` with the control points
+    /// `[x1, y1, x2, y2]`; x is the time and y the value, all from 0 to 1.
+    Bezier([f64; 4]),
 }
 
 impl Interpolation {
+    /// The control points of its curve, `None` when it has none.
+    pub fn curve(self) -> Option<[f64; 4]> {
+        match self {
+            Self::Linear | Self::Hold => None,
+            Self::EaseIn => Some([0.42, 0.0, 1.0, 1.0]),
+            Self::EaseOut => Some([0.0, 0.0, 0.58, 1.0]),
+            Self::EaseInOut => Some([0.42, 0.0, 0.58, 1.0]),
+            Self::Bezier(points) => Some(points),
+        }
+    }
+
+    /// How much of the change has happened after the part `p` of the time.
+    fn progress(self, p: f64) -> f64 {
+        match (self, self.curve()) {
+            (Self::Hold, _) => 0.0,
+            (_, None) => p,
+            (_, Some([x1, y1, x2, y2])) => bezier(y1, y2, curve_parameter(x1, x2, p)),
+        }
+    }
+
+    /// The curves before and after the part `p` of the time, which together
+    /// are the same as this one.
+    fn split(self, p: f64) -> (Self, Self) {
+        let Some([x1, y1, x2, y2]) = self.curve() else {
+            return (self, self);
+        };
+        let s = curve_parameter(x1, x2, p);
+        // De Casteljau: the control points of both parts, then the point between them.
+        let parts = |a: f64, b: f64| {
+            let middle = a + (b - a) * s;
+            let left = (a * s, a * s + (middle - a * s) * s);
+            let last = b + (1.0 - b) * s;
+            let right = (middle + (last - middle) * s, last);
+            (left, right, left.1 + (right.0 - left.1) * s)
+        };
+        let (xl, xr, x) = parts(x1, x2);
+        let (yl, yr, y) = parts(y1, y2);
+        let part = |v: f64, from: f64, to: f64| {
+            if to - from > 1e-12 {
+                ((v - from) / (to - from)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+        let left = [xl.0, yl.0, xl.1, yl.1];
+        let right = [xr.0, yr.0, xr.1, yr.1];
+        let scaled = |c: [f64; 4], from: (f64, f64), to: (f64, f64)| {
+            Self::Bezier([
+                part(c[0], from.0, to.0),
+                part(c[1], from.1, to.1),
+                part(c[2], from.0, to.0),
+                part(c[3], from.1, to.1),
+            ])
+        };
+        (
+            scaled(left, (0.0, 0.0), (x, y)),
+            scaled(right, (x, y), (1.0, 1.0)),
+        )
+    }
+
+    /// The same with control points in their valid range.
+    fn clamped(self) -> Self {
+        match self {
+            Self::Bezier(c) if c.iter().all(|v| v.is_finite()) => {
+                Self::Bezier(c.map(|v| v.clamp(0.0, 1.0)))
+            }
+            Self::Bezier(_) => Self::Linear,
+            other => other,
+        }
+    }
+
     fn is_default(&self) -> bool {
         *self == Self::default()
     }
+}
+
+/// One coordinate of a cubic Bézier curve from 0 to 1 at its parameter `s`.
+fn bezier(c1: f64, c2: f64, s: f64) -> f64 {
+    let r = 1.0 - s;
+    3.0 * r * r * s * c1 + 3.0 * r * s * s * c2 + s * s * s
+}
+
+/// The parameter at which such a curve reaches `x`; it never runs backwards.
+fn curve_parameter(x1: f64, x2: f64, x: f64) -> f64 {
+    let (mut lo, mut hi) = (0.0, 1.0);
+    for _ in 0..50 {
+        let middle = (lo + hi) / 2.0;
+        if bezier(x1, x2, middle) < x {
+            lo = middle;
+        } else {
+            hi = middle;
+        }
+    }
+    (lo + hi) / 2.0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -119,11 +219,11 @@ impl Keyframes {
             return keys.first().map(|k| k.value);
         };
         Some(match keys.get(next) {
-            Some(to) if from.interpolation == Interpolation::Linear => {
+            Some(to) => {
                 let p = (t - from.time).as_seconds() / (to.time - from.time).as_seconds();
-                from.value + (to.value - from.value) * p
+                from.value + (to.value - from.value) * from.interpolation.progress(p)
             }
-            _ => from.value,
+            None => from.value,
         })
     }
 
@@ -182,7 +282,7 @@ impl Keyframes {
 
     pub fn set_interpolation(&mut self, param: Param, index: usize, to: Interpolation) {
         if let Some(key) = self.0.get_mut(&param).and_then(|k| k.get_mut(index)) {
-            key.interpolation = to;
+            key.interpolation = to.clamped();
         }
     }
 
@@ -193,6 +293,7 @@ impl Keyframes {
             keys.dedup_by_key(|k| k.time);
             for key in keys {
                 key.value = param.limit(key.value);
+                key.interpolation = key.interpolation.clamped();
             }
         }
         self.0.retain(|_, keys| !keys.is_empty());
@@ -336,6 +437,13 @@ impl Clip {
                 Some(k) if k.interpolation == Interpolation::Hold => k.value,
                 _ => self.value_at(param, at),
             };
+            let after = keys.iter().find(|k| k.time >= relative);
+            // The two halves of the curve that is cut in between.
+            let halves = before.zip(after).map(|(from, to)| {
+                let length = (to.time - from.time).as_seconds();
+                let p = (relative - from.time).as_seconds() / length;
+                from.interpolation.split(p)
+            });
             let kept = keys.iter().copied().filter(|k| keep(k, relative));
             let mut kept: Vec<Keyframe> = kept.collect();
             if kept.is_empty() {
@@ -345,7 +453,11 @@ impl Clip {
             }
             if kept.iter().all(|k| k.time != relative) {
                 let index = kept.partition_point(|k| k.time < relative);
-                let interpolation = before.map_or(Interpolation::Linear, |k| k.interpolation);
+                let last = index.checked_sub(1).and_then(|i| kept.get_mut(i));
+                if let (Some(last), Some((left, _))) = (last, halves) {
+                    last.interpolation = left;
+                }
+                let interpolation = halves.map_or(Interpolation::Linear, |(_, right)| right);
                 let edge = Keyframe {
                     time: relative,
                     value,
@@ -395,6 +507,34 @@ mod tests {
         // Moving the clip takes them along.
         c.start = s(3.0);
         assert_eq!(opacities(&c, &[8.9, 9.0]), [0.0, 1.0]);
+    }
+
+    #[test]
+    fn eased_keyframes() {
+        let mut c = clip();
+        let mut at = |to, times: &[f64]| {
+            c.keyframes.set_interpolation(Param::Opacity, 0, to);
+            opacities(&c, times)
+        };
+        let times = [4.0, 5.0, 6.0, 7.0, 8.0];
+        let slow_start = at(Interpolation::EaseIn, &times);
+        let slow_end = at(Interpolation::EaseOut, &times);
+        let both = at(Interpolation::EaseInOut, &times);
+        assert!(slow_start[1] < 0.15 && slow_end[1] > 0.35, "{slow_start:?}");
+        assert!(both[1] < 0.2 && both[3] > 0.8 && both[2] == 0.5, "{both:?}");
+        for values in [slow_start, slow_end, both] {
+            assert_eq!((values[0], values[4]), (0.0, 1.0));
+        }
+        // Control points off the curve's range are brought back into it.
+        at(Interpolation::Bezier([-1.0, 0.5, 9.0, 1.0]), &times);
+        assert_eq!(
+            c.keyframes.of(Param::Opacity)[0].interpolation,
+            Interpolation::Bezier([0.0, 0.5, 1.0, 1.0])
+        );
+        let bad = Interpolation::Bezier([f64::NAN; 4]);
+        c.keyframes.set_interpolation(Param::Opacity, 0, bad);
+        let now = c.keyframes.of(Param::Opacity)[0].interpolation;
+        assert_eq!(now, Interpolation::Linear);
     }
 
     #[test]
@@ -477,13 +617,19 @@ mod tests {
     fn splits_and_trims_keep_the_motion() {
         let mut p = Project::new("t");
         p.add_track(TrackKind::Video);
-        for (at, hold) in [(6.0, false), (6.0, true), (3.0, false), (9.0, false)] {
+        let (linear, hold) = (Interpolation::Linear, Interpolation::Hold);
+        let steep = Interpolation::Bezier([1.0, 0.0, 1.0, 0.0]);
+        for (at, how) in [
+            (6.0, linear),
+            (6.0, hold),
+            (3.0, linear),
+            (9.0, linear),
+            (5.0, Interpolation::EaseIn),
+            (6.5, Interpolation::EaseInOut),
+            (7.5, steep),
+        ] {
             let mut whole = clip();
-            if hold {
-                whole
-                    .keyframes
-                    .set_interpolation(Param::Opacity, 0, Interpolation::Hold);
-            }
+            whole.keyframes.set_interpolation(Param::Opacity, 0, how);
             p.tracks[0].clips = vec![whole.clone()];
             let right = p.split_clips(&[whole.id], s(at))[0];
             for i in 0..20 {
@@ -491,7 +637,7 @@ mod tests {
                 let part = p.tracks[0].clip_at(t).unwrap();
                 assert_eq!(part.id == right, t >= s(at));
                 let values = [part, &whole].map(|c| c.value_at(Param::Opacity, t));
-                assert!((values[0] - values[1]).abs() < 1e-9, "{at} {hold} {t}");
+                assert!((values[0] - values[1]).abs() < 1e-6, "{at} {how:?} {t}");
             }
             let counts: Vec<_> = p.tracks[0]
                 .clips
