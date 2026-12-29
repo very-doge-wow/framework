@@ -94,6 +94,9 @@ pub(super) fn label(param: Param) -> &'static str {
         Param::Rotation => "Rotation",
         Param::Opacity => "Opacity",
         Param::Volume => "Volume",
+        Param::FromRed | Param::FromGreen | Param::FromBlue | Param::FromAlpha => "Colour",
+        Param::ToRed | Param::ToGreen | Param::ToBlue | Param::ToAlpha => "End colour",
+        Param::StartX | Param::StartY | Param::EndX | Param::EndY => "Gradient line",
     }
 }
 
@@ -118,6 +121,13 @@ fn value_range(clip: &Clip, param: Param) -> (f64, f64) {
     let (lo, hi) = values.fold((plain, plain), |(lo, hi), v| (lo.min(v), hi.max(v)));
     let space = ((hi - lo) * 0.25).max(space);
     ((lo - space).max(limits.0), (hi + space).min(limits.1))
+}
+
+/// The closest value to `value` for a width or height with which the other
+/// one, `ratio` times as large, is within the limits as well.
+fn limit_linked(value: f64, param: Param, ratio: f64) -> f64 {
+    let (min, max) = param.limits();
+    value.min(max.min(max / ratio)).max(min.max(min / ratio))
 }
 
 fn y_of(body: Rect, (lo, hi): (f64, f64), value: f64) -> f32 {
@@ -526,10 +536,11 @@ impl FrameworkApp {
                     let relative = t - clip.start;
                     let linked = self.linked(param);
                     self.state.edit_clip("Added keyframe", id, |c| {
-                        let factor = value / c.value_at(param, t);
+                        let mut value = value;
                         if let Some(linked) = linked {
-                            let value = c.value_at(linked, t) * factor;
-                            c.keyframes.set(linked, relative, value, near);
+                            let ratio = c.value_at(linked, t) / c.value_at(param, t);
+                            value = limit_linked(value, param, ratio);
+                            c.keyframes.set(linked, relative, value * ratio, near);
                         }
                         c.keyframes.set(param, relative, value, near);
                     });
@@ -653,12 +664,22 @@ impl FrameworkApp {
             return;
         };
         let before = clip.keyframes.of(param).get(index).copied();
+        let value = match &d.linked {
+            Some(l) => limit_linked(value, param, l.ratio),
+            None => value,
+        };
         clip.keyframes.move_key(param, index, time, value, gap);
         let after = clip.keyframes.of(param).get(index).copied();
         if let (Some(l), Some(k)) = (&d.linked, after) {
             clip.keyframes
                 .move_key(l.param, l.index, k.time, k.value * l.ratio, gap);
+            // Both stop where a neighbour of either is in the way.
+            let linked = clip.keyframes.of(l.param).get(l.index).map(|k| k.time);
+            if let Some(time) = linked.filter(|t| *t != k.time) {
+                clip.keyframes.move_key(param, index, time, k.value, gap);
+            }
         }
+        let after = clip.keyframes.of(param).get(index).copied();
         if let (Some(selected), Some(k)) = (&mut self.keyframes.selected, after) {
             selected.time = k.time;
         }
@@ -1016,6 +1037,32 @@ mod tests {
         click_at(&mut app, &ctx, key);
         press(&mut app, &ctx, egui::Key::Delete);
         assert!(app.state.project.clip(id).unwrap().keyframes.is_empty());
+    }
+
+    #[test]
+    fn width_and_height_locked_together_stop_together() {
+        let (ctx, mut app, id) = app_with_image();
+        let (w, h) = (Param::Width, Param::Height);
+        let near = Time::from_flicks(1);
+        let clip = app.state.project.clip_mut(id).unwrap();
+        for (param, t, value) in [(w, 1.0, 1.0), (h, 1.0, 0.5), (h, 2.0, 0.5)] {
+            let t = Time::from_seconds(t);
+            clip.keyframes.set(param, t, value, near);
+        }
+        app.keyframe_action(&[id], (id, w), IconAction::ToggleLane);
+        frame(&mut app, &ctx, vec![]);
+        let lane = body(&app, w);
+        let range = value_range(app.state.project.clip(id).unwrap(), w);
+        let key = pos2(lane.left() + 100.0, y_of(lane, range, 1.0));
+        // Past the second keyframe of the height, and far below its minimum.
+        drag(&mut app, &ctx, key, key + vec2(200.0, 900.0));
+        let clip = app.state.project.clip(id).unwrap();
+        let (wide, high) = (clip.keyframes.of(w)[0], clip.keyframes.of(h)[0]);
+        assert_eq!(wide.time, high.time);
+        assert!(wide.time < Time::from_seconds(2.0) && wide.time > Time::from_seconds(1.9));
+        assert!((high.value / wide.value - 0.5).abs() < 1e-9);
+        assert_eq!(high.value, h.limits().0);
+        assert_eq!(limit_linked(1e9, w, 2.0), w.limits().1 / 2.0);
     }
 
     #[test]
