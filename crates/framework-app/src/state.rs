@@ -201,13 +201,20 @@ impl EditorState {
     /// Applies `f` to the generator of every clip in `ids`, without an undo
     /// step: callers wrap it in a gesture. Returns whether anything changed.
     pub fn update_generators(&mut self, ids: &[ClipId], f: impl Fn(&mut Generator)) -> bool {
-        let before = self.project.clone();
-        if self.project.update_generators(ids, f).is_err() || self.project == before {
-            self.project = before;
-            return false;
+        let near = self.keyframe_tolerance();
+        let mut changed = false;
+        for &id in ids {
+            let Some(at) = self.project.clip(id).map(|c| self.edit_time(c)) else {
+                continue;
+            };
+            if let Ok(clip) = self.project.clip_mut(id) {
+                let before = clip.clone();
+                clip.update_generator_at(at, near, &f);
+                changed |= *clip != before;
+            }
         }
-        self.dirty = true;
-        true
+        self.dirty |= changed;
+        changed
     }
 
     /// Applies `f` as one undoable step. On error the project is left
