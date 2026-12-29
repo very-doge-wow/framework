@@ -368,15 +368,20 @@ impl EditorState {
     }
 
     /// The time at which the settings of `clip` are shown and changed: the
-    /// playhead, or the frame of the clip closest to it. It stays the same
+    /// playhead, or the first or last frame of the clip beside it. It stays the same
     /// during a drag, also when the project is playing.
     pub fn edit_time(&self, clip: &Clip) -> Time {
         let playhead = match self.gesture {
             Some(_) => self.gesture_playhead,
             None => self.playhead,
         };
-        let last = clip.end() - self.min_clip_length();
-        playhead.min(last).max(clip.start)
+        if clip.contains(playhead) || playhead < clip.start {
+            return playhead.max(clip.start);
+        }
+        // The clip may end between two frames.
+        let rate = self.project.settings.frame_rate;
+        let before_end = clip.end() - Time::from_flicks(1);
+        Time::from_frames(before_end.to_frames_floor(rate), rate).max(clip.start)
     }
 
     /// Keyframes closer than this are on the same frame.

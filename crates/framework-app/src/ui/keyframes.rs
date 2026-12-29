@@ -872,6 +872,25 @@ mod tests {
     }
 
     #[test]
+    fn the_last_frame_of_a_clip_is_edited_where_it_is_shown() {
+        let (_, mut app, id) = app_with_image();
+        let rate = app.state.project.settings.frame_rate;
+        let frame_at = |i| Time::from_frames(i, rate);
+        let clip = app.state.project.clip_mut(id).unwrap();
+        // Ends in the middle of frame 50.
+        clip.duration = frame_at(50) + Time::from_flicks(rate.frame_duration().flicks() / 2);
+        for (playhead, shown) in [(0, 0), (49, 49), (50, 50), (51, 50), (90, 50)] {
+            app.state.playhead = frame_at(playhead);
+            let clip = app.state.project.clip(id).unwrap();
+            assert_eq!(app.state.edit_time(clip), frame_at(shown));
+        }
+        let clip = app.state.project.clip_mut(id).unwrap();
+        clip.start = frame_at(95);
+        let clip = app.state.project.clip(id).unwrap();
+        assert_eq!(app.state.edit_time(clip), frame_at(95));
+    }
+
+    #[test]
     fn keyframe_menus() {
         let (ctx, mut app, id) = app_with_image();
         let param = Param::Rotation;
