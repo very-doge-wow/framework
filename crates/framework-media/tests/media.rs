@@ -784,6 +784,56 @@ fn generators_fill_the_frame_and_need_no_media() {
 }
 
 #[test]
+fn crops_cut_off_the_edges_of_the_picture() {
+    use framework_core::{Crop, Generator, Param};
+    let (mut p, id) = generator_project(Generator::Solid {
+        colour: [200, 100, 50, 255],
+    });
+    let clip = p.clip_mut(id).unwrap();
+    clip.crop = Crop {
+        left: 0.25,
+        bottom: 0.5,
+        ..Crop::default()
+    };
+    let mut r = PreviewRenderer::new(32, 16);
+    let mut at = |p: &Project, x, y| rgb(&r.render(p, Time::from_seconds(1.0)).unwrap(), x, y);
+    let (on, off) = ([200, 100, 50], [0, 0, 0]);
+    assert_eq!([at(&p, 7, 0), at(&p, 8, 0)], [off, on]);
+    assert_eq!([at(&p, 31, 7), at(&p, 31, 8)], [on, off]);
+    // Turned upside down, the picture loses its right and top edge.
+    p.clip_mut(id).unwrap().transform.rotation = 180.0;
+    assert_eq!([at(&p, 26, 12), at(&p, 5, 12)], [off, on]);
+    assert_eq!(at(&p, 5, 4), off);
+    // Nothing is left once the edges meet.
+    let clip = p.clip_mut(id).unwrap();
+    clip.set_value_at(Param::CropRight, clip.start, 0.75, Time::ZERO);
+    assert_eq!(at(&p, 5, 12), off);
+}
+
+#[test]
+fn crops_of_images_end_at_the_exact_pixel() {
+    use framework_core::Crop;
+    let f = fixtures();
+    let mut p = Project::new("crop");
+    let media = p.add_media(MediaAsset::new(f.image.clone(), probe(&f.image).unwrap()));
+    let track = p.add_track(TrackKind::Video);
+    let id = p.append_media(track, media).unwrap();
+    let mut r = PreviewRenderer::new(32, 16);
+    for i in 1..16u32 {
+        p.clip_mut(id).unwrap().crop = Crop {
+            left: f64::from(i) / 32.0,
+            bottom: f64::from(i) / 16.0,
+            ..Crop::default()
+        };
+        let frame = r.render(&p, Time::ZERO).unwrap();
+        let shown = |x, y| rgb(&frame, x, y)[1] > 100;
+        let (x, y) = (i, 16 - i);
+        assert!(!shown(x - 1, 0) && shown(x + 1, 0), "left {i}");
+        assert!(!shown(31, y) && shown(31, y - 1), "bottom {i}");
+    }
+}
+
+#[test]
 fn animated_generator_colours_are_rendered() {
     use framework_core::{Generator, Param};
     let (mut p, id) = generator_project(Generator::Solid {

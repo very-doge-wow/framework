@@ -131,6 +131,10 @@ pub(super) fn label(param: Param) -> &'static str {
         Param::Height => "Height",
         Param::Rotation => "Rotation",
         Param::Opacity => "Opacity",
+        Param::CropLeft => "Crop left",
+        Param::CropTop => "Crop top",
+        Param::CropRight => "Crop right",
+        Param::CropBottom => "Crop bottom",
         Param::Volume => "Volume",
         Param::FromRed | Param::FromGreen | Param::FromBlue | Param::FromAlpha => "Colour",
         Param::ToRed | Param::ToGreen | Param::ToBlue | Param::ToAlpha => "End colour",
@@ -175,6 +179,7 @@ fn value_range(clip: &Clip, param: Param) -> Option<(f64, f64)> {
     let limits = param.limits();
     let space = match param {
         Param::Opacity | Param::Volume => return Some(limits),
+        _ if Param::CROP.contains(&param) => return Some(limits),
         Param::Rotation => 15.0,
         _ => 0.25,
     };
@@ -1341,6 +1346,24 @@ mod tests {
         assert_eq!(points[3], 1.0);
         assert_eq!(app.state.undo_depth(), undo + 1);
         assert!(app.keyframes.curve_drag.is_none());
+    }
+
+    #[test]
+    fn the_crop_is_edited_and_animated_in_the_inspector() {
+        let (ctx, mut app, id) = app_with_image();
+        let field = app.crop_rects[1].center();
+        drag(&mut app, &ctx, field, field + vec2(80.0, 0.0));
+        frame(&mut app, &ctx, vec![]);
+        let top = |app: &FrameworkApp| app.state.project.clip(id).unwrap().crop.top;
+        assert!(top(&app) > 0.05, "{}", top(&app));
+        assert_eq!(app.state.status, "Changed crop");
+        assert_eq!(app.state.undo_depth(), 1);
+        let icon = icon_at(&app, Param::CropTop);
+        click_at(&mut app, &ctx, icon);
+        assert_eq!(app.keyframes.lanes, [(id, Param::CropTop)]);
+        assert_eq!(label(Param::CropTop), "Crop top");
+        app.state.undo();
+        assert_eq!(top(&app), 0.0);
     }
 
     #[test]

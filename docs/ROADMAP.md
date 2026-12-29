@@ -91,17 +91,18 @@ publishes a tagged release.
 - [ ] Compositing: per-clip transform (position, scale, rotation, crop,
       opacity), keyframes, transparency for images (alpha). Done: all visible
       lanes are layered with alpha; position, scale, rotation and opacity are
-      edited in the inspector or with handles on the preview; width and height
+      edited in the inspector or with handles on the preview, the crop in the
+      inspector; width and height
       are set in percent or pixels, together or separately
-      ([#85](https://github.com/very-doge-wow/framework/issues/85)). Open: crop,
+      ([#85](https://github.com/very-doge-wow/framework/issues/85)). Open:
       GPU compositor.
       — [#4](https://github.com/very-doge-wow/framework/issues/4)
 - [ ] Keyframes for practically every adjustable setting (transforms, effect
       parameters and toggles, grading, volume): a keyframe icon per setting
       that shows whether it is animated, a keyframe lane between preview and
       timeline, and removing keyframes per setting, per clip or everywhere.
-      Done: position, size, rotation, opacity, volume and generator settings;
-      linear, held, eased or with a custom Bézier curve. Open: crop, effects,
+      Done: position, size, rotation, opacity, crop, volume and generator
+      settings; linear, held, eased or with a custom Bézier curve. Open: effects,
       grading and titles, each together with the feature itself.
       — [#41](https://github.com/very-doge-wow/framework/issues/41)
 - [ ] Media management: import of video/image/audio, relinking missing media,

@@ -5,7 +5,7 @@
 //! clip's start, so they move with the clip.
 
 use crate::generator::{Generator, GeneratorType};
-use crate::project::{Clip, Transform};
+use crate::project::{Clip, Crop, Transform};
 use crate::time::Time;
 use crate::volume::{MAX_GAIN_DB, MIN_GAIN_DB};
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,11 @@ pub enum Param {
     Height,
     Rotation,
     Opacity,
+    /// The parts cut off at the edges of the picture.
+    CropLeft,
+    CropTop,
+    CropRight,
+    CropBottom,
     /// In decibels.
     Volume,
     /// The (first) colour of a generator, each channel from 0 to 255.
@@ -52,6 +57,12 @@ impl Param {
         Self::Opacity,
     ];
 
+    pub const CROP: [Self; 4] = [
+        Self::CropLeft,
+        Self::CropTop,
+        Self::CropRight,
+        Self::CropBottom,
+    ];
     pub const FROM: [Self; 4] = [
         Self::FromRed,
         Self::FromGreen,
@@ -111,6 +122,7 @@ impl Param {
             Self::Width | Self::Height => (Transform::MIN_SCALE, Transform::MAX_SCALE),
             Self::Rotation => (-3600.0, 3600.0),
             Self::Opacity => (0.0, 1.0),
+            Self::CropLeft | Self::CropTop | Self::CropRight | Self::CropBottom => (0.0, 1.0),
             Self::Volume => (MIN_GAIN_DB, MAX_GAIN_DB),
             Self::StartX | Self::StartY | Self::EndX | Self::EndY => {
                 (-Generator::LINE_REACH, Generator::LINE_REACH)
@@ -119,7 +131,7 @@ impl Param {
         }
     }
 
-    fn limit(self, value: f64) -> f64 {
+    pub fn limit(self, value: f64) -> f64 {
         let (min, max) = self.limits();
         value.clamp(min, max)
     }
@@ -396,10 +408,13 @@ impl Clip {
         param
             .of(&self.transform)
             .or_else(|| generator.and_then(|g| param.of_generator(g)))
-            .unwrap_or(if param == Param::Volume {
-                self.gain_db
-            } else {
-                0.0
+            .unwrap_or(match param {
+                Param::Volume => self.gain_db,
+                Param::CropLeft => self.crop.left,
+                Param::CropTop => self.crop.top,
+                Param::CropRight => self.crop.right,
+                Param::CropBottom => self.crop.bottom,
+                _ => 0.0,
             })
     }
 
@@ -412,6 +427,10 @@ impl Clip {
             Param::Height => t.set_height_scale(value, false),
             Param::Rotation => t.rotation = value,
             Param::Opacity => t.opacity = value,
+            Param::CropLeft => self.crop.left = value,
+            Param::CropTop => self.crop.top = value,
+            Param::CropRight => self.crop.right = value,
+            Param::CropBottom => self.crop.bottom = value,
             Param::Volume => self.gain_db = value,
             _ => {
                 if let Some(generator) = &mut self.generator {
@@ -456,8 +475,21 @@ impl Clip {
     pub fn has_setting(&self, param: Param) -> bool {
         let generator = self.generator.as_ref();
         param == Param::Volume
+            || Param::CROP.contains(&param)
             || param.of(&self.transform).is_some()
             || generator.is_some_and(|g| param.of_generator(g).is_some())
+    }
+
+    /// The parts cut off at timeline time `t`.
+    pub fn crop_at(&self, t: Time) -> Crop {
+        let [left, top, right, bottom] = Param::CROP.map(|p| self.value_at(p, t));
+        let crop = Crop {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        crop.clamped()
     }
 
     /// The generator at timeline time `t`.
@@ -720,6 +752,33 @@ mod tests {
                 assert!((values[0] - values[1]).abs() < 1e-6, "{how:?} {t}");
             }
         }
+    }
+
+    #[test]
+    fn crops_are_animated_and_saved() {
+        let mut p = Project::new("t");
+        p.add_track(TrackKind::Video);
+        let mut c = clip();
+        c.keyframes = Keyframes::default();
+        assert!(c.crop_at(s(4.0)).is_none());
+        c.set_value_at(Param::CropTop, s(4.0), 2.0, NEAR);
+        assert_eq!(c.crop.top, 1.0);
+        p.tracks[0].clips = vec![c.clone()];
+        let json = p.to_json().unwrap();
+        assert!(json.contains("\"format_version\": 11"));
+        assert_eq!(Project::from_json(&json).unwrap().tracks, p.tracks);
+        c.crop = Crop::default();
+        c.add_keyframe(Param::CropLeft, s(4.0), NEAR);
+        c.set_value_at(Param::CropLeft, s(8.0), 0.5, NEAR);
+        assert_eq!(c.crop_at(s(6.0)).left, 0.25);
+        p.tracks[0].clips = vec![c];
+        assert!(p.to_json().unwrap().contains("\"format_version\": 11"));
+        let bad = Crop {
+            left: f64::NAN,
+            top: 3.0,
+            ..Crop::default()
+        };
+        assert_eq!((bad.clamped().left, bad.clamped().top), (0.0, 1.0));
     }
 
     #[test]

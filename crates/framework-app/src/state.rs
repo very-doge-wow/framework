@@ -503,15 +503,21 @@ impl EditorState {
 
     /// Sets the volume of clips, without an undo step like [`Self::update_transforms`].
     pub fn set_clip_volume(&mut self, ids: &[ClipId], db: f64) -> bool {
-        let db = db.clamp(MIN_GAIN_DB, MAX_GAIN_DB);
+        self.set_clip_value(ids, Param::Volume, db)
+    }
+
+    /// Sets a setting of clips at the playhead, without an undo step like
+    /// [`Self::update_transforms`].
+    pub fn set_clip_value(&mut self, ids: &[ClipId], param: Param, value: f64) -> bool {
+        let value = param.limit(value);
         let mut changed = false;
         let near = self.keyframe_tolerance();
         for &id in ids {
             if let Some((t, c)) = self.project.locate(id) {
                 let at = self.edit_time(&self.project.tracks[t].clips[c]);
                 let clip = &mut self.project.tracks[t].clips[c];
-                changed |= clip.gain_db_at(at) != db;
-                clip.set_value_at(Param::Volume, at, db, near);
+                changed |= clip.value_at(param, at) != value;
+                clip.set_value_at(param, at, value, near);
             }
         }
         self.dirty |= changed;

@@ -166,6 +166,10 @@ pub struct FrameworkApp {
     volume_control: Option<Rect>,
     /// The ongoing inspector gesture changes a generator.
     generator_gesture: bool,
+    /// The ongoing inspector gesture changes the crop.
+    crop_gesture: bool,
+    /// The crop fields of the inspector in the last frame.
+    crop_rects: Vec<Rect>,
     /// Inspector controls drawn in the last frame: X, Y, Width, Rotation, Opacity, Reset.
     inspector_controls: Vec<Rect>,
     /// The other size controls of the inspector: percent, pixels, keep
@@ -287,6 +291,8 @@ impl FrameworkApp {
             lane_volume_edit: None,
             volume_control: None,
             generator_gesture: false,
+            crop_gesture: false,
+            crop_rects: Vec::new(),
             inspector_controls: Vec::new(),
             size_controls: Vec::new(),
             size_in_pixels: false,
@@ -1402,6 +1408,7 @@ impl FrameworkApp {
         let was_in_pixels = self.size_in_pixels;
         let mut generator_edit = None;
         let mut generator_active = false;
+        let (mut crop_edit, mut crop_active) = (Vec::new(), false);
         // Values are edited in percent (sizes also in pixels), the rotation in degrees.
         let shown = [
             current.x * 100.0,
@@ -1419,121 +1426,130 @@ impl FrameworkApp {
             .resizable(false)
             .exact_size(250.0)
             .show(ui, |ui| {
-                ui.add_space(6.0);
-                clips_selected(ui, "Transform", ids.len());
-                egui::Grid::new("transform")
-                    .num_columns(2)
-                    .spacing([12.0, 8.0])
+                egui::ScrollArea::vertical()
+                    .auto_shrink(false)
                     .show(ui, |ui| {
-                        let size_unit = if was_in_pixels { " px" } else { " %" };
-                        let fields = [
-                            ("Position X", -200.0..=200.0, " %"),
-                            ("Position Y", -200.0..=200.0, " %"),
-                            ("Width", size_limits[0].clone(), size_unit),
-                            ("Height", size_limits[1].clone(), size_unit),
-                            ("Rotation", -3600.0..=3600.0, "°"),
-                        ];
-                        for (i, (label, range, suffix)) in fields.into_iter().enumerate() {
-                            if i == 2 {
-                                ui.label("Size");
-                                ui.horizontal(|ui| {
-                                    for (label, pixels, tip) in [
-                                        ("%", false, "Percent of the size that fits the frame"),
-                                        ("px", true, "Pixels of the exported picture"),
-                                    ] {
-                                        let r = ui
-                                            .selectable_value(
-                                                &mut self.size_in_pixels,
-                                                pixels,
-                                                label,
-                                            )
-                                            .on_hover_text(tip);
-                                        self.size_controls.push(r.rect);
+                        ui.add_space(6.0);
+                        clips_selected(ui, "Transform", ids.len());
+                        egui::Grid::new("transform")
+                            .num_columns(2)
+                            .spacing([12.0, 8.0])
+                            .show(ui, |ui| {
+                                let size_unit = if was_in_pixels { " px" } else { " %" };
+                                let fields = [
+                                    ("Position X", -200.0..=200.0, " %"),
+                                    ("Position Y", -200.0..=200.0, " %"),
+                                    ("Width", size_limits[0].clone(), size_unit),
+                                    ("Height", size_limits[1].clone(), size_unit),
+                                    ("Rotation", -3600.0..=3600.0, "°"),
+                                ];
+                                for (i, (label, range, suffix)) in fields.into_iter().enumerate() {
+                                    if i == 2 {
+                                        ui.label("Size");
+                                        ui.horizontal(|ui| {
+                                            for (label, pixels, tip) in [
+                                                (
+                                                    "%",
+                                                    false,
+                                                    "Percent of the size that fits the frame",
+                                                ),
+                                                ("px", true, "Pixels of the exported picture"),
+                                            ] {
+                                                let r = ui
+                                                    .selectable_value(
+                                                        &mut self.size_in_pixels,
+                                                        pixels,
+                                                        label,
+                                                    )
+                                                    .on_hover_text(tip);
+                                                self.size_controls.push(r.rect);
+                                            }
+                                            let r = lock_button(ui, &mut self.keep_proportions);
+                                            self.size_controls.push(r.rect);
+                                        });
+                                        ui.end_row();
                                     }
-                                    let r = lock_button(ui, &mut self.keep_proportions);
-                                    self.size_controls.push(r.rect);
+                                    let pixels = was_in_pixels && matches!(i, 2 | 3);
+                                    ui.horizontal(|ui| {
+                                        self.keyframe_icon(ui, &ids, Param::TRANSFORM[i]);
+                                        ui.label(label);
+                                    });
+                                    let typed_number = std::cell::Cell::new(None);
+                                    let r = ui.add(
+                                        egui::DragValue::new(&mut pct[i])
+                                            .range(range)
+                                            .custom_parser(|text| {
+                                                let number = parse_number(
+                                                    text,
+                                                    shown[i],
+                                                    if pixels { 0 } else { 1 },
+                                                );
+                                                typed_number.set(Some(number.is_some()));
+                                                number
+                                            })
+                                            .speed(if pixels { 1.0 } else { 0.5 })
+                                            .fixed_decimals(if pixels { 0 } else { 1 })
+                                            .suffix(suffix),
+                                    );
+                                    active |= r.dragged() || r.has_focus();
+                                    if matches!(i, 2 | 3) {
+                                        if let Some(number) = typed_number.get() {
+                                            self.size_typed = number;
+                                        }
+                                        if r.lost_focus() {
+                                            entered[i - 2] = std::mem::take(&mut self.size_typed)
+                                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                        }
+                                    }
+                                    if i == 3 {
+                                        self.size_controls.push(r.rect);
+                                    } else {
+                                        self.inspector_controls.push(r.rect);
+                                    }
+                                    ui.end_row();
+                                }
+                                ui.horizontal(|ui| {
+                                    self.keyframe_icon(ui, &ids, Param::Opacity);
+                                    ui.label("Opacity");
                                 });
-                                ui.end_row();
-                            }
-                            let pixels = was_in_pixels && matches!(i, 2 | 3);
-                            ui.horizontal(|ui| {
-                                self.keyframe_icon(ui, &ids, Param::TRANSFORM[i]);
-                                ui.label(label);
-                            });
-                            let typed_number = std::cell::Cell::new(None);
-                            let r = ui.add(
-                                egui::DragValue::new(&mut pct[i])
-                                    .range(range)
-                                    .custom_parser(|text| {
-                                        let number = parse_number(
-                                            text,
-                                            shown[i],
-                                            if pixels { 0 } else { 1 },
-                                        );
-                                        typed_number.set(Some(number.is_some()));
-                                        number
-                                    })
-                                    .speed(if pixels { 1.0 } else { 0.5 })
-                                    .fixed_decimals(if pixels { 0 } else { 1 })
-                                    .suffix(suffix),
-                            );
-                            active |= r.dragged() || r.has_focus();
-                            if matches!(i, 2 | 3) {
-                                if let Some(number) = typed_number.get() {
-                                    self.size_typed = number;
-                                }
-                                if r.lost_focus() {
-                                    entered[i - 2] = std::mem::take(&mut self.size_typed)
-                                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                }
-                            }
-                            if i == 3 {
-                                self.size_controls.push(r.rect);
-                            } else {
+                                ui.spacing_mut().slider_width = 80.0;
+                                let r = ui.add(
+                                    egui::Slider::new(&mut pct[5], 0.0..=100.0)
+                                        .fixed_decimals(0)
+                                        .suffix(" %"),
+                                );
+                                active |= r.dragged() || r.has_focus();
                                 self.inspector_controls.push(r.rect);
-                            }
-                            ui.end_row();
-                        }
-                        ui.horizontal(|ui| {
-                            self.keyframe_icon(ui, &ids, Param::Opacity);
-                            ui.label("Opacity");
-                        });
-                        ui.spacing_mut().slider_width = 80.0;
-                        let r = ui.add(
-                            egui::Slider::new(&mut pct[5], 0.0..=100.0)
-                                .fixed_decimals(0)
-                                .suffix(" %"),
-                        );
-                        active |= r.dragged() || r.has_focus();
+                                ui.end_row();
+                            });
+                        ui.add_space(6.0);
+                        let r = ui.button("Reset transform");
+                        reset = r.clicked();
                         self.inspector_controls.push(r.rect);
-                        ui.end_row();
+                        if let Some(generator) = &current_generator {
+                            let mut drawing_line = self.drawing_line;
+                            let mut controls = std::mem::take(&mut self.inspector_controls);
+                            (generator_edit, generator_active) = generators::controls(
+                                ui,
+                                generator,
+                                picture_size,
+                                generator_ids.len() == 1 && self.state.selected_clips.len() == 1,
+                                &mut drawing_line,
+                                &mut controls,
+                                |ui, param| self.keyframe_icon(ui, &generator_ids, param),
+                            );
+                            self.drawing_line = drawing_line;
+                            self.inspector_controls = controls;
+                        }
+                        if let Some(volume) = volume {
+                            ui.add_space(12.0);
+                            clips_selected(ui, "Audio", audible.len());
+                            let r = self.volume_row(ui, &audible, volume, &mut volume_edit);
+                            volume_active = r.dragged() || r.has_focus();
+                            self.volume_control = Some(r.rect);
+                        }
+                        (crop_edit, crop_active) = self.crop_controls(ui, &ids);
                     });
-                ui.add_space(6.0);
-                let r = ui.button("Reset transform");
-                reset = r.clicked();
-                self.inspector_controls.push(r.rect);
-                if let Some(generator) = &current_generator {
-                    let mut drawing_line = self.drawing_line;
-                    let mut controls = std::mem::take(&mut self.inspector_controls);
-                    (generator_edit, generator_active) = generators::controls(
-                        ui,
-                        generator,
-                        picture_size,
-                        generator_ids.len() == 1 && self.state.selected_clips.len() == 1,
-                        &mut drawing_line,
-                        &mut controls,
-                        |ui, param| self.keyframe_icon(ui, &generator_ids, param),
-                    );
-                    self.drawing_line = drawing_line;
-                    self.inspector_controls = controls;
-                }
-                if let Some(volume) = volume {
-                    ui.add_space(12.0);
-                    clips_selected(ui, "Audio", audible.len());
-                    let r = self.volume_row(ui, &audible, volume, &mut volume_edit);
-                    volume_active = r.dragged() || r.has_focus();
-                    self.volume_control = Some(r.rect);
-                }
             });
         self.edit_clip_volume(&audible, volume_edit);
         let [x, y, rotation, opacity] = [pct[0] / 100.0, pct[1] / 100.0, pct[4], pct[5] / 100.0];
@@ -1596,9 +1612,63 @@ impl FrameworkApp {
                 self.touch();
             }
         }
-        if !active && !generator_active && !volume_active {
+        if !crop_edit.is_empty() && self.canvas_drag.is_none() && self.line_drag.is_none() {
+            self.state.begin_gesture();
+            self.inspector_gesture = true;
+            self.crop_gesture = true;
+            for (param, value) in crop_edit {
+                if self.state.set_clip_value(&ids, param, value) {
+                    self.touch();
+                }
+            }
+        }
+        if !active && !generator_active && !volume_active && !crop_active {
             self.end_inspector_gesture();
         }
+    }
+
+    /// How much is cut off at each edge. Returns the edits made this frame
+    /// and whether a control is still being worked with.
+    fn crop_controls(&mut self, ui: &mut egui::Ui, ids: &[ClipId]) -> (Vec<(Param, f64)>, bool) {
+        let mut edits = Vec::new();
+        let mut active = false;
+        let Some(clip) = ids.first().and_then(|id| self.state.project.clip(*id)) else {
+            return (edits, active);
+        };
+        let at = self.state.edit_time(clip);
+        let values = Param::CROP.map(|p| clip.value_at(p, at) * 100.0);
+        self.crop_rects.clear();
+        ui.add_space(10.0);
+        ui.label(egui::RichText::new("Crop").strong().size(15.0));
+        ui.add_space(4.0);
+        egui::Grid::new("crop")
+            .num_columns(2)
+            .spacing([12.0, 8.0])
+            .show(ui, |ui| {
+                let rows = ["Left", "Top", "Right", "Bottom"];
+                for ((param, label), shown) in Param::CROP.into_iter().zip(rows).zip(values) {
+                    ui.horizontal(|ui| {
+                        self.keyframe_icon(ui, ids, param);
+                        ui.label(label);
+                    });
+                    let mut value = shown;
+                    let r = ui.add(
+                        egui::DragValue::new(&mut value)
+                            .range(0.0..=100.0)
+                            .custom_parser(|text| parse_number(text, shown, 1))
+                            .speed(0.25)
+                            .fixed_decimals(1)
+                            .suffix(" %"),
+                    );
+                    active |= r.dragged() || r.has_focus();
+                    self.crop_rects.push(r.rect);
+                    if value != shown {
+                        edits.push((param, value / 100.0));
+                    }
+                    ui.end_row();
+                }
+            });
+        (edits, active)
     }
 
     fn volume_row(
@@ -1635,6 +1705,8 @@ impl FrameworkApp {
                 "Changed transition"
             } else if volume {
                 "Changed volume"
+            } else if std::mem::take(&mut self.crop_gesture) {
+                "Changed crop"
             } else if std::mem::take(&mut self.generator_gesture) {
                 "Changed generator"
             } else {
@@ -1832,7 +1904,8 @@ impl FrameworkApp {
             .filter_map(|b| {
                 let clip = self.state.project.clip(b.clip)?;
                 let t = clip.transform_at(self.state.playhead).clamped();
-                let o = crate::canvas::Outline::new(view, (b.width, b.height), &t);
+                let o = crate::canvas::Outline::new(view, (b.width, b.height), &t)
+                    .cropped(clip.crop_at(self.state.playhead));
                 Some((b.clip, o.keep_handle_in(area)))
             })
             .collect()
@@ -6118,6 +6191,18 @@ mod tests {
         drag(&mut app, &ctx, h, to);
         let r = transform(&app).rotation;
         assert!((r - 45.0).abs() < 2.0, "{r}");
+        // A cropped edge is as good as empty.
+        app.state.update_transforms(&[video], |t| t.rotation = 0.0);
+        app.state
+            .set_clip_value(&[video], framework_core::Param::CropLeft, 0.5);
+        frame(&mut app, &ctx, vec![]);
+        let (view, _) = app.preview_view.expect("preview drawn");
+        let left = view.left_center() + vec2(view.width() * 0.25, 0.0);
+        frame(&mut app, &ctx, click(left));
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.state.selected_clips.is_empty());
+        app.state.selected_clips = vec![video];
+        frame(&mut app, &ctx, vec![]);
         // Clicking next to a small picture clears the selection.
         app.state.update_transforms(&[video], |t| {
             *t = framework_core::Transform {

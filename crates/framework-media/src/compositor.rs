@@ -2,7 +2,8 @@ use crate::MediaError;
 use crate::video::{Fitter, VideoReader};
 use ffmpeg_next::{format, frame};
 use framework_core::{
-    Clip, ClipId, Cut, Generator, MediaKind, Project, Time, TrackKind, Transform, TransitionKind,
+    Clip, ClipId, Crop, Cut, Generator, MediaKind, Project, Time, TrackKind, Transform,
+    TransitionKind,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -270,11 +271,12 @@ impl Compositor {
         // media may be missing without failing the frame.
         let opacity = transform.opacity * clip.fade_gain(inside);
         let invisible = opacity <= 0.0;
+        let crop = clip.crop_at(t);
         if invisible && !self.handles {
             return Ok(());
         }
         if let Some(generator) = clip.generator_at(t) {
-            self.draw_generated(clip.id, generator, target, transform, opacity);
+            self.draw_generated(clip.id, generator, target, (transform, crop), opacity);
             return Ok(());
         }
         let Some(asset) = clip.media.and_then(|id| project.media(id)) else {
@@ -316,7 +318,7 @@ impl Compositor {
             pixel_aspect,
             (transform.scale, transform.height_scale()),
         );
-        let placement = Placement::new((width, height), size, &transform);
+        let placement = Placement::new((width, height), size, &transform).cropped(crop);
         if let Some(region) = placement.region() {
             let (picture, px, py) =
                 fitter.picture_region((frame, src), orientation, size, region)?;
@@ -338,7 +340,7 @@ impl Compositor {
         id: ClipId,
         generator: Generator,
         target: Target,
-        transform: Transform,
+        (transform, crop): (Transform, Crop),
         opacity: f64,
     ) {
         let generator = generator.clamped();
@@ -357,7 +359,7 @@ impl Compositor {
         if opacity <= 0.0 {
             return;
         }
-        let placement = Placement::new((self.width, self.height), size, &transform);
+        let placement = Placement::new((self.width, self.height), size, &transform).cropped(crop);
         let Some(region) = placement.region() else {
             return;
         };
@@ -456,6 +458,8 @@ fn over(dst: &mut [u8; 4], src: [f64; 3], alpha: f64) {
 struct Placement {
     canvas: (u32, u32),
     size: (f64, f64),
+    /// The picture pixels left after cropping: left, top, right and bottom edge.
+    kept: [f64; 4],
     centre: (f64, f64),
     cos: f64,
     sin: f64,
@@ -468,11 +472,24 @@ impl Placement {
         Self {
             canvas: (cw, ch),
             size: (f64::from(w), f64::from(h)),
+            kept: [0.0, 0.0, f64::from(w), f64::from(h)],
             centre: (f64::from(cw) * (0.5 + t.x), f64::from(ch) * (0.5 + t.y)),
             cos: angle.cos(),
             sin: angle.sin(),
             straight: t.rotation.rem_euclid(360.0) == 0.0,
         }
+    }
+
+    /// Leaves out what `crop` cuts off, to whole picture pixels.
+    fn cropped(mut self, crop: Crop) -> Self {
+        let (w, h) = self.size;
+        self.kept = [
+            (crop.left * w).round(),
+            (crop.top * h).round(),
+            w - (crop.right * w).round(),
+            h - (crop.bottom * h).round(),
+        ];
+        self
     }
 
     /// Canvas pixels `[x0, y0, x1, y1]` the picture may cover, clipped to the canvas.
@@ -506,24 +523,39 @@ impl Placement {
         for (u, v) in corners {
             (u0, v0, u1, v1) = (u0.min(u), v0.min(v), u1.max(u), v1.max(v));
         }
-        let (w, h) = self.size;
-        let clamp = |v: f64, max: f64| v.clamp(0.0, max) as u32;
+        let [left, top, right, bottom] = self.kept;
+        if left >= right || top >= bottom {
+            return None;
+        }
         let r = [
-            clamp(u0.floor() - 1.0, w),
-            clamp(v0.floor() - 1.0, h),
-            clamp(u1.ceil() + 1.0, w),
-            clamp(v1.ceil() + 1.0, h),
+            (u0.floor() - 1.0).clamp(left, right) as u32,
+            (v0.floor() - 1.0).clamp(top, bottom) as u32,
+            (u1.ceil() + 1.0).clamp(left, right) as u32,
+            (v1.ceil() + 1.0).clamp(top, bottom) as u32,
         ];
         (r[0] < r[2] && r[1] < r[3]).then_some(r)
     }
 
     /// Draws `picture`, whose top-left corner is at `offset` in the picture, onto `canvas`.
     fn draw(&self, canvas: &mut [u8], picture: &frame::Video, offset: (u32, u32), opacity: f64) {
+        // The picture may reach further than asked for, over cropped edges.
+        let [left, top, right, bottom] = self.kept.map(|v| v.max(0.0) as u32);
+        let from = (offset.0.max(left), offset.1.max(top));
+        let to = (
+            (offset.0 + picture.width()).min(right),
+            (offset.1 + picture.height()).min(bottom),
+        );
+        if from.0 >= to.0 || from.1 >= to.1 {
+            return;
+        }
+        let stride = picture.stride(0);
+        let (x, y) = (from.0 - offset.0, from.1 - offset.1);
         let src = Image {
-            data: picture.data(0),
-            stride: picture.stride(0),
-            size: (picture.width(), picture.height()),
+            data: &picture.data(0)[y as usize * stride + x as usize * 4..],
+            stride,
+            size: (to.0 - from.0, to.1 - from.1),
         };
+        let offset = from;
         if self.straight {
             let left = (self.centre.0 - self.size.0 / 2.0).round() as i64 + i64::from(offset.0);
             let top = (self.centre.1 - self.size.1 / 2.0).round() as i64 + i64::from(offset.1);

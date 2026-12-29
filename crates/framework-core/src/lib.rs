@@ -21,7 +21,7 @@ pub use keyframe::{Interpolation, Keyframe, Keyframes, Param};
 pub use package::{PROJECT_EXTENSION, PROJECT_MIME, SaveMode};
 pub use profile::{AudioCodec, AudioSettings, Container, ExportProfile, VideoCodec, VideoSettings};
 pub use project::{
-    AudioStreamInfo, Clip, ClipId, EmbeddedLocation, GroupId, MediaAsset, MediaId, MediaInfo,
+    AudioStreamInfo, Clip, ClipId, Crop, EmbeddedLocation, GroupId, MediaAsset, MediaId, MediaInfo,
     MediaKind, Project, ProjectError, Track, TrackId, TrackKind, Transform, VideoStreamInfo,
 };
 pub use settings::{ASPECT_RATIOS, PreviewScale, PreviewSettings, ProjectSettings, SHORT_SIDES};
