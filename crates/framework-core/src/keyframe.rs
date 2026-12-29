@@ -323,9 +323,18 @@ impl Keyframes {
             return;
         }
         let at = keys.partition_point(|k| k.time < t);
-        let interpolation = at
-            .checked_sub(1)
-            .map_or_else(Interpolation::default, |i| keys[i].interpolation);
+        let before = at.checked_sub(1).map(|i| keys[i]);
+        // Between two keyframes, both parts keep their share of the curve.
+        let interpolation = match (before, keys.get(at)) {
+            (Some(from), Some(to)) => {
+                let length = (to.time - from.time).as_seconds();
+                let p = (t - from.time).as_seconds() / length;
+                let (left, right) = from.interpolation.split(p);
+                keys[at - 1].interpolation = left;
+                right
+            }
+            (from, _) => from.map_or_else(Interpolation::default, |k| k.interpolation),
+        };
         let key = Keyframe {
             time: t,
             value,
@@ -681,6 +690,22 @@ mod tests {
         assert_eq!(c.generator.unwrap().primary_colour(), first);
         c.update_generator_at(s(4.0), NEAR, |g| g.set_from([9; 4]));
         assert_eq!(c.generator, Some(Generator::Solid { colour: [9; 4] }));
+    }
+
+    #[test]
+    fn a_keyframe_added_on_a_curve_keeps_it() {
+        for how in [Interpolation::EaseInOut, Interpolation::Hold] {
+            let mut c = clip();
+            c.keyframes.set_interpolation(Param::Opacity, 0, how);
+            let whole = c.clone();
+            c.add_keyframe(Param::Opacity, s(5.5), NEAR);
+            assert_eq!(c.keyframes.of(Param::Opacity).len(), 3);
+            for i in 0..20 {
+                let t = s(2.0 + f64::from(i) * 0.5);
+                let values = [&c, &whole].map(|c| c.value_at(Param::Opacity, t));
+                assert!((values[0] - values[1]).abs() < 1e-6, "{how:?} {t}");
+            }
+        }
     }
 
     #[test]
