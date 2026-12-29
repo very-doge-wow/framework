@@ -4,6 +4,7 @@
 //! ignores it and follows them instead. The times of keyframes count from the
 //! clip's start, so they move with the clip.
 
+use crate::generator::{Generator, GeneratorType};
 use crate::project::{Clip, Transform};
 use crate::time::Time;
 use crate::volume::{MAX_GAIN_DB, MIN_GAIN_DB};
@@ -24,6 +25,21 @@ pub enum Param {
     Opacity,
     /// In decibels.
     Volume,
+    /// The (first) colour of a generator, each channel from 0 to 255.
+    FromRed,
+    FromGreen,
+    FromBlue,
+    FromAlpha,
+    /// The end colour of a gradient.
+    ToRed,
+    ToGreen,
+    ToBlue,
+    ToAlpha,
+    /// The line of a linear gradient.
+    StartX,
+    StartY,
+    EndX,
+    EndY,
 }
 
 impl Param {
@@ -36,6 +52,58 @@ impl Param {
         Self::Opacity,
     ];
 
+    pub const FROM: [Self; 4] = [
+        Self::FromRed,
+        Self::FromGreen,
+        Self::FromBlue,
+        Self::FromAlpha,
+    ];
+    pub const TO: [Self; 4] = [Self::ToRed, Self::ToGreen, Self::ToBlue, Self::ToAlpha];
+    pub const LINE: [Self; 4] = [Self::StartX, Self::StartY, Self::EndX, Self::EndY];
+
+    /// The settings that are one for the user and get their keyframes
+    /// together, such as the channels of a colour.
+    pub fn group(self) -> Vec<Self> {
+        let groups = [Self::FROM, Self::TO, Self::LINE];
+        let group = groups.iter().find(|g| g.contains(&self));
+        group.map_or_else(|| vec![self], |g| g.to_vec())
+    }
+
+    /// The value in `generator`, `None` for settings it does not have.
+    pub fn of_generator(self, generator: &Generator) -> Option<f64> {
+        let at = |group: [Self; 4]| group.iter().position(|p| *p == self);
+        if let Some(i) = at(Self::FROM) {
+            return Some(generator.primary_colour()[i].into());
+        }
+        if let Some(i) = at(Self::TO) {
+            return generator.end_colour().map(|c| c[i].into());
+        }
+        let i = at(Self::LINE)?;
+        let linear = generator.generator_type() == GeneratorType::Linear;
+        let (start, end) = generator.line().filter(|_| linear)?;
+        Some([start[0], start[1], end[0], end[1]][i])
+    }
+
+    fn set_in_generator(self, generator: &mut Generator, value: f64) {
+        let at = |group: [Self; 4]| group.iter().position(|p| *p == self);
+        let channel = value.round().clamp(0.0, 255.0) as u8;
+        if let Some(i) = at(Self::FROM) {
+            let mut colour = generator.primary_colour();
+            colour[i] = channel;
+            generator.set_from(colour);
+        } else if let (Some(i), Some(mut colour)) = (at(Self::TO), generator.end_colour()) {
+            colour[i] = channel;
+            generator.set_to(colour);
+        } else if let (Some(i), Some((mut start, mut end))) = (at(Self::LINE), generator.line()) {
+            if i < 2 {
+                start[i] = value;
+            } else {
+                end[i - 2] = value;
+            }
+            generator.set_line(start, end);
+        }
+    }
+
     /// The lowest and highest value.
     pub fn limits(self) -> (f64, f64) {
         match self {
@@ -44,6 +112,10 @@ impl Param {
             Self::Rotation => (-3600.0, 3600.0),
             Self::Opacity => (0.0, 1.0),
             Self::Volume => (MIN_GAIN_DB, MAX_GAIN_DB),
+            Self::StartX | Self::StartY | Self::EndX | Self::EndY => {
+                (-Generator::LINE_REACH, Generator::LINE_REACH)
+            }
+            _ => (0.0, 255.0),
         }
     }
 
@@ -61,7 +133,7 @@ impl Param {
             Self::Height => transform.height_scale(),
             Self::Rotation => transform.rotation,
             Self::Opacity => transform.opacity,
-            Self::Volume => return None,
+            _ => return None,
         })
     }
 }
@@ -303,7 +375,15 @@ impl Keyframes {
 impl Clip {
     /// The value `param` has when it is not animated.
     fn plain_value(&self, param: Param) -> f64 {
-        param.of(&self.transform).unwrap_or(self.gain_db)
+        let generator = self.generator.as_ref();
+        param
+            .of(&self.transform)
+            .or_else(|| generator.and_then(|g| param.of_generator(g)))
+            .unwrap_or(if param == Param::Volume {
+                self.gain_db
+            } else {
+                0.0
+            })
     }
 
     fn set_plain_value(&mut self, param: Param, value: f64) {
@@ -316,6 +396,11 @@ impl Clip {
             Param::Rotation => t.rotation = value,
             Param::Opacity => t.opacity = value,
             Param::Volume => self.gain_db = value,
+            _ => {
+                if let Some(generator) = &mut self.generator {
+                    param.set_in_generator(generator, value);
+                }
+            }
         }
     }
 
@@ -348,6 +433,53 @@ impl Clip {
             now.aspect = height / now.scale;
         }
         now
+    }
+
+    /// The generator at timeline time `t`.
+    pub fn generator_at(&self, t: Time) -> Option<Generator> {
+        let mut now = self.generator?;
+        for param in self.keyframes.params() {
+            if param.of_generator(&now).is_some() {
+                param.set_in_generator(&mut now, self.value_at(param, t));
+            }
+        }
+        Some(now.clamped())
+    }
+
+    /// Changes the generator as it is at timeline time `t`: animated settings
+    /// get a keyframe there, the others another plain value. Keyframes of
+    /// settings that the new type does not have are dropped.
+    pub fn update_generator_at(&mut self, t: Time, tolerance: Time, f: impl Fn(&mut Generator)) {
+        let (Some(plain), Some(before)) = (self.generator, self.generator_at(t)) else {
+            return;
+        };
+        let mut after = before;
+        f(&mut after);
+        let after = after.clamped();
+        if after.generator_type() != before.generator_type() {
+            self.generator = Some(plain.converted(after.generator_type()));
+            self.keyframes.0.retain(|param, _| {
+                param.of(&self.transform).is_some()
+                    || *param == Param::Volume
+                    || param.of_generator(&after).is_some()
+            });
+        }
+        for group in [Param::FROM, Param::TO, Param::LINE] {
+            let values = group.map(|p| p.of_generator(&after));
+            let now = self.generator_at(t).unwrap_or(after);
+            if values == group.map(|p| p.of_generator(&now)) {
+                continue;
+            }
+            for (param, value) in group.into_iter().zip(values) {
+                if let Some(value) = value {
+                    self.set_value_at(param, t, value, tolerance);
+                }
+            }
+        }
+        // The unused line of a radial gradient has no settings of its own.
+        if self.keyframes.is_empty() {
+            self.generator = Some(after);
+        }
     }
 
     /// The volume in decibels at timeline time `t`.
@@ -507,6 +639,39 @@ mod tests {
         // Moving the clip takes them along.
         c.start = s(3.0);
         assert_eq!(opacities(&c, &[8.9, 9.0]), [0.0, 1.0]);
+    }
+
+    #[test]
+    fn generators_are_animated() {
+        let mut c = clip();
+        assert_eq!(c.generator_at(s(3.0)), None);
+        c.update_generator_at(s(3.0), NEAR, |_| unreachable!());
+        c.media = None;
+        c.generator = Some(Generator::LINEAR_GRADIENT);
+        for param in Param::FROM.into_iter().chain(Param::LINE) {
+            assert_eq!(param.group().len(), 4);
+            c.add_keyframe(param, s(4.0), NEAR);
+        }
+        assert_eq!(Param::X.group(), [Param::X]);
+        c.update_generator_at(s(8.0), NEAR, |g| {
+            g.set_from([0, 0, 0, 255]);
+            g.set_to([1, 2, 3, 4]);
+            g.set_line([0.0, 0.0], [1.0, 1.0]);
+        });
+        let g = c.generator_at(s(6.0)).unwrap();
+        assert_eq!(g.primary_colour(), [128, 61, 35, 255]);
+        assert_eq!(g.end_colour(), Some([1, 2, 3, 4]), "not animated");
+        assert_eq!(g.line(), Some(([0.25, 0.0], [0.75, 1.0])));
+        // A solid colour keeps the keyframes of its colour only.
+        c.update_generator_at(s(6.0), NEAR, |g| *g = g.converted(GeneratorType::Solid));
+        assert!(c.is_animated(Param::FromRed) && c.is_animated(Param::Opacity));
+        assert!(!c.is_animated(Param::StartX));
+        c.remove_all_keyframes(s(4.0));
+        assert_eq!(c.generator_at(s(9.0)), c.generator);
+        let first = Generator::LINEAR_GRADIENT.primary_colour();
+        assert_eq!(c.generator.unwrap().primary_colour(), first);
+        c.update_generator_at(s(4.0), NEAR, |g| g.set_from([9; 4]));
+        assert_eq!(c.generator, Some(Generator::Solid { colour: [9; 4] }));
     }
 
     #[test]

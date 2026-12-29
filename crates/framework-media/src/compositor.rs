@@ -273,7 +273,7 @@ impl Compositor {
         if invisible && !self.handles {
             return Ok(());
         }
-        if let Some(generator) = clip.generator {
+        if let Some(generator) = clip.generator_at(t) {
             self.draw_generated(clip.id, generator, target, transform, opacity);
             return Ok(());
         }
