@@ -1904,7 +1904,8 @@ impl FrameworkApp {
             .filter_map(|b| {
                 let clip = self.state.project.clip(b.clip)?;
                 let t = clip.transform_at(self.state.playhead).clamped();
-                let o = crate::canvas::Outline::new(view, (b.width, b.height), &t);
+                let o = crate::canvas::Outline::new(view, (b.width, b.height), &t)
+                    .cropped(clip.crop_at(self.state.playhead));
                 Some((b.clip, o.keep_handle_in(area)))
             })
             .collect()
@@ -6190,6 +6191,18 @@ mod tests {
         drag(&mut app, &ctx, h, to);
         let r = transform(&app).rotation;
         assert!((r - 45.0).abs() < 2.0, "{r}");
+        // A cropped edge is as good as empty.
+        app.state.update_transforms(&[video], |t| t.rotation = 0.0);
+        app.state
+            .set_clip_value(&[video], framework_core::Param::CropLeft, 0.5);
+        frame(&mut app, &ctx, vec![]);
+        let (view, _) = app.preview_view.expect("preview drawn");
+        let left = view.left_center() + vec2(view.width() * 0.25, 0.0);
+        frame(&mut app, &ctx, click(left));
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.state.selected_clips.is_empty());
+        app.state.selected_clips = vec![video];
+        frame(&mut app, &ctx, vec![]);
         // Clicking next to a small picture clears the selection.
         app.state.update_transforms(&[video], |t| {
             *t = framework_core::Transform {

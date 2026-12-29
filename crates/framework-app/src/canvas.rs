@@ -3,7 +3,7 @@
 
 use crate::theme;
 use egui::{Color32, Pos2, Rect, Stroke, Vec2, vec2};
-use framework_core::{Point, Transform};
+use framework_core::{Crop, Point, Transform};
 
 /// Distance of the rotation handle above the top edge, in points.
 pub const ROTATE_DISTANCE: f32 = 24.0;
@@ -27,6 +27,8 @@ pub struct Outline {
     pub angle: f32,
     /// Offset of the rotation handle from the centre, along the rotated y axis.
     handle: f32,
+    /// The parts of the picture that are not shown and do not react.
+    crop: Crop,
 }
 
 impl Outline {
@@ -43,7 +45,13 @@ impl Outline {
             ),
             angle: t.rotation.to_radians() as f32,
             handle: -half_y - ROTATE_DISTANCE,
+            crop: Crop::default(),
         }
+    }
+
+    pub fn cropped(mut self, crop: Crop) -> Self {
+        self.crop = crop;
+        self
     }
 
     /// Puts the rotation handle above the picture, or below it when that would
@@ -133,9 +141,11 @@ impl Outline {
         self.centre + self.rotate(vec2(0.0, self.handle))
     }
 
+    /// Whether the part of the picture left after cropping is under `p`.
     pub fn contains(&self, p: Pos2) -> bool {
-        let local = self.unrotate(p - self.centre);
-        local.x.abs() <= self.half.x && local.y.abs() <= self.half.y
+        let [x, y] = self.to_picture(p);
+        let c = self.crop;
+        x >= c.left && x <= 1.0 - c.right && y >= c.top && y <= 1.0 - c.bottom
     }
 
     /// The handle under `p`, preferring the small handles over the body.
@@ -315,6 +325,15 @@ mod tests {
         assert_eq!(o.hit(pos2(151.0, 76.0)), Some(Handle::Corner(2)));
         assert_eq!(o.hit(pos2(100.0, 50.0)), Some(Handle::Move));
         assert_eq!(o.hit(pos2(10.0, 10.0)), None);
+        // Cropped parts do not react, the corners still do.
+        let crop = Crop {
+            left: 0.5,
+            ..Crop::default()
+        };
+        let cropped = o.cropped(crop);
+        assert_eq!(cropped.hit(pos2(80.0, 50.0)), None);
+        assert_eq!(cropped.hit(pos2(120.0, 50.0)), Some(Handle::Move));
+        assert_eq!(cropped.hit(pos2(50.0, 25.0)), Some(Handle::Corner(0)));
         // A quarter turn swaps the extents.
         let t = Transform {
             rotation: 90.0,
