@@ -5,6 +5,7 @@
 
 mod audio;
 mod compositor;
+mod effects;
 mod error;
 mod export;
 mod preview;
@@ -16,6 +17,7 @@ mod video;
 pub use audio::AudioReader;
 pub use audio::OUTPUT_CHANNELS;
 pub use compositor::LayerBox;
+pub use effects::preview_effects;
 pub use error::MediaError;
 pub use export::{AudioMixer, ExportProgress, export};
 pub use preview::{PreviewRenderer, RgbaImage};

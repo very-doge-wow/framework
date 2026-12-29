@@ -3,7 +3,7 @@
 use super::{FrameworkApp, HEADER_WIDTH, SNAP_PX, volume_text};
 use crate::theme;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, vec2};
-use framework_core::{Clip, ClipId, Interpolation, Keyframe, Param, Time};
+use framework_core::{Animated, EffectParam, Interpolation, Keyframe, Owner, Param, Time, Unit};
 
 pub(super) const LANE_HEIGHT: f32 = 64.0;
 /// Lanes shown at once; more are reached by scrolling.
@@ -31,15 +31,15 @@ pub(super) enum KeyState {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Key {
-    clip: ClipId,
+    clip: Owner,
     param: Param,
     /// Unlike an index, it still means the same one after others are added.
     time: Time,
 }
 
 impl Key {
-    fn index(self, clip: &Clip) -> Option<usize> {
-        let keys = clip.keyframes.of(self.param);
+    fn index(self, clip: &dyn Animated) -> Option<usize> {
+        let keys = clip.keyframes().of(self.param);
         keys.iter().position(|k| k.time == self.time)
     }
 }
@@ -106,7 +106,7 @@ enum IconAction {
 #[derive(Default)]
 pub(super) struct KeyframeUi {
     /// Open lanes, top first.
-    lanes: Vec<(ClipId, Param)>,
+    lanes: Vec<(Owner, Param)>,
     selected: Option<Key>,
     drag: Option<KeyDrag>,
     /// The point of a custom curve that is dragged in the menu, 0 or 1.
@@ -123,8 +123,33 @@ pub(super) struct KeyframeUi {
     pub(super) icons: Vec<(Param, Rect)>,
 }
 
+/// Whether `t` is on the clip.
+fn contains(clip: &dyn Animated, t: Time) -> bool {
+    t >= clip.start_time() && t < clip.end_time()
+}
+
+/// The name of an effect's setting, with that of the effect.
+fn effect_label(of: &dyn Animated, param: Param) -> Option<String> {
+    let Param::Effect(id, own) = param else {
+        return None;
+    };
+    let kind = of.effects().iter().find(|e| e.id == id)?.kind.label();
+    Some(match own {
+        EffectParam::Enabled => format!("{kind} on"),
+        _ => format!("{kind}: {}", own.spec().label.to_lowercase()),
+    })
+}
+
+impl KeyframeUi {
+    #[cfg(test)]
+    pub(super) fn open_lanes(&self) -> usize {
+        self.lanes.len()
+    }
+}
+
 pub(super) fn label(param: Param) -> &'static str {
     match param {
+        Param::Effect(_, own) => own.spec().label,
         Param::X => "Position X",
         Param::Y => "Position Y",
         Param::Width => "Width",
@@ -142,11 +167,11 @@ pub(super) fn label(param: Param) -> &'static str {
     }
 }
 
-fn colour_at(clip: &Clip, group: [Param; 4], t: Time) -> [u8; 4] {
+fn colour_at(clip: &dyn Animated, group: [Param; 4], t: Time) -> [u8; 4] {
     group.map(|p| clip.value_at(p, t).round() as u8)
 }
 
-fn value_text(clip: &Clip, param: Param, t: Time) -> String {
+fn value_text(clip: &dyn Animated, param: Param, t: Time) -> String {
     let value = clip.value_at(param, t);
     if let Some(group) = colour_group(param) {
         let [r, g, b, a] = colour_at(clip, group, t);
@@ -158,6 +183,10 @@ fn value_text(clip: &Clip, param: Param, t: Time) -> String {
         return format!("{x1:.0}, {y1:.0} – {x2:.0}, {y2:.0} %");
     }
     match param {
+        Param::Effect(_, own) if own.spec().unit == Unit::Toggle => {
+            if value >= 0.5 { "On" } else { "Off" }.into()
+        }
+        Param::Effect(_, own) if own.spec().unit == Unit::Degrees => format!("{value:.1}°"),
         Param::Rotation => format!("{value:.1}°"),
         Param::Volume => format!("{} dB", volume_text(value)),
         _ => format!("{:.1} %", value * 100.0),
@@ -172,19 +201,19 @@ fn colour_group(param: Param) -> Option<[Param; 4]> {
 
 /// The values a lane shows: all there are, or what the keyframes use with
 /// some space. `None` for settings made of several values, which have no curve.
-fn value_range(clip: &Clip, param: Param) -> Option<(f64, f64)> {
+fn value_range(clip: &dyn Animated, param: Param) -> Option<(f64, f64)> {
     if param.group().len() > 1 {
         return None;
     }
     let limits = param.limits();
     let space = match param {
-        Param::Opacity | Param::Volume => return Some(limits),
+        Param::Opacity | Param::Volume | Param::Effect(..) => return Some(limits),
         _ if Param::CROP.contains(&param) => return Some(limits),
         Param::Rotation => 15.0,
         _ => 0.25,
     };
-    let plain = clip.value_at(param, clip.start);
-    let values = clip.keyframes.of(param).iter().map(|k| k.value);
+    let plain = clip.value_at(param, clip.start_time());
+    let values = clip.keyframes().of(param).iter().map(|k| k.value);
     let (lo, hi) = values.fold((plain, plain), |(lo, hi), v| (lo.min(v), hi.max(v)));
     let space = ((hi - lo) * 0.25).max(space);
     Some(((lo - space).max(limits.0), (hi + space).min(limits.1)))
@@ -238,10 +267,10 @@ fn icon(ui: &mut Ui, state: KeyState) -> egui::Response {
 }
 
 impl FrameworkApp {
-    fn key_state(&self, clip: &Clip, param: Param) -> KeyState {
-        let t = self.state.edit_time(clip) - clip.start;
+    fn key_state(&self, clip: &dyn Animated, param: Param) -> KeyState {
+        let t = self.state.edit_time(clip) - clip.start_time();
         let near = self.state.keyframe_tolerance();
-        match clip.keyframes.index_near(param, t, near) {
+        match clip.keyframes().index_near(param, t, near) {
             Some(_) => KeyState::AtKeyframe,
             None if clip.is_animated(param) => KeyState::Animated,
             None => KeyState::Plain,
@@ -250,12 +279,21 @@ impl FrameworkApp {
 
     /// The icon that shows whether a setting of `ids` has keyframes. A click
     /// opens the lane of the first clip.
-    pub(super) fn keyframe_icon(&mut self, ui: &mut Ui, ids: &[ClipId], param: Param) {
-        let Some(clip) = ids.first().and_then(|id| self.state.project.clip(*id)) else {
+    pub(super) fn keyframe_icon(
+        &mut self,
+        ui: &mut Ui,
+        ids: &[impl Into<Owner> + Copy],
+        param: Param,
+    ) {
+        let ids: Vec<Owner> = ids.iter().map(|id| (*id).into()).collect();
+        let Some(&first) = ids.first() else {
+            return;
+        };
+        let Some(clip) = self.state.project.animated(first) else {
             return;
         };
         let state = self.key_state(clip, param);
-        let lane = (clip.id, param);
+        let lane = (first, param);
         let tip = match state {
             KeyState::Plain => "No keyframes",
             KeyState::Animated => "Has keyframes, but none at the playhead",
@@ -282,7 +320,7 @@ impl FrameworkApp {
             }
         });
         if let Some(action) = action {
-            self.keyframe_action(ids, lane, action);
+            self.keyframe_action(&ids, lane, action);
         }
     }
 
@@ -296,7 +334,7 @@ impl FrameworkApp {
         }
     }
 
-    fn keyframe_action(&mut self, ids: &[ClipId], lane: (ClipId, Param), action: IconAction) {
+    fn keyframe_action(&mut self, ids: &[Owner], lane: (Owner, Param), action: IconAction) {
         let param = lane.1;
         let params: Vec<Param> = [param].into_iter().chain(self.linked(param)).collect();
         let open = self.keyframes.lanes.contains(&lane);
@@ -330,7 +368,7 @@ impl FrameworkApp {
         let Some(key) = self.keyframes.selected.take() else {
             return false;
         };
-        let clip = self.state.project.clip(key.clip);
+        let clip = self.state.project.animated(key.clip);
         if clip.and_then(|c| key.index(c)).is_none() {
             return false;
         }
@@ -346,9 +384,9 @@ impl FrameworkApp {
         self.keyframes.selected = None;
         let near = self.state.keyframe_tolerance();
         let linked = self.linked(key.param);
-        self.state.edit_clip("Removed keyframe", key.clip, |c| {
+        self.state.edit_owner("Removed keyframe", key.clip, |c| {
             for param in [key.param].into_iter().chain(linked) {
-                if let Some(index) = c.keyframes.index_near(param, key.time, near) {
+                if let Some(index) = c.keyframes().index_near(param, key.time, near) {
                     c.remove_keyframe(param, index);
                 }
             }
@@ -359,9 +397,11 @@ impl FrameworkApp {
     /// The open keyframe lanes, between the preview and the timeline.
     pub(super) fn keyframe_lanes(&mut self, ui: &mut Ui) {
         let project = &self.state.project;
-        self.keyframes
-            .lanes
-            .retain(|(clip, param)| project.clip(*clip).is_some_and(|c| c.has_setting(*param)));
+        self.keyframes.lanes.retain(|(clip, param)| {
+            project
+                .animated(*clip)
+                .is_some_and(|c| c.has_setting(*param))
+        });
         self.keyframes.bodies.clear();
         // A press elsewhere is about something else, and so is Delete after it.
         let pressed = ui.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()));
@@ -427,7 +467,7 @@ impl FrameworkApp {
         }
     }
 
-    fn keyframe_lane(&mut self, ui: &mut Ui, rect: Rect, id: ClipId, param: Param) {
+    fn keyframe_lane(&mut self, ui: &mut Ui, rect: Rect, id: Owner, param: Param) {
         let origin = self.timeline_rect.left() + HEADER_WIDTH;
         let body = Rect::from_min_max(
             Pos2::new(origin, rect.top() + 1.0),
@@ -444,14 +484,21 @@ impl FrameworkApp {
         self.paint_keyframe_lane(ui, body, id, param);
     }
 
-    fn lane_header(&mut self, ui: &mut Ui, rect: Rect, id: ClipId, param: Param) {
-        let Some(clip) = self.state.project.clip(id) else {
+    fn lane_header(&mut self, ui: &mut Ui, rect: Rect, id: Owner, param: Param) {
+        let Some(clip) = self.state.project.animated(id) else {
             return;
         };
-        let name = match (clip.media, &clip.generator) {
-            (Some(media), _) => self.state.project.media(media).map(|m| m.display_name()),
-            (None, generator) => generator.as_ref().map(|g| g.label().to_owned()),
+        let project = &self.state.project;
+        let name = match id {
+            Owner::Lane(id) => project.track(id).map(|t| format!("Lane {}", t.name)),
+            Owner::Clip(id) => project
+                .clip(id)
+                .and_then(|c| match (c.media, &c.generator) {
+                    (Some(media), _) => project.media(media).map(|m| m.display_name()),
+                    (None, generator) => generator.as_ref().map(|g| g.label().to_owned()),
+                }),
         };
+        let title = effect_label(clip, param).unwrap_or_else(|| label(param).into());
         let state = self.key_state(clip, param);
         let value = value_text(clip, param, self.state.edit_time(clip));
         let header = Rect::from_min_size(rect.min, vec2(HEADER_WIDTH - 4.0, rect.height() - 1.0));
@@ -464,12 +511,14 @@ impl FrameworkApp {
         ui.scope_builder(builder, |ui| {
             ui.spacing_mut().item_spacing = vec2(4.0, 1.0);
             ui.horizontal(|ui| {
-                ui.strong(label(param));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let close = egui::Button::new("×").frame(false);
                     if ui.add(close).on_hover_text("Close this lane").clicked() {
                         action = Some(IconAction::ToggleLane);
                     }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(egui::RichText::new(title).strong()).truncate());
+                    });
                 });
             });
             let name = egui::RichText::new(name.unwrap_or_default())
@@ -496,11 +545,11 @@ impl FrameworkApp {
         &self,
         body: Rect,
         range: Option<(f64, f64)>,
-        clip: &Clip,
+        clip: &dyn Animated,
         k: &Keyframe,
     ) -> Option<Pos2> {
-        let shown = k.time >= Time::ZERO && k.time <= clip.duration;
-        let x = body.left() + self.state.time_to_x(clip.start + k.time);
+        let shown = k.time >= Time::ZERO && k.time <= clip.length();
+        let x = body.left() + self.state.time_to_x(clip.start_time() + k.time);
         shown.then(|| Pos2::new(x, y_of(body, range, k.value)))
     }
 
@@ -509,16 +558,16 @@ impl FrameworkApp {
         &self,
         body: Rect,
         range: Option<(f64, f64)>,
-        clip: &Clip,
+        (id, clip): (Owner, &dyn Animated),
         param: Param,
         p: Pos2,
     ) -> Option<Key> {
-        let keys = clip.keyframes.of(param).iter();
+        let keys = clip.keyframes().of(param).iter();
         keys.filter_map(|k| Some((k.time, self.key_pos(body, range, clip, k)?.distance(p))))
             .filter(|(_, d)| *d <= HIT_PX)
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(time, _)| Key {
-                clip: clip.id,
+                clip: id,
                 param,
                 time,
             })
@@ -536,19 +585,20 @@ impl FrameworkApp {
         ui: &Ui,
         response: &egui::Response,
         body: Rect,
-        id: ClipId,
+        id: Owner,
         param: Param,
     ) {
-        let Some(clip) = self.state.project.clip(id).cloned() else {
+        let Some(clip) = self.state.project.animated(id).map(|c| c.snapshot()) else {
             return;
         };
-        let range = value_range(&clip, param);
-        let at = |p: Pos2| self.key_at(body, range, &clip, param, p);
+        let clip = &*clip;
+        let range = value_range(clip, param);
+        let at = |p: Pos2| self.key_at(body, range, (id, clip), param, p);
         let time = |p: Pos2| self.state.x_to_time(p.x - body.left());
         let on_line = |p: Pos2| {
             let t = time(p);
             let y = y_of(body, range, clip.value_at(param, t));
-            clip.contains(t) && (p.y - y).abs() <= HIT_PX
+            contains(clip, t) && (p.y - y).abs() <= HIT_PX
         };
         if let Some(p) = response.hover_pos() {
             let icon = match at(p) {
@@ -565,13 +615,13 @@ impl FrameworkApp {
         let clicked = pointer.map(|p| (p, time(p), on_line(p)));
         if response.drag_started()
             && let Some((from, key)) = pressed
-            && let Some(index) = key.index(&clip)
+            && let Some(index) = key.index(clip)
         {
-            let start = clip.keyframes.of(param)[index];
+            let start = clip.keyframes().of(param)[index];
             let near = self.state.keyframe_tolerance();
             let linked = self.linked(param).into_iter().filter_map(|param| {
-                let index = clip.keyframes.index_near(param, start.time, near)?;
-                let value = clip.keyframes.of(param)[index].value;
+                let index = clip.keyframes().index_near(param, start.time, near)?;
+                let value = clip.keyframes().of(param)[index].value;
                 Some(LinkedKey {
                     param,
                     index,
@@ -593,10 +643,13 @@ impl FrameworkApp {
         } else if (response.clicked() || response.double_clicked())
             && let Some((p, at, on_line)) = clicked
         {
-            let t = self.nearest_frame(at).max(clip.start).min(clip.end());
+            let t = self
+                .nearest_frame(at)
+                .max(clip.start_time())
+                .min(clip.end_time());
             let value = if on_line {
                 Some(clip.value_at(param, t))
-            } else if response.double_clicked() && clip.contains(at) {
+            } else if response.double_clicked() && contains(clip, at) {
                 let up = f64::from(body.bottom() - PAD - p.y);
                 let lowest = range.map_or_else(|| clip.value_at(param, t), |r| r.0);
                 Some(lowest + up * value_per_px(body, range))
@@ -607,21 +660,22 @@ impl FrameworkApp {
                 _ if key.is_some() => self.keyframes.selected = key,
                 Some(value) => {
                     let near = self.state.keyframe_tolerance();
-                    let relative = t - clip.start;
+                    let relative = t - clip.start_time();
                     let linked = self.linked(param);
-                    self.state.edit_clip("Added keyframe", id, |c| {
+                    self.state.edit_owner("Added keyframe", id, |c| {
                         let mut value = value;
                         let now = c.value_at(param, t);
                         for linked in linked {
                             let other = LinkedValue::new(linked, now, c.value_at(linked, t));
                             value = other.limit(param, value);
-                            c.keyframes.set(linked, relative, other.with(value), near);
+                            c.keyframes_mut()
+                                .set(linked, relative, other.with(value), near);
                         }
-                        c.keyframes.set(param, relative, value, near);
+                        c.keyframes_mut().set(param, relative, value, near);
                     });
-                    let clip = self.state.project.clip(id);
-                    let index = clip.and_then(|c| c.keyframes.index_near(param, relative, near));
-                    let keys = clip.map_or(&[][..], |c| c.keyframes.of(param));
+                    let clip = self.state.project.animated(id);
+                    let index = clip.and_then(|c| c.keyframes().index_near(param, relative, near));
+                    let keys = clip.map_or(&[][..], |c| c.keyframes().of(param));
                     self.keyframes.selected = index.map(|index| Key {
                         clip: id,
                         param,
@@ -642,20 +696,20 @@ impl FrameworkApp {
         // Stays open while a custom curve is edited in it.
         let menu = egui::Popup::context_menu(response)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .show(|ui| self.keyframe_menu(ui, &clip, param));
+            .show(|ui| self.keyframe_menu(ui, (id, clip), param));
         let own = |k: Key| k.clip == id && k.param == param;
         if menu.is_none() && self.keyframes.menu.is_some_and(own) {
             self.end_curve_drag();
         }
-        self.drag_key(ui, response, body, &clip, param);
+        self.drag_key(ui, response, body, (id, clip), param);
     }
 
-    fn keyframe_menu(&mut self, ui: &mut Ui, clip: &Clip, param: Param) {
-        let keys = clip.keyframes.of(param);
+    fn keyframe_menu(&mut self, ui: &mut Ui, (id, clip): (Owner, &dyn Animated), param: Param) {
+        let keys = clip.keyframes().of(param);
         let key = self
             .keyframes
             .menu
-            .filter(|k| k.clip == clip.id && k.param == param);
+            .filter(|k| k.clip == id && k.param == param);
         if let Some(key) = key
             && let Some(index) = key.index(clip)
         {
@@ -664,56 +718,58 @@ impl FrameworkApp {
                 ui.close();
             }
             ui.separator();
-            ui.label(egui::RichText::new("Until the next keyframe").small());
-            let current = keys[index].interpolation;
-            let mut chosen = None;
-            for (label, to) in PRESETS {
-                if ui.radio(current == to, label).clicked() {
-                    chosen = Some(to);
+            if !param.is_toggle() {
+                ui.label(egui::RichText::new("Until the next keyframe").small());
+                let current = keys[index].interpolation;
+                let mut chosen = None;
+                for (label, to) in PRESETS {
+                    if ui.radio(current == to, label).clicked() {
+                        chosen = Some(to);
+                    }
                 }
-            }
-            let custom = matches!(current, Interpolation::Bezier(_));
-            if ui.radio(custom, "Custom curve").clicked() && !custom {
-                let curve = current.curve().unwrap_or([0.25, 0.25, 0.75, 0.75]);
-                chosen = Some(Interpolation::Bezier(curve));
-            }
-            if let Interpolation::Bezier(points) = current
-                && let Some(points) = self.curve_editor(ui, points)
-            {
-                chosen = Some(Interpolation::Bezier(points));
-            }
-            if let Some(to) = chosen {
-                let close = !matches!(to, Interpolation::Bezier(_));
-                let near = self.state.keyframe_tolerance();
-                let linked = self.linked(param);
-                let change = |c: &mut Clip| {
-                    c.keyframes.set_interpolation(param, index, to);
-                    for linked in linked {
-                        if let Some(index) = c.keyframes.index_near(linked, key.time, near) {
-                            c.keyframes.set_interpolation(linked, index, to);
+                let custom = matches!(current, Interpolation::Bezier(_));
+                if ui.radio(custom, "Custom curve").clicked() && !custom {
+                    let curve = current.curve().unwrap_or([0.25, 0.25, 0.75, 0.75]);
+                    chosen = Some(Interpolation::Bezier(curve));
+                }
+                if let Interpolation::Bezier(points) = current
+                    && let Some(points) = self.curve_editor(ui, points)
+                {
+                    chosen = Some(Interpolation::Bezier(points));
+                }
+                if let Some(to) = chosen {
+                    let close = !matches!(to, Interpolation::Bezier(_));
+                    let near = self.state.keyframe_tolerance();
+                    let linked = self.linked(param);
+                    let change = |c: &mut dyn Animated| {
+                        c.keyframes_mut().set_interpolation(param, index, to);
+                        for linked in linked {
+                            if let Some(index) = c.keyframes().index_near(linked, key.time, near) {
+                                c.keyframes_mut().set_interpolation(linked, index, to);
+                            }
                         }
+                    };
+                    if self.keyframes.curve_drag.is_some() {
+                        if let Some(clip) = self.state.project.animated_mut(id) {
+                            change(clip);
+                        }
+                    } else {
+                        self.state.edit_owner("Changed keyframe", id, change);
                     }
-                };
-                if self.keyframes.curve_drag.is_some() {
-                    if let Ok(clip) = self.state.project.clip_mut(clip.id) {
-                        change(clip);
+                    self.keyframes_changed(param);
+                    if self.keyframes.curve_done {
+                        self.end_curve_drag();
                     }
-                } else {
-                    self.state.edit_clip("Changed keyframe", clip.id, change);
+                    if close {
+                        ui.close();
+                    }
                 }
-                self.keyframes_changed(param);
-                if self.keyframes.curve_done {
-                    self.end_curve_drag();
-                }
-                if close {
-                    ui.close();
-                }
+                ui.separator();
             }
-            ui.separator();
         }
         let all = egui::Button::new("Remove keyframes");
         if ui.add_enabled(!keys.is_empty(), all).clicked() {
-            self.keyframe_action(&[clip.id], (clip.id, param), IconAction::RemoveAll);
+            self.keyframe_action(&[id], (id, param), IconAction::RemoveAll);
             ui.close();
         }
     }
@@ -779,7 +835,7 @@ impl FrameworkApp {
         ui: &Ui,
         response: &egui::Response,
         body: Rect,
-        clip: &Clip,
+        (id, clip): (Owner, &dyn Animated),
         param: Param,
     ) {
         let Some(d) = &self.keyframes.drag else {
@@ -788,7 +844,7 @@ impl FrameworkApp {
         let Some(now) = response.interact_pointer_pos() else {
             return;
         };
-        if d.key.clip != clip.id || d.key.param != param {
+        if d.key.clip != id || d.key.param != param {
             return;
         }
         ui.set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -804,36 +860,38 @@ impl FrameworkApp {
         let mut time = d.time;
         if moved.x != 0.0 {
             let by = Time::from_seconds(f64::from(moved.x / self.state.zoom));
-            let t = clip.start + d.time + by;
+            let t = clip.start_time() + d.time + by;
             let to_playhead = self.state.time_to_x(self.state.playhead) - self.state.time_to_x(t);
             let t = if self.snapping && to_playhead.abs() <= SNAP_PX {
                 self.state.playhead
             } else {
                 self.nearest_frame(t)
             };
-            time = (t - clip.start).max(Time::ZERO).min(clip.duration);
+            time = (t - clip.start_time()).max(Time::ZERO).min(clip.length());
         }
         let value = d.value - f64::from(moved.y) * value_per_px(body, d.range);
         let index = d.index;
         let gap = self.state.min_clip_length();
-        let Ok(clip) = self.state.project.clip_mut(clip.id) else {
+        let Some(clip) = self.state.project.animated_mut(id) else {
             return;
         };
-        let before = clip.keyframes.of(param).get(index).copied();
+        let before = clip.keyframes().of(param).get(index).copied();
         let linked = d.linked.iter();
         let value = linked.fold(value, |v, l| l.value.limit(param, v));
-        clip.keyframes.move_key(param, index, time, value, gap);
-        let after = clip.keyframes.of(param).get(index).copied();
+        clip.keyframes_mut()
+            .move_key(param, index, time, value, gap);
+        let after = clip.keyframes().of(param).get(index).copied();
         for (l, k) in d.linked.iter().zip(std::iter::repeat(after).flatten()) {
-            clip.keyframes
+            clip.keyframes_mut()
                 .move_key(l.param, l.index, k.time, l.value.with(k.value), gap);
             // Both stop where a neighbour of either is in the way.
-            let linked = clip.keyframes.of(l.param).get(l.index).map(|k| k.time);
+            let linked = clip.keyframes().of(l.param).get(l.index).map(|k| k.time);
             if let Some(time) = linked.filter(|t| *t != k.time) {
-                clip.keyframes.move_key(param, index, time, k.value, gap);
+                clip.keyframes_mut()
+                    .move_key(param, index, time, k.value, gap);
             }
         }
-        let after = clip.keyframes.of(param).get(index).copied();
+        let after = clip.keyframes().of(param).get(index).copied();
         if let (Some(selected), Some(k)) = (&mut self.keyframes.selected, after) {
             selected.time = k.time;
         }
@@ -842,14 +900,18 @@ impl FrameworkApp {
         }
     }
 
-    fn paint_keyframe_lane(&self, ui: &Ui, body: Rect, id: ClipId, param: Param) {
-        let Some(clip) = self.state.project.clip(id) else {
+    fn paint_keyframe_lane(&self, ui: &Ui, body: Rect, id: Owner, param: Param) {
+        let Some(clip) = self.state.project.animated(id) else {
             return;
         };
         let painter = ui.painter_at(body.intersect(ui.clip_rect()));
         painter.rect_filled(body, 4.0, theme::LANE);
         let x_of = |t: Time| body.left() + self.state.time_to_x(t);
-        let span = Rect::from_x_y_ranges(x_of(clip.start)..=x_of(clip.end()), body.y_range());
+        let span = Rect::from_x_y_ranges(
+            x_of(clip.start_time())..=x_of(clip.end_time()),
+            body.y_range(),
+        )
+        .intersect(body);
         painter.rect_filled(span, 4.0, theme::ACTIVE_LANE);
         let dragged = self.keyframes.drag.as_ref();
         let range = dragged
@@ -882,7 +944,7 @@ impl FrameworkApp {
             });
             painter.line(line.collect(), Stroke::new(1.5, color));
         }
-        for k in clip.keyframes.of(param) {
+        for k in clip.keyframes().of(param) {
             let key = Key {
                 clip: id,
                 param,
@@ -924,6 +986,7 @@ mod tests {
     use super::super::tests::*;
     use super::*;
     use egui::{Event, Modifiers, PointerButton, pos2};
+    use framework_core::{Clip, ClipId};
 
     /// An image from 0 s on, selected, with the playhead at 1 s.
     fn app_with_image() -> (egui::Context, FrameworkApp, ClipId) {
@@ -991,7 +1054,7 @@ mod tests {
         let param = Param::Opacity;
         let icon = icon_at(&app, param);
         click_at(&mut app, &ctx, icon);
-        assert_eq!(app.keyframes.lanes, [(id, param)]);
+        assert_eq!(app.keyframes.lanes, [(id.into(), param)]);
         assert_eq!(app.state.undo_depth(), 0, "opening a lane changes nothing");
         let body = body(&app, param);
         let line = body.top() + PAD;
@@ -1039,7 +1102,7 @@ mod tests {
     fn controls_change_the_keyframe_at_the_playhead() {
         let (ctx, mut app, id) = app_with_image();
         let act = |app: &mut FrameworkApp, param, action| {
-            app.keyframe_action(&[id], (id, param), action);
+            app.keyframe_action(&[id.into()], (id.into(), param), action);
         };
         act(&mut app, Param::X, IconAction::Add);
         app.state.playhead = Time::from_seconds(2.0);
@@ -1153,7 +1216,7 @@ mod tests {
     fn a_selected_keyframe_stays_selected_when_others_are_added() {
         let (ctx, mut app, id) = app_with_image();
         let param = Param::Opacity;
-        app.keyframe_action(&[id], (id, param), IconAction::Add);
+        app.keyframe_action(&[id.into()], (id.into(), param), IconAction::Add);
         frame(&mut app, &ctx, vec![]);
         let lane = body(&app, param);
         click_at(&mut app, &ctx, pos2(lane.left() + 100.0, lane.top() + PAD));
@@ -1171,7 +1234,7 @@ mod tests {
         let (ctx, mut app, id) = app_with_image();
         let (w, h) = (Param::Width, Param::Height);
         app.state.project.clip_mut(id).unwrap().transform.aspect = 0.5;
-        app.keyframe_action(&[id], (id, w), IconAction::ToggleLane);
+        app.keyframe_action(&[id.into()], (id.into(), w), IconAction::ToggleLane);
         frame(&mut app, &ctx, vec![]);
         let lane = body(&app, w);
         let range = value_range(app.state.project.clip(id).unwrap(), w);
@@ -1214,7 +1277,7 @@ mod tests {
             let t = Time::from_seconds(t);
             clip.keyframes.set(param, t, value, near);
         }
-        app.keyframe_action(&[id], (id, w), IconAction::ToggleLane);
+        app.keyframe_action(&[id.into()], (id.into(), w), IconAction::ToggleLane);
         frame(&mut app, &ctx, vec![]);
         let lane = body(&app, w);
         let range = value_range(app.state.project.clip(id).unwrap(), w);
@@ -1273,7 +1336,7 @@ mod tests {
         let solid = |g: &mut Generator| *g = Generator::SOLID;
         app.state.update_generators(&[id], solid);
         frame(&mut app, &ctx, vec![]);
-        assert_eq!(app.keyframes.lanes, [(id, Param::FromRed)]);
+        assert_eq!(app.keyframes.lanes, [(id.into(), Param::FromRed)]);
     }
 
     #[test]
@@ -1285,7 +1348,7 @@ mod tests {
         right_click(&mut app, &ctx, icon);
         click_at(&mut app, &ctx, icon + vec2(30.0, 20.0));
         assert_eq!(keys(&app, id, param), [(1.0, 0.0)]);
-        assert_eq!(app.keyframes.lanes, [(id, param)]);
+        assert_eq!(app.keyframes.lanes, [(id.into(), param)]);
         let lane = body(&app, param);
         let key = pos2(lane.left() + 100.0, lane.center().y);
         right_click(&mut app, &ctx, key);
@@ -1325,9 +1388,13 @@ mod tests {
             .set(param, Time::from_seconds(1.0), 0.0, near);
         let curve = Interpolation::Bezier([0.2, 0.2, 0.8, 0.8]);
         clip.keyframes.set_interpolation(param, 0, curve);
-        app.keyframe_action(&[id], (id, param), IconAction::ToggleLane);
+        app.keyframe_action(&[id.into()], (id.into(), param), IconAction::ToggleLane);
         // The lane of another setting must not end the drag.
-        app.keyframe_action(&[id], (id, Param::Opacity), IconAction::ToggleLane);
+        app.keyframe_action(
+            &[id.into()],
+            (id.into(), Param::Opacity),
+            IconAction::ToggleLane,
+        );
         frame(&mut app, &ctx, vec![]);
         let lane = body(&app, param);
         let key = pos2(lane.left() + 100.0, lane.center().y);
@@ -1360,7 +1427,7 @@ mod tests {
         assert_eq!(app.state.undo_depth(), 1);
         let icon = icon_at(&app, Param::CropTop);
         click_at(&mut app, &ctx, icon);
-        assert_eq!(app.keyframes.lanes, [(id, Param::CropTop)]);
+        assert_eq!(app.keyframes.lanes, [(id.into(), Param::CropTop)]);
         assert_eq!(label(Param::CropTop), "Crop top");
         app.state.undo();
         assert_eq!(top(&app), 0.0);

@@ -1,5 +1,6 @@
+use crate::effect::Effect;
 use crate::generator::Generator;
-use crate::keyframe::{Keyframes, Param};
+use crate::keyframe::{Animated, Keyframes, Param};
 use crate::settings::ProjectSettings;
 use crate::time::{Rational, Time};
 use serde::{Deserialize, Serialize};
@@ -8,7 +9,7 @@ use uuid::Uuid;
 
 /// Current on-disk project format version. Bump when the schema changes in a
 /// way that older readers cannot handle and add a migration in [`Project::from_json`].
-pub const PROJECT_FORMAT_VERSION: u32 = 11;
+pub const PROJECT_FORMAT_VERSION: u32 = 12;
 /// Version 3 added clip transforms; projects without them are still written as 2.
 const TRANSFORM_FORMAT_VERSION: u32 = 3;
 /// First format version with clip fades.
@@ -26,6 +27,8 @@ const VOLUME_FORMAT_VERSION: u32 = 9;
 const KEYFRAME_FORMAT_VERSION: u32 = 10;
 /// Oldest version that knows [`Clip::crop`].
 const CROP_FORMAT_VERSION: u32 = 11;
+/// First format version with effects.
+const EFFECT_FORMAT_VERSION: u32 = 12;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProjectError {
@@ -85,6 +88,19 @@ id_type!(MediaId);
 id_type!(TrackId);
 id_type!(ClipId);
 id_type!(GroupId);
+
+/// What effects and keyframes belong to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Owner {
+    Clip(ClipId),
+    Lane(TrackId),
+}
+
+impl From<ClipId> for Owner {
+    fn from(id: ClipId) -> Self {
+        Self::Clip(id)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -367,6 +383,9 @@ pub struct Clip {
     pub keyframes: Keyframes,
     #[serde(default, skip_serializing_if = "Crop::is_none")]
     pub crop: Crop,
+    /// Applied to the cropped picture, first to last.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effects: Vec<Effect>,
 }
 
 impl Clip {
@@ -386,6 +405,7 @@ impl Clip {
             transition_in: None,
             gain_db: 0.0,
             crop: Crop::default(),
+            effects: Vec::new(),
             keyframes: Keyframes::default(),
         }
     }
@@ -465,6 +485,12 @@ pub struct Track {
     /// Volume of the whole lane in decibels, on top of that of its clips.
     #[serde(default, skip_serializing_if = "crate::volume::is_unity")]
     pub gain_db: f64,
+    /// Applied to every clip of the lane, after the effects of the clip.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effects: Vec<Effect>,
+    /// The keyframes of the effects.
+    #[serde(default, skip_serializing_if = "Keyframes::is_empty")]
+    pub keyframes: Keyframes,
     /// Clips sorted by start time, never overlapping.
     pub clips: Vec<Clip>,
 }
@@ -479,6 +505,8 @@ impl Track {
             hidden: false,
             solo: false,
             gain_db: 0.0,
+            effects: Vec::new(),
+            keyframes: Keyframes::default(),
             clips: Vec::new(),
         }
     }
@@ -635,6 +663,32 @@ impl Project {
         }
     }
 
+    pub fn animated(&self, owner: Owner) -> Option<&dyn Animated> {
+        match owner {
+            Owner::Clip(id) => self.clip(id).map(|c| c as _),
+            Owner::Lane(id) => self.track(id).map(|t| t as _),
+        }
+    }
+
+    pub fn animated_mut(&mut self, owner: Owner) -> Option<&mut dyn Animated> {
+        match owner {
+            Owner::Clip(id) => self.clip_mut(id).ok().map(|c| c as _),
+            Owner::Lane(id) => self.tracks.iter_mut().find(|t| t.id == id).map(|t| t as _),
+        }
+    }
+
+    /// The effects that change the picture of `clip` at `t`: its own and then
+    /// those of its lane.
+    pub fn effects_at(&self, clip: &Clip, t: Time) -> Vec<Effect> {
+        let mut effects = clip.effects_at(t);
+        let has_effects = |tr: &&Track| !tr.effects.is_empty();
+        let mut lanes = self.tracks.iter().filter(has_effects);
+        if let Some(lane) = lanes.find(|tr| tr.clips.iter().any(|c| c.id == clip.id)) {
+            effects.extend(lane.effects_at(t));
+        }
+        effects
+    }
+
     /// Serialises the project with the oldest format version that can read it,
     /// so older editors refuse files whose features they would drop on save.
     pub fn to_json(&self) -> Result<String, ProjectError> {
@@ -643,7 +697,11 @@ impl Project {
         let has_volume =
             self.tracks.iter().any(|t| t.gain_db != 0.0) || clips().any(|c| c.gain_db != 0.0);
         let crops = |c: &Clip| !c.crop.is_none() || Param::CROP.iter().any(|p| c.is_animated(*p));
-        value["format_version"] = if clips().any(crops) {
+        let has_effects = self.tracks.iter().any(|t| !t.effects.is_empty())
+            || clips().any(|c| !c.effects.is_empty());
+        value["format_version"] = if has_effects {
+            EFFECT_FORMAT_VERSION
+        } else if clips().any(crops) {
             CROP_FORMAT_VERSION
         } else if clips().any(|c| !c.keyframes.is_empty()) {
             KEYFRAME_FORMAT_VERSION
@@ -683,8 +741,11 @@ impl Project {
         // Once loaded, the project is in the current model.
         let mut project: Self = serde_json::from_str(json)?;
         project.format_version = PROJECT_FORMAT_VERSION;
-        for clip in project.tracks.iter_mut().flat_map(|t| &mut t.clips) {
-            clip.keyframes.normalize();
+        for track in &mut project.tracks {
+            crate::keyframe::normalize(track);
+            for clip in &mut track.clips {
+                crate::keyframe::normalize(clip);
+            }
         }
         Ok(project)
     }

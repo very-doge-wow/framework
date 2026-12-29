@@ -1,5 +1,6 @@
 use crate::audio_out::{AudioEngine, AudioOutput};
 use crate::playback::{self, Transport};
+mod effects;
 mod generators;
 mod keyframes;
 
@@ -13,7 +14,7 @@ use egui::{
     Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, Vec2, vec2,
 };
 use framework_core::{
-    ASPECT_RATIOS, ClipId, Generator, GeneratorType, MAX_GAIN_DB, MIN_GAIN_DB, MediaKind,
+    ASPECT_RATIOS, Animated, ClipId, Generator, GeneratorType, MAX_GAIN_DB, MIN_GAIN_DB, MediaKind,
     PROJECT_EXTENSION, Param, PreviewScale, PreviewSettings, SHORT_SIDES, SaveMode, Time, TrackId,
     TrackKind, Transition, gain_factor,
     settings::{MAX_DIMENSION, MIN_DIMENSION},
@@ -104,12 +105,15 @@ pub enum BrowserTab {
     Generators,
 }
 
+const INSPECTOR_WIDTH: f32 = 262.0;
+/// Space for the scroll bar of the inspector beside its controls.
+const SCROLL_BAR: f32 = 12.0;
+
 /// Planned effects and generators shown (disabled) until their roadmap phase lands.
 pub const PLANNED_EFFECTS: &[(&str, &str)] = &[
     ("Auto white balance", "Phase 4 · #9"),
     ("Colour correction", "Phase 4 · #9"),
-    ("Transform / crop", "Phase 2 · #4"),
-    ("Opacity & blend", "Phase 2 · #4"),
+    ("Blend modes", "Phase 2 · #4"),
     ("Emphasis zoom", "Phase 5 · #12"),
 ];
 pub const PLANNED_GENERATORS: &[(&str, &str)] = &[
@@ -168,6 +172,7 @@ pub struct FrameworkApp {
     generator_gesture: bool,
     /// The ongoing inspector gesture changes the crop.
     crop_gesture: bool,
+    effect_gesture: bool,
     /// The crop fields of the inspector in the last frame.
     crop_rects: Vec<Rect>,
     /// Inspector controls drawn in the last frame: X, Y, Width, Rotation, Opacity, Reset.
@@ -214,6 +219,7 @@ pub struct FrameworkApp {
     lane_rename: Option<LaneRename>,
     duration_dialog: Option<DurationDialog>,
     keyframes: keyframes::KeyframeUi,
+    effects: effects::EffectUi,
     /// Fixed point of the ongoing wheel or pinch zoom.
     zoom_anchor: Option<ZoomAnchor>,
     marquee: Option<Marquee>,
@@ -292,6 +298,7 @@ impl FrameworkApp {
             volume_control: None,
             generator_gesture: false,
             crop_gesture: false,
+            effect_gesture: false,
             crop_rects: Vec::new(),
             inspector_controls: Vec::new(),
             size_controls: Vec::new(),
@@ -318,6 +325,7 @@ impl FrameworkApp {
             lane_rename: None,
             duration_dialog: None,
             keyframes: Default::default(),
+            effects: Default::default(),
             zoom_anchor: None,
             marquee: None,
             scrubbing: false,
@@ -1098,6 +1106,8 @@ impl FrameworkApp {
                         egui::ScrollArea::vertical()
                             .id_salt("effects-scroll")
                             .show(ui, |ui| {
+                                self.effects_browser(ui);
+                                ui.separator();
                                 self.transitions_browser(ui);
                                 ui.separator();
                                 planned_list(ui, PLANNED_EFFECTS);
@@ -1339,6 +1349,9 @@ impl FrameworkApp {
             self.transition_inspector(ui, id);
             return;
         }
+        if self.lane_inspector(ui) {
+            return;
+        }
         let audible = self.state.selected_audible();
         let volume = audible
             .first()
@@ -1355,7 +1368,7 @@ impl FrameworkApp {
             if let Some(volume) = volume {
                 egui::Panel::right("inspector")
                     .resizable(false)
-                    .exact_size(250.0)
+                    .exact_size(INSPECTOR_WIDTH)
                     .show(ui, |ui| {
                         ui.add_space(6.0);
                         clips_selected(ui, "Audio", audible.len());
@@ -1409,6 +1422,7 @@ impl FrameworkApp {
         let mut generator_edit = None;
         let mut generator_active = false;
         let (mut crop_edit, mut crop_active) = (Vec::new(), false);
+        let mut effects_active = false;
         // Values are edited in percent (sizes also in pixels), the rotation in degrees.
         let shown = [
             current.x * 100.0,
@@ -1424,11 +1438,12 @@ impl FrameworkApp {
         let mut reset = false;
         egui::Panel::right("inspector")
             .resizable(false)
-            .exact_size(250.0)
+            .exact_size(INSPECTOR_WIDTH)
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink(false)
                     .show(ui, |ui| {
+                        ui.set_max_width(ui.available_width() - SCROLL_BAR);
                         ui.add_space(6.0);
                         clips_selected(ui, "Transform", ids.len());
                         egui::Grid::new("transform")
@@ -1549,6 +1564,7 @@ impl FrameworkApp {
                             self.volume_control = Some(r.rect);
                         }
                         (crop_edit, crop_active) = self.crop_controls(ui, &ids);
+                        effects_active = self.effect_controls(ui);
                     });
             });
         self.edit_clip_volume(&audible, volume_edit);
@@ -1617,12 +1633,13 @@ impl FrameworkApp {
             self.inspector_gesture = true;
             self.crop_gesture = true;
             for (param, value) in crop_edit {
-                if self.state.set_clip_value(&ids, param, value) {
+                if self.state.set_value(&ids, param, value) {
                     self.touch();
                 }
             }
         }
-        if !active && !generator_active && !volume_active && !crop_active {
+        let others = generator_active || volume_active || crop_active || effects_active;
+        if !active && !others {
             self.end_inspector_gesture();
         }
     }
@@ -1705,6 +1722,8 @@ impl FrameworkApp {
                 "Changed transition"
             } else if volume {
                 "Changed volume"
+            } else if std::mem::take(&mut self.effect_gesture) {
+                "Changed effect"
             } else if std::mem::take(&mut self.crop_gesture) {
                 "Changed crop"
             } else if std::mem::take(&mut self.generator_gesture) {
@@ -1729,7 +1748,7 @@ impl FrameworkApp {
         let controls = &mut self.inspector_controls;
         egui::Panel::right("inspector")
             .resizable(false)
-            .exact_size(250.0)
+            .exact_size(INSPECTOR_WIDTH)
             .show(ui, |ui| {
                 ui.add_space(6.0);
                 ui.label(egui::RichText::new("Transition").strong().size(15.0));
@@ -2447,6 +2466,12 @@ impl FrameworkApp {
         (m, m.translate(Vec2::new(24.0, 0.0)))
     }
 
+    /// Opens the effects of a video lane.
+    fn lane_effects(header: Rect) -> Rect {
+        let (_, solo) = Self::lane_buttons(header);
+        solo.translate(Vec2::new(24.0, 0.0))
+    }
+
     /// The volume of an audio lane, to the right of its mute and solo buttons.
     fn lane_volume(header: Rect) -> Rect {
         let (_, solo) = Self::lane_buttons(header);
@@ -2770,6 +2795,15 @@ impl FrameworkApp {
                 {
                     commands.push(TimelineCommand::Solo(track));
                 }
+                let fx = Self::lane_effects(header);
+                if kind == TrackKind::Video
+                    && ui
+                        .interact(fx, ui.scope_id().with(("fx", track)), Sense::click())
+                        .on_hover_text("Effects for every clip on this lane")
+                        .clicked()
+                {
+                    commands.push(TimelineCommand::LaneEffects(track));
+                }
             }
             let (up, down) = Self::lane_arrows(header);
             for (r, upwards, tip) in [(up, true, "Move lane up"), (down, false, "Move lane down")] {
@@ -2926,6 +2960,7 @@ impl FrameworkApp {
             }
         }
         self.generator_drop(ui, rect, &lanes);
+        self.effect_drop(ui, rect, &lanes);
         self.drag_lane(ui, rect, &lanes);
         if self.transition_drag.is_some() && !ui.input(|i| i.pointer.primary_down()) {
             self.transition_drag = None;
@@ -3090,6 +3125,9 @@ impl FrameworkApp {
             return;
         }
         self.deselect_keyframe();
+        if let TimelineCommand::LaneEffects(id) = command {
+            self.show_lane_effects(id);
+        }
         let st = &mut self.state;
         match command {
             TimelineCommand::Split => {
@@ -3184,6 +3222,7 @@ impl FrameworkApp {
             TimelineCommand::RemoveKeyframesEverywhere => st.remove_all_keyframes(true),
             TimelineCommand::Mute(id) => st.toggle_mute(id),
             TimelineCommand::Solo(id) => st.toggle_solo(id),
+            TimelineCommand::LaneEffects(_) => {}
             TimelineCommand::FadeIn => {
                 st.fade_to_playhead(true);
             }
@@ -3283,6 +3322,19 @@ impl FrameworkApp {
                 if on { Color32::BLACK } else { theme::TEXT_DIM },
             );
         }
+        if track.kind == TrackKind::Video {
+            let on = !track.effects.is_empty();
+            let r = Self::lane_effects(header);
+            let fill = if on { theme::ACCENT } else { theme::PANEL };
+            painter.rect_filled(r, 3.0, fill);
+            painter.text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                "fx",
+                FontId::proportional(10.0),
+                if on { Color32::WHITE } else { theme::TEXT_DIM },
+            );
+        }
         if track.kind == TrackKind::Audio && self.lane_drag.is_some() {
             painter.text(
                 Self::lane_volume(header).center(),
@@ -3357,6 +3409,9 @@ impl FrameworkApp {
                     let volume = lane_volume * gain_factor(clip.gain_db_at(middle));
                     (f64::from(peak) * volume * clip.fade_gain(middle)) as f32
                 });
+            }
+            if !clip.effects.is_empty() {
+                effects::paint_clip_badge(painter, r);
             }
             if !clip.keyframes.is_empty() {
                 keyframes::paint_clip_marker(painter, r);
@@ -4550,6 +4605,8 @@ pub enum TimelineCommand {
     RemoveKeyframesEverywhere,
     Mute(TrackId),
     Solo(TrackId),
+    /// Show the effects of a lane in the inspector.
+    LaneEffects(TrackId),
     /// Fade the clips under the playhead in up to it.
     FadeIn,
     /// Fade the clips under the playhead out from it.
@@ -4943,6 +5000,11 @@ fn lane_menu(
         ("Add video lane", true, C::AddLane(TrackKind::Video)),
         ("Add audio lane", true, C::AddLane(TrackKind::Audio)),
         ("Rename lane", true, C::RenameLane(Some(track))),
+        (
+            "Lane effects",
+            kind == TrackKind::Video,
+            C::LaneEffects(track),
+        ),
         ("Move lane up", up, C::MoveLane(track, true)),
         ("Move lane down", down, C::MoveLane(track, false)),
         (
@@ -6194,7 +6256,7 @@ mod tests {
         // A cropped edge is as good as empty.
         app.state.update_transforms(&[video], |t| t.rotation = 0.0);
         app.state
-            .set_clip_value(&[video], framework_core::Param::CropLeft, 0.5);
+            .set_value(&[video], framework_core::Param::CropLeft, 0.5);
         frame(&mut app, &ctx, vec![]);
         let (view, _) = app.preview_view.expect("preview drawn");
         let left = view.left_center() + vec2(view.width() * 0.25, 0.0);
@@ -8284,6 +8346,7 @@ mod tests {
                     TimelineCommand::MoveLane(_, up) => format!("MoveLane {up}"),
                     TimelineCommand::RenameLane(_) => "RenameLane".to_string(),
                     TimelineCommand::SetDuration(_) => "SetDuration".to_string(),
+                    TimelineCommand::LaneEffects(_) => "LaneEffects".to_string(),
                     c => format!("{c:?}"),
                 };
                 if !found.contains(&c) {
@@ -8291,7 +8354,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(found.len(), 20 + 6, "{found:?}");
+        assert_eq!(found.len(), 20 + 7, "{found:?}");
         assert_eq!(shortcut_label(true, true, "G").split(' ').count(), 3);
     }
 
