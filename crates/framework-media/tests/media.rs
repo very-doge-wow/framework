@@ -811,6 +811,29 @@ fn crops_cut_off_the_edges_of_the_picture() {
 }
 
 #[test]
+fn crops_of_images_end_at_the_exact_pixel() {
+    use framework_core::Crop;
+    let f = fixtures();
+    let mut p = Project::new("crop");
+    let media = p.add_media(MediaAsset::new(f.image.clone(), probe(&f.image).unwrap()));
+    let track = p.add_track(TrackKind::Video);
+    let id = p.append_media(track, media).unwrap();
+    let mut r = PreviewRenderer::new(32, 16);
+    for i in 1..16u32 {
+        p.clip_mut(id).unwrap().crop = Crop {
+            left: f64::from(i) / 32.0,
+            bottom: f64::from(i) / 16.0,
+            ..Crop::default()
+        };
+        let frame = r.render(&p, Time::ZERO).unwrap();
+        let shown = |x, y| rgb(&frame, x, y)[1] > 100;
+        let (x, y) = (i, 16 - i);
+        assert!(!shown(x - 1, 0) && shown(x + 1, 0), "left {i}");
+        assert!(!shown(31, y) && shown(31, y - 1), "bottom {i}");
+    }
+}
+
+#[test]
 fn animated_generator_colours_are_rendered() {
     use framework_core::{Generator, Param};
     let (mut p, id) = generator_project(Generator::Solid {

@@ -538,11 +538,24 @@ impl Placement {
 
     /// Draws `picture`, whose top-left corner is at `offset` in the picture, onto `canvas`.
     fn draw(&self, canvas: &mut [u8], picture: &frame::Video, offset: (u32, u32), opacity: f64) {
+        // The picture may reach further than asked for, over cropped edges.
+        let [left, top, right, bottom] = self.kept.map(|v| v.max(0.0) as u32);
+        let from = (offset.0.max(left), offset.1.max(top));
+        let to = (
+            (offset.0 + picture.width()).min(right),
+            (offset.1 + picture.height()).min(bottom),
+        );
+        if from.0 >= to.0 || from.1 >= to.1 {
+            return;
+        }
+        let stride = picture.stride(0);
+        let (x, y) = (from.0 - offset.0, from.1 - offset.1);
         let src = Image {
-            data: picture.data(0),
-            stride: picture.stride(0),
-            size: (picture.width(), picture.height()),
+            data: &picture.data(0)[y as usize * stride + x as usize * 4..],
+            stride,
+            size: (to.0 - from.0, to.1 - from.1),
         };
+        let offset = from;
         if self.straight {
             let left = (self.centre.0 - self.size.0 / 2.0).round() as i64 + i64::from(offset.0);
             let top = (self.centre.1 - self.size.1 / 2.0).round() as i64 + i64::from(offset.1);
