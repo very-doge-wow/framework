@@ -44,7 +44,10 @@ framework-app    egui/eframe desktop editor (wgpu renderer)
   of the frame when the project's resolution changes. Clips may share a `GroupId`
   (moved, split and deleted together); `audio_detached` marks a video clip
   whose audio sits on its own audio lane. Tracks have `muted` and `solo`
-  (`Project::lane_active`). Clips and tracks have a volume in decibels
+  (`Project::lane_active`). Clips can have keyframes per
+  setting (`Clip::keyframes`), with times counted from the clip's start;
+  `Clip::transform_at` and `Clip::gain_db_at` give the values that preview and
+  export use. Clips and tracks have a volume in decibels
   (`gain_db`, -60 = silent to +12; other values than 0 raise the file's format
   version to 9), which `AudioMixer` applies in playback and export. Changing it
   while playing swaps the project in `AudioEngine` instead of restarting audio.
@@ -127,7 +130,7 @@ framework-app    egui/eframe desktop editor (wgpu renderer)
   `framework-cli self-test`).
 
 The compositor runs on the CPU. A later step moves it to wgpu (still shared
-by preview and export) and adds rotation, crop and keyframes.
+by preview and export) and adds crop.
 
 ### framework-app
 

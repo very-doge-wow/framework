@@ -1,0 +1,525 @@
+//! Settings of clips that change over time.
+//!
+//! A clip keeps a plain value for every setting. A setting with keyframes
+//! ignores it and follows them instead. The times of keyframes count from the
+//! clip's start, so they move with the clip.
+
+use crate::project::{Clip, Transform};
+use crate::time::Time;
+use crate::volume::{MAX_GAIN_DB, MIN_GAIN_DB};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// A setting that can have keyframes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Param {
+    X,
+    Y,
+    /// Width relative to fitting the picture into the frame.
+    Width,
+    /// Height relative to fitting the picture into the frame.
+    Height,
+    Rotation,
+    Opacity,
+    /// In decibels.
+    Volume,
+}
+
+impl Param {
+    pub const TRANSFORM: [Self; 6] = [
+        Self::X,
+        Self::Y,
+        Self::Width,
+        Self::Height,
+        Self::Rotation,
+        Self::Opacity,
+    ];
+
+    /// The lowest and highest value.
+    pub fn limits(self) -> (f64, f64) {
+        match self {
+            Self::X | Self::Y => (-2.0, 2.0),
+            Self::Width | Self::Height => (Transform::MIN_SCALE, Transform::MAX_SCALE),
+            Self::Rotation => (-3600.0, 3600.0),
+            Self::Opacity => (0.0, 1.0),
+            Self::Volume => (MIN_GAIN_DB, MAX_GAIN_DB),
+        }
+    }
+
+    fn limit(self, value: f64) -> f64 {
+        let (min, max) = self.limits();
+        value.clamp(min, max)
+    }
+
+    /// The value in `transform`, `None` for settings that are not part of it.
+    pub fn of(self, transform: &Transform) -> Option<f64> {
+        Some(match self {
+            Self::X => transform.x,
+            Self::Y => transform.y,
+            Self::Width => transform.scale,
+            Self::Height => transform.height_scale(),
+            Self::Rotation => transform.rotation,
+            Self::Opacity => transform.opacity,
+            Self::Volume => return None,
+        })
+    }
+}
+
+/// How the value gets from one keyframe to the next.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Interpolation {
+    #[default]
+    Linear,
+    /// Stays until the next keyframe.
+    Hold,
+}
+
+impl Interpolation {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Keyframe {
+    /// Counts from the clip's start. Outside the clip after it was trimmed.
+    pub time: Time,
+    pub value: f64,
+    #[serde(default, skip_serializing_if = "Interpolation::is_default")]
+    pub interpolation: Interpolation,
+}
+
+/// The keyframes of a clip by setting, each in the order of their times.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Keyframes(BTreeMap<Param, Vec<Keyframe>>);
+
+impl Keyframes {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The keyframes of `param`, empty when it is not animated.
+    pub fn of(&self, param: Param) -> &[Keyframe] {
+        self.0.get(&param).map_or(&[], Vec::as_slice)
+    }
+
+    /// The settings that are animated.
+    pub fn params(&self) -> impl Iterator<Item = Param> + '_ {
+        self.0.keys().copied()
+    }
+
+    /// The value of an animated setting at `t` after the clip's start.
+    fn value_at(&self, param: Param, t: Time) -> Option<f64> {
+        let keys = self.of(param);
+        let next = keys.partition_point(|k| k.time <= t);
+        let Some(from) = next.checked_sub(1).map(|i| keys[i]) else {
+            return keys.first().map(|k| k.value);
+        };
+        Some(match keys.get(next) {
+            Some(to) if from.interpolation == Interpolation::Linear => {
+                let p = (t - from.time).as_seconds() / (to.time - from.time).as_seconds();
+                from.value + (to.value - from.value) * p
+            }
+            _ => from.value,
+        })
+    }
+
+    /// The keyframe closest to `t`, at most `tolerance` away.
+    pub fn index_near(&self, param: Param, t: Time, tolerance: Time) -> Option<usize> {
+        let distance = |k: &Keyframe| (k.time - t).flicks().abs();
+        self.of(param)
+            .iter()
+            .enumerate()
+            .filter(|(_, k)| distance(k) <= tolerance.flicks())
+            .min_by_key(|(_, k)| distance(k))
+            .map(|(i, _)| i)
+    }
+
+    /// Sets the keyframe at `t`, or adds one when there is none within `tolerance`.
+    pub fn set(&mut self, param: Param, t: Time, value: f64, tolerance: Time) {
+        let near = self.index_near(param, t, tolerance);
+        let keys = self.0.entry(param).or_default();
+        let value = param.limit(value);
+        if let Some(i) = near {
+            keys[i].value = value;
+            return;
+        }
+        let at = keys.partition_point(|k| k.time < t);
+        let interpolation = at
+            .checked_sub(1)
+            .map_or_else(Interpolation::default, |i| keys[i].interpolation);
+        let key = Keyframe {
+            time: t,
+            value,
+            interpolation,
+        };
+        keys.insert(at, key);
+    }
+
+    /// Moves a keyframe and changes its value. It stays `gap` away from the
+    /// keyframes beside it.
+    pub fn move_key(&mut self, param: Param, index: usize, t: Time, value: f64, gap: Time) {
+        let Some(keys) = self.0.get_mut(&param) else {
+            return;
+        };
+        let after = keys.get(index + 1).map(|k| k.time - gap);
+        let before = index.checked_sub(1).and_then(|i| keys.get(i));
+        let before = before.map(|k| k.time + gap);
+        let Some(key) = keys.get_mut(index) else {
+            return;
+        };
+        let wanted = after.map_or(t, |hi| t.min(hi));
+        let wanted = before.map_or(wanted, |lo| wanted.max(lo));
+        // Between keyframes closer together than twice the gap it stays put.
+        if after.is_none_or(|hi| wanted <= hi) {
+            key.time = wanted;
+        }
+        key.value = param.limit(value);
+    }
+
+    pub fn set_interpolation(&mut self, param: Param, index: usize, to: Interpolation) {
+        if let Some(key) = self.0.get_mut(&param).and_then(|k| k.get_mut(index)) {
+            key.interpolation = to;
+        }
+    }
+
+    /// Sorts and drops what a project file may contain but an edit never makes.
+    pub(crate) fn normalize(&mut self) {
+        for (param, keys) in &mut self.0 {
+            keys.sort_by_key(|k| k.time);
+            keys.dedup_by_key(|k| k.time);
+            for key in keys {
+                key.value = param.limit(key.value);
+            }
+        }
+        self.0.retain(|_, keys| !keys.is_empty());
+    }
+}
+
+impl Clip {
+    /// The value `param` has when it is not animated.
+    fn plain_value(&self, param: Param) -> f64 {
+        param.of(&self.transform).unwrap_or(self.gain_db)
+    }
+
+    fn set_plain_value(&mut self, param: Param, value: f64) {
+        let t = &mut self.transform;
+        match param {
+            Param::X => t.x = value,
+            Param::Y => t.y = value,
+            Param::Width => t.set_width_scale(value, false),
+            Param::Height => t.set_height_scale(value, false),
+            Param::Rotation => t.rotation = value,
+            Param::Opacity => t.opacity = value,
+            Param::Volume => self.gain_db = value,
+        }
+    }
+
+    pub fn is_animated(&self, param: Param) -> bool {
+        !self.keyframes.of(param).is_empty()
+    }
+
+    /// The value of a setting at timeline time `t`.
+    pub fn value_at(&self, param: Param, t: Time) -> f64 {
+        self.keyframes
+            .value_at(param, t - self.start)
+            .unwrap_or_else(|| self.plain_value(param))
+    }
+
+    /// The transform at timeline time `t`.
+    pub fn transform_at(&self, t: Time) -> Transform {
+        let mut now = self.transform;
+        if self.keyframes.is_empty() {
+            return now;
+        }
+        let at = |param| self.keyframes.value_at(param, t - self.start);
+        now.x = at(Param::X).unwrap_or(now.x);
+        now.y = at(Param::Y).unwrap_or(now.y);
+        now.rotation = at(Param::Rotation).unwrap_or(now.rotation);
+        now.opacity = at(Param::Opacity).unwrap_or(now.opacity);
+        let (width, height) = (at(Param::Width), at(Param::Height));
+        if width.is_some() || height.is_some() {
+            let height = height.unwrap_or(now.height_scale());
+            now.scale = width.unwrap_or(now.scale);
+            now.aspect = height / now.scale;
+        }
+        now
+    }
+
+    /// The volume in decibels at timeline time `t`.
+    pub fn gain_db_at(&self, t: Time) -> f64 {
+        self.value_at(Param::Volume, t)
+    }
+
+    /// Changes a setting at timeline time `t`: its keyframe there when it is
+    /// animated, else the plain value.
+    pub fn set_value_at(&mut self, param: Param, t: Time, value: f64, tolerance: Time) {
+        if self.is_animated(param) {
+            self.keyframes.set(param, t - self.start, value, tolerance);
+        } else {
+            self.set_plain_value(param, param.limit(value));
+        }
+    }
+
+    /// Adds a keyframe with the value the setting has at timeline time `t`.
+    pub fn add_keyframe(&mut self, param: Param, t: Time, tolerance: Time) {
+        let value = self.value_at(param, t);
+        self.keyframes.set(param, t - self.start, value, tolerance);
+    }
+
+    /// Removes a keyframe. Without its last one, the setting keeps that value.
+    pub fn remove_keyframe(&mut self, param: Param, index: usize) {
+        let Some(keys) = self.keyframes.0.get_mut(&param) else {
+            return;
+        };
+        if index < keys.len() {
+            let key = keys.remove(index);
+            if keys.is_empty() {
+                self.keyframes.0.remove(&param);
+                self.set_plain_value(param, key.value);
+            }
+        }
+    }
+
+    /// Removes the keyframes of a setting, which keeps its value at timeline
+    /// time `t`.
+    pub fn remove_keyframes(&mut self, param: Param, t: Time) {
+        let value = self.value_at(param, t);
+        if self.keyframes.0.remove(&param).is_some() {
+            self.set_plain_value(param, value);
+        }
+    }
+
+    /// Removes the keyframes of all settings like [`Self::remove_keyframes`].
+    pub fn remove_all_keyframes(&mut self, t: Time) {
+        let params: Vec<Param> = self.keyframes.params().collect();
+        for param in params {
+            self.remove_keyframes(param, t);
+        }
+    }
+
+    /// Moves the clip's start by `by` and leaves its source and keyframes
+    /// where they play on the timeline. The end moves along.
+    pub(crate) fn skip_start(&mut self, by: Time) {
+        self.start += by;
+        self.source_in += by;
+        for key in self.keyframes.0.values_mut().flatten() {
+            key.time -= by;
+        }
+    }
+
+    /// Drops the keyframes from timeline time `at` on, for the left part of a
+    /// split. A keyframe at `at` keeps the motion up to there as it was.
+    pub(crate) fn cut_keyframes_after(&mut self, at: Time) {
+        self.cut_keyframes(at, |k, at| k.time < at);
+    }
+
+    /// Drops the keyframes before the clip's start like [`Self::cut_keyframes_after`].
+    pub(crate) fn cut_keyframes_before_start(&mut self) {
+        self.cut_keyframes(self.start, |k, at| k.time >= at);
+    }
+
+    fn cut_keyframes(&mut self, at: Time, keep: impl Fn(&Keyframe, Time) -> bool) {
+        let params: Vec<Param> = self.keyframes.params().collect();
+        for param in params {
+            let keys = self.keyframes.of(param);
+            let relative = at - self.start;
+            if keys.iter().all(|k| keep(k, relative)) {
+                continue;
+            }
+            // Before the value jumps, when a held keyframe ends right there.
+            let before = keys.iter().rfind(|k| k.time < relative).copied();
+            let value = match before {
+                Some(k) if k.interpolation == Interpolation::Hold => k.value,
+                _ => self.value_at(param, at),
+            };
+            let kept = keys.iter().copied().filter(|k| keep(k, relative));
+            let mut kept: Vec<Keyframe> = kept.collect();
+            if kept.is_empty() {
+                self.keyframes.0.remove(&param);
+                self.set_plain_value(param, value);
+                continue;
+            }
+            if kept.iter().all(|k| k.time != relative) {
+                let index = kept.partition_point(|k| k.time < relative);
+                let interpolation = before.map_or(Interpolation::Linear, |k| k.interpolation);
+                let edge = Keyframe {
+                    time: relative,
+                    value,
+                    interpolation,
+                };
+                kept.insert(index, edge);
+            }
+            self.keyframes.0.insert(param, kept);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::{MediaId, Project, TrackKind};
+
+    fn s(x: f64) -> Time {
+        Time::from_seconds(x)
+    }
+
+    const NEAR: Time = Time::from_flicks(1000);
+
+    /// From 2 s to 12 s, opacity 0 at 4 s to 1 at 8 s.
+    fn clip() -> Clip {
+        let mut clip = Clip::new(MediaId::new(), s(2.0), s(1.0), s(10.0));
+        clip.keyframes.set(Param::Opacity, s(6.0), 1.0, NEAR);
+        clip.keyframes.set(Param::Opacity, s(2.0), 0.0, NEAR);
+        clip
+    }
+
+    fn opacities(clip: &Clip, times: &[f64]) -> Vec<f64> {
+        let at = |t: &f64| (clip.value_at(Param::Opacity, s(*t)) * 1000.0).round() / 1000.0;
+        times.iter().map(at).collect()
+    }
+
+    #[test]
+    fn values_between_keyframes() {
+        let mut c = clip();
+        let times = [2.0, 4.0, 5.0, 6.0, 8.0, 11.0];
+        assert_eq!(opacities(&c, &times), [0.0, 0.0, 0.25, 0.5, 1.0, 1.0]);
+        assert_eq!(c.transform_at(s(6.0)).opacity, 0.5);
+        assert_eq!(c.transform_at(s(6.0)).scale, 1.0);
+        c.keyframes
+            .set_interpolation(Param::Opacity, 0, Interpolation::Hold);
+        assert_eq!(opacities(&c, &times), [0.0, 0.0, 0.0, 0.0, 1.0, 1.0]);
+        // Moving the clip takes them along.
+        c.start = s(3.0);
+        assert_eq!(opacities(&c, &[8.9, 9.0]), [0.0, 1.0]);
+    }
+
+    #[test]
+    fn plain_and_animated_settings_are_changed() {
+        let mut c = clip();
+        for param in Param::TRANSFORM.into_iter().chain([Param::Volume]) {
+            c.set_value_at(param, s(6.0), 0.7, NEAR);
+            assert!((c.value_at(param, s(6.0)) - 0.7).abs() < 1e-9, "{param:?}");
+            assert_eq!(c.is_animated(param), param == Param::Opacity);
+            c.set_value_at(param, s(6.0), 1e9, NEAR);
+            assert!((c.value_at(param, s(6.0)) - param.limits().1).abs() < 1e-9);
+        }
+        assert_eq!(c.keyframes.of(Param::Opacity).len(), 3);
+        // Height and width are animated apart from each other.
+        let mut c = clip();
+        c.set_value_at(Param::Height, s(3.0), 0.5, NEAR);
+        c.add_keyframe(Param::Width, s(2.0), NEAR);
+        c.set_value_at(Param::Width, s(4.0), 2.0, NEAR);
+        let t = c.transform_at(s(3.0));
+        assert_eq!((t.scale, t.height_scale()), (1.5, 0.5));
+        assert_eq!(c.gain_db_at(s(3.0)), 0.0);
+    }
+
+    #[test]
+    fn keyframes_move_between_their_neighbours() {
+        let mut c = clip();
+        c.add_keyframe(Param::Opacity, s(6.0), NEAR);
+        let mut to = |index, t, value| {
+            c.keyframes
+                .move_key(Param::Opacity, index, s(t), value, s(0.1));
+            let key = c.keyframes.of(Param::Opacity)[index.min(2)];
+            (key.time, key.value)
+        };
+        assert_eq!(to(1, 5.0, 0.3), (s(5.0), 0.3));
+        assert_eq!(to(1, 9.0, 7.0), (s(5.9), 1.0));
+        assert_eq!(to(1, 0.0, 0.5), (s(2.1), 0.5));
+        assert_eq!(to(0, 2.05, 0.0), (s(2.0), 0.0));
+        assert_eq!(to(9, 0.0, 0.0), (s(6.0), 1.0));
+        c.keyframes.move_key(Param::X, 0, s(1.0), 0.0, NEAR);
+        assert!(!c.is_animated(Param::X));
+    }
+
+    #[test]
+    fn removed_keyframes_leave_a_value() {
+        let mut c = clip();
+        c.remove_keyframe(Param::X, 0);
+        c.remove_keyframe(Param::Opacity, 5);
+        c.remove_keyframe(Param::Opacity, 1);
+        c.transform.opacity = 0.9;
+        c.remove_keyframe(Param::Opacity, 0);
+        assert!(c.keyframes.is_empty());
+        assert_eq!(c.transform.opacity, 0.0);
+        let mut c = clip();
+        c.add_keyframe(Param::Volume, s(3.0), NEAR);
+        c.remove_all_keyframes(s(5.0));
+        assert!(c.keyframes.is_empty());
+        assert_eq!(c.transform.opacity, 0.25);
+    }
+
+    #[test]
+    fn splits_and_trims_keep_the_motion() {
+        let mut p = Project::new("t");
+        p.add_track(TrackKind::Video);
+        for (at, hold) in [(6.0, false), (6.0, true), (3.0, false), (9.0, false)] {
+            let mut whole = clip();
+            if hold {
+                whole
+                    .keyframes
+                    .set_interpolation(Param::Opacity, 0, Interpolation::Hold);
+            }
+            p.tracks[0].clips = vec![whole.clone()];
+            let right = p.split_clips(&[whole.id], s(at))[0];
+            for i in 0..20 {
+                let t = s(2.0 + f64::from(i) * 0.5);
+                let part = p.tracks[0].clip_at(t).unwrap();
+                assert_eq!(part.id == right, t >= s(at));
+                let values = [part, &whole].map(|c| c.value_at(Param::Opacity, t));
+                assert!((values[0] - values[1]).abs() < 1e-9, "{at} {hold} {t}");
+            }
+            let counts: Vec<_> = p.tracks[0]
+                .clips
+                .iter()
+                .map(|c| c.keyframes.of(Param::Opacity).len())
+                .collect();
+            let expected = match at {
+                3.0 => [0, 2],
+                9.0 => [2, 0],
+                _ => [2, 2],
+            };
+            assert_eq!(counts, expected);
+        }
+        // Trims only hide keyframes; making the clip longer brings them back.
+        let whole = clip();
+        p.tracks[0].clips = vec![whole.clone()];
+        p.trim_start(whole.id, s(5.0), NEAR).unwrap();
+        p.trim_end(whole.id, s(7.0), NEAR).unwrap();
+        let cut = p.clip(whole.id).unwrap();
+        assert_eq!(opacities(cut, &[5.0, 6.0]), [0.25, 0.5]);
+        p.trim_start(whole.id, s(2.0), NEAR).unwrap();
+        p.trim_end(whole.id, s(12.0), NEAR).unwrap();
+        assert_eq!(p.clip(whole.id).unwrap(), &whole);
+    }
+
+    #[test]
+    fn project_files_with_keyframes() {
+        let mut p = Project::new("t");
+        p.add_track(TrackKind::Video);
+        let mut c = clip();
+        c.keyframes
+            .set_interpolation(Param::Opacity, 1, Interpolation::Hold);
+        p.tracks[0].clips = vec![c.clone()];
+        let json = p.to_json().unwrap();
+        assert!(json.contains("\"format_version\": 10"));
+        assert_eq!(Project::from_json(&json).unwrap().tracks, p.tracks);
+        // Out of order, twice at the same time, out of range and without any.
+        let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let keys = &mut value["tracks"][0]["clips"][0]["keyframes"];
+        let first = keys["opacity"][0].clone();
+        let list = keys["opacity"].as_array_mut().unwrap();
+        list[1]["value"] = 5.0.into();
+        list.extend([first.clone(), first]);
+        keys["x"] = serde_json::json!([]);
+        let read = Project::from_json(&value.to_string()).unwrap();
+        assert_eq!(read.tracks, p.tracks);
+        p.tracks[0].clips[0].remove_all_keyframes(s(2.0));
+        assert!(!p.to_json().unwrap().contains("keyframes"));
+    }
+}

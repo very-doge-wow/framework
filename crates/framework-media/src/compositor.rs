@@ -86,7 +86,7 @@ impl Compositor {
             if let Some(cut) = track.cut_at(t) {
                 self.draw_cut(project, &cut, t)?;
             } else if let Some(clip) = track.clip_at(t) {
-                let transform = clip.transform.clamped();
+                let transform = clip.transform_at(t).clamped();
                 self.draw_clip(project, clip, t, Target::Canvas, transform)?;
             }
         }
@@ -117,7 +117,7 @@ impl Compositor {
     fn draw_cut(&mut self, project: &Project, cut: &Cut, t: Time) -> Result<(), MediaError> {
         let p = cut.progress(t);
         let (from, to) = (cut.outgoing, cut.incoming);
-        let (mut a, mut b) = (from.transform.clamped(), to.transform.clamped());
+        let (mut a, mut b) = (from.transform_at(t).clamped(), to.transform_at(t).clamped());
         let mix = |canvas: &mut [u8], outgoing: &[u8], incoming: &[u8], size| {
             mix_layers(canvas, outgoing, incoming, size, |_, _| p);
         };

@@ -252,26 +252,28 @@ impl Project {
                 (false, false) => {
                     let mut tail = clip.clone();
                     tail.id = ClipId::new();
-                    tail.source_in = clip.source_time(end);
-                    tail.start = end;
+                    tail.skip_start(end - clip.start);
+                    tail.cut_keyframes_before_start();
                     tail.duration = clip.end() - end;
                     tail.fade_in = Time::ZERO;
                     // The cut it used to start on is now the paste's edge.
                     tail.transition_in = None;
+                    clip.cut_keyframes_after(start);
                     clip.duration = start - clip.start;
                     clip.fade_out = Time::ZERO;
                     split.push(tail);
                 }
                 // Reaches in from the left: shortened to the paste's start.
                 (false, true) => {
+                    clip.cut_keyframes_after(start);
                     clip.duration = start - clip.start;
                     clip.fade_out = Time::ZERO;
                 }
                 // Reaches in from the right: starts at the paste's end.
                 (true, false) => {
                     let keep = clip.end() - end;
-                    clip.source_in = clip.source_time(end);
-                    clip.start = end;
+                    clip.skip_start(end - clip.start);
+                    clip.cut_keyframes_before_start();
                     clip.duration = keep;
                     clip.fade_in = Time::ZERO;
                     clip.transition_in = None;

@@ -275,6 +275,46 @@ fn clip_and_lane_volume_scale_mixed_audio() {
 }
 
 #[test]
+fn keyframes_change_picture_and_sound_over_time() {
+    use framework_core::Param;
+    let near = Time::from_flicks(1000);
+    let mut p = Project::new("keyframes");
+    let video = asset(&mut p, &fixtures().long_video);
+    let v1 = p.default_track_for(MediaKind::Video);
+    let id = p.append_media(v1, video).unwrap();
+    let plain = p.clone();
+    let clip = p.clip_mut(id).unwrap();
+    for (t, opacity) in [(0.5, 0.0), (2.5, 1.0)] {
+        let t = Time::from_seconds(t);
+        clip.keyframes.set(Param::Opacity, t, opacity, near);
+    }
+    let (mut animated, mut full) = (PreviewRenderer::new(16, 16), PreviewRenderer::new(16, 16));
+    let i = (8 * 16 + 8) * 4;
+    for (t, opacity) in [(0.0, 0.0), (1.0, 0.25), (1.5, 0.5), (3.0, 1.0)] {
+        let t = Time::from_seconds(t);
+        let a = f64::from(animated.render(&p, t).unwrap().pixels[i]);
+        let b = f64::from(full.render(&plain, t).unwrap().pixels[i]);
+        assert!((a - b * opacity).abs() <= 2.0, "{a} vs {b} * {opacity}");
+    }
+
+    let mut p = layered_project();
+    let peak = |p: &Project| {
+        let mut buf = vec![0.0f32; 960 * 2];
+        AudioMixer::new(48_000).mix(p, 24_000, &mut buf).unwrap();
+        buf.iter().fold(0.0f32, |m, s| m.max(s.abs()))
+    };
+    let full = peak(&p);
+    for clip in p.tracks.iter_mut().flat_map(|t| &mut t.clips) {
+        // -20 dB where the peak is measured, whatever the plain volume is.
+        clip.gain_db = 6.0;
+        let at = Time::from_seconds(0.4) - clip.start;
+        clip.keyframes.set(Param::Volume, at, -20.0, near);
+    }
+    let ratio = peak(&p) / full;
+    assert!((ratio - 0.1).abs() < 0.001, "{ratio}");
+}
+
+#[test]
 fn exported_audio_is_as_loud_as_in_playback() {
     let mut p = layered_project();
     p.tracks.iter_mut().for_each(|t| t.gain_db = -6.0);

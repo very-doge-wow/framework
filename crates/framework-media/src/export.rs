@@ -252,7 +252,13 @@ impl AudioMixer {
                 let Some(asset) = project.sound_of(clip) else {
                     continue;
                 };
-                let volume = gain_factor(track.gain_db) * gain_factor(clip.gain_db);
+                let lane_volume = gain_factor(track.gain_db);
+                let animated = clip.is_animated(framework_core::Param::Volume);
+                let volume = if animated {
+                    lane_volume
+                } else {
+                    lane_volume * gain_factor(clip.gain_db)
+                };
                 if volume == 0.0 {
                     continue;
                 }
@@ -291,6 +297,9 @@ impl AudioMixer {
                         return 0.0;
                     }
                     let mut gain = volume * clip.fade_gain(t.max(clip.start).min(clip.end()));
+                    if animated {
+                        gain *= gain_factor(clip.gain_db_at(t));
+                    }
                     if let Some(cut) = into.filter(|c| c.contains(t)) {
                         gain *= crossfade_gains(cut.progress(t)).1;
                     }

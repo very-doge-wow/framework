@@ -1,6 +1,7 @@
 use crate::audio_out::{AudioEngine, AudioOutput};
 use crate::playback::{self, Transport};
 mod generators;
+mod keyframes;
 
 use crate::media_previews::{MediaPreview, MediaPreviews};
 use crate::meter::Meter;
@@ -13,7 +14,7 @@ use egui::{
 };
 use framework_core::{
     ASPECT_RATIOS, ClipId, Generator, GeneratorType, MAX_GAIN_DB, MIN_GAIN_DB, MediaKind,
-    PROJECT_EXTENSION, PreviewScale, PreviewSettings, SHORT_SIDES, SaveMode, Time, TrackId,
+    PROJECT_EXTENSION, Param, PreviewScale, PreviewSettings, SHORT_SIDES, SaveMode, Time, TrackId,
     TrackKind, Transition, gain_factor,
     settings::{MAX_DIMENSION, MIN_DIMENSION},
 };
@@ -208,6 +209,7 @@ pub struct FrameworkApp {
     /// The lane whose name is being edited.
     lane_rename: Option<LaneRename>,
     duration_dialog: Option<DurationDialog>,
+    keyframes: keyframes::KeyframeUi,
     /// Fixed point of the ongoing wheel or pinch zoom.
     zoom_anchor: Option<ZoomAnchor>,
     marquee: Option<Marquee>,
@@ -309,6 +311,7 @@ impl FrameworkApp {
             lane_drag: None,
             lane_rename: None,
             duration_dialog: None,
+            keyframes: Default::default(),
             zoom_anchor: None,
             marquee: None,
             scrubbing: false,
@@ -499,6 +502,7 @@ impl FrameworkApp {
         self.status_bar(ui);
         self.media_bin(ui);
         self.timeline(ui);
+        self.keyframe_lanes(ui);
         self.inspector(ui);
         self.preview_panel(ui);
         self.project_settings_dialog(&ctx);
@@ -1323,6 +1327,7 @@ impl FrameworkApp {
     fn inspector(&mut self, ui: &mut egui::Ui) {
         self.inspector_controls.clear();
         self.size_controls.clear();
+        self.keyframes.icons.clear();
         self.volume_control = None;
         if let Some(id) = self.state.selected_transition {
             self.transition_inspector(ui, id);
@@ -1332,14 +1337,14 @@ impl FrameworkApp {
         let volume = audible
             .first()
             .and_then(|&id| self.state.project.clip(id))
-            .map(|c| c.gain_db);
+            .map(|c| c.gain_db_at(self.state.edit_time(c)));
         let mut volume_edit = None;
         let mut volume_active = false;
         let ids = self.state.selected_visuals();
         let Some(current) = ids
             .first()
             .and_then(|&id| self.state.project.clip(id))
-            .map(|c| c.transform)
+            .map(|c| c.transform_at(self.state.edit_time(c)))
         else {
             if let Some(volume) = volume {
                 egui::Panel::right("inspector")
@@ -1348,7 +1353,7 @@ impl FrameworkApp {
                     .show(ui, |ui| {
                         ui.add_space(6.0);
                         clips_selected(ui, "Audio", audible.len());
-                        let r = volume_slider(ui, volume, &mut volume_edit);
+                        let r = self.volume_row(ui, &audible, volume, &mut volume_edit);
                         volume_active = r.dragged() || r.has_focus();
                         self.volume_control = Some(r.rect);
                     });
@@ -1367,13 +1372,16 @@ impl FrameworkApp {
         let picture = &self.state.project.settings;
         // Gradient angles are measured on the picture as it is shown.
         let (frame_width, frame_height) = (picture.width, f64::from(picture.height));
-        let shown_size = |project: &framework_core::Project, id: ClipId| {
-            let aspect = project.clip(id).map_or(1.0, |c| c.transform.aspect);
+        let shown_size = |state: &EditorState, id: ClipId| {
+            let aspect = state
+                .project
+                .clip(id)
+                .map_or(1.0, |c| c.transform_at(state.edit_time(c)).aspect);
             (frame_width, ((frame_height * aspect).round() as u32).max(1))
         };
         let picture_size = generator_ids
             .first()
-            .map_or((1, 1), |&id| shown_size(&self.state.project, id));
+            .map_or((1, 1), |&id| shown_size(&self.state, id));
         // One unit of the size controls is this fraction of the size at scale 1.
         let sizes: Vec<(f64, f64)> = if self.size_in_pixels {
             ids.iter().map(|&id| self.clip_size(id)).collect()
@@ -1401,7 +1409,8 @@ impl FrameworkApp {
             current.scale * width,
             current.height_scale() * height,
             current.rotation,
-            current.opacity * 100.0,
+            // Rounded like the slider does, which must not count as an edit.
+            (current.opacity * 100.0).round(),
         ];
         let mut pct = shown;
         let mut active = false;
@@ -1447,7 +1456,10 @@ impl FrameworkApp {
                                 ui.end_row();
                             }
                             let pixels = was_in_pixels && matches!(i, 2 | 3);
-                            ui.label(label);
+                            ui.horizontal(|ui| {
+                                self.keyframe_icon(ui, &ids, Param::TRANSFORM[i]);
+                                ui.label(label);
+                            });
                             let typed_number = std::cell::Cell::new(None);
                             let r = ui.add(
                                 egui::DragValue::new(&mut pct[i])
@@ -1482,7 +1494,11 @@ impl FrameworkApp {
                             }
                             ui.end_row();
                         }
-                        ui.label("Opacity");
+                        ui.horizontal(|ui| {
+                            self.keyframe_icon(ui, &ids, Param::Opacity);
+                            ui.label("Opacity");
+                        });
+                        ui.spacing_mut().slider_width = 80.0;
                         let r = ui.add(
                             egui::Slider::new(&mut pct[5], 0.0..=100.0)
                                 .fixed_decimals(0)
@@ -1509,7 +1525,7 @@ impl FrameworkApp {
                 if let Some(volume) = volume {
                     ui.add_space(12.0);
                     clips_selected(ui, "Audio", audible.len());
-                    let r = volume_slider(ui, volume, &mut volume_edit);
+                    let r = self.volume_row(ui, &audible, volume, &mut volume_edit);
                     volume_active = r.dragged() || r.has_focus();
                     self.volume_control = Some(r.rect);
                 }
@@ -1532,11 +1548,11 @@ impl FrameworkApp {
             let keep = self.keep_proportions;
             let mut changed = false;
             for (&id, &(width, height)) in ids.iter().zip(&sizes) {
+                if reset {
+                    changed |= self.state.reset_transform(id);
+                    continue;
+                }
                 changed |= self.state.update_transforms(&[id], |t| {
-                    if reset {
-                        *t = framework_core::Transform::IDENTITY;
-                        return;
-                    }
                     for (field, value, on) in [
                         (&mut t.x, x, edited[0]),
                         (&mut t.y, y, edited[1]),
@@ -1568,7 +1584,7 @@ impl FrameworkApp {
             self.generator_gesture = true;
             let mut changed = false;
             for &id in &generator_ids {
-                let size = shown_size(&self.state.project, id);
+                let size = shown_size(&self.state, id);
                 changed |= self.state.update_generators(&[id], |g| edit.apply(g, size));
             }
             if changed {
@@ -1578,6 +1594,20 @@ impl FrameworkApp {
         if !active && !generator_active && !volume_active {
             self.end_inspector_gesture();
         }
+    }
+
+    fn volume_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        ids: &[ClipId],
+        volume: f64,
+        edit: &mut Option<f64>,
+    ) -> egui::Response {
+        ui.horizontal(|ui| {
+            self.keyframe_icon(ui, ids, Param::Volume);
+            volume_slider(ui, volume, edit)
+        })
+        .inner
     }
 
     fn edit_clip_volume(&mut self, ids: &[ClipId], db: Option<f64>) {
@@ -1795,7 +1825,8 @@ impl FrameworkApp {
         self.preview_layers
             .iter()
             .filter_map(|b| {
-                let t = self.state.project.clip(b.clip)?.transform.clamped();
+                let clip = self.state.project.clip(b.clip)?;
+                let t = clip.transform_at(self.state.playhead).clamped();
                 let o = crate::canvas::Outline::new(view, (b.width, b.height), &t);
                 Some((b.clip, o.keep_handle_in(area)))
             })
@@ -1854,7 +1885,8 @@ impl FrameworkApp {
                     selected
                         .iter()
                         .filter_map(|&id| {
-                            let orig = start.clip(id)?.transform;
+                            let clip = start.clip(id)?;
+                            let orig = clip.transform_at(self.state.edit_time(clip));
                             let next = canvas::drag(
                                 d.handle,
                                 &d.outline,
@@ -2974,6 +3006,10 @@ impl FrameworkApp {
         {
             self.state.rename_lane(rename.track, &rename.name);
         }
+        if matches!(command, TimelineCommand::Delete) && self.delete_selected_keyframe() {
+            return;
+        }
+        self.deselect_keyframe();
         let st = &mut self.state;
         match command {
             TimelineCommand::Split => {
@@ -3064,6 +3100,8 @@ impl FrameworkApp {
                     _ => st.status = "Select a clip to set its duration".into(),
                 }
             }
+            TimelineCommand::RemoveKeyframes => st.remove_all_keyframes(false),
+            TimelineCommand::RemoveKeyframesEverywhere => st.remove_all_keyframes(true),
             TimelineCommand::Mute(id) => st.toggle_mute(id),
             TimelineCommand::Solo(id) => st.toggle_solo(id),
             TimelineCommand::FadeIn => {
@@ -3228,7 +3266,7 @@ impl FrameworkApp {
                 && let Some(peaks) = self.media_previews.waveform(asset.id)
             {
                 let secs = asset.info.duration.unwrap_or(Time::ZERO).as_seconds();
-                let volume = gain_factor(track.gain_db) * gain_factor(clip.gain_db);
+                let lane_volume = gain_factor(track.gain_db);
                 let start = self.clip_span(rect, clip).0;
                 let color = Color32::from_black_alpha(if active { 130 } else { 60 });
                 paint_waveform(painter, r, start, color, |from, to| {
@@ -3236,8 +3274,12 @@ impl FrameworkApp {
                     let source = clip.source_in.as_seconds();
                     let peak = peak_between(peaks, secs, source + at(from), source + at(to));
                     let middle = clip.start + Time::from_seconds(at((from + to) / 2.0));
+                    let volume = lane_volume * gain_factor(clip.gain_db_at(middle));
                     (f64::from(peak) * volume * clip.fade_gain(middle)) as f32
                 });
+            }
+            if !clip.keyframes.is_empty() {
+                keyframes::paint_clip_marker(painter, r);
             }
             let selected = self.state.selected_clips.contains(&clip.id);
             let span = self.clip_span(rect, clip);
@@ -4422,6 +4464,10 @@ pub enum TimelineCommand {
     /// Ask for the duration of the selected clips, starting from that of this
     /// one or of the first.
     SetDuration(Option<ClipId>),
+    /// Remove the keyframes of the selected clips.
+    RemoveKeyframes,
+    /// Remove the keyframes of all clips.
+    RemoveKeyframesEverywhere,
     Mute(TrackId),
     Solo(TrackId),
     /// Fade the clips under the playhead in up to it.
@@ -4768,6 +4814,7 @@ fn clip_menu(ui: &mut egui::Ui, clip: ClipId, commands: &mut Vec<TimelineCommand
         ("Fade in to playhead", String::new(), C::FadeIn),
         ("Fade out from playhead", String::new(), C::FadeOut),
         ("Remove fades", String::new(), C::RemoveFades),
+        ("Remove all keyframes", String::new(), C::RemoveKeyframes),
         ("Delete", shortcut_label(false, false, "Del"), C::Delete),
         (
             "Delete, keep linked clips",
@@ -4789,7 +4836,7 @@ fn clip_menu(ui: &mut egui::Ui, clip: ClipId, commands: &mut Vec<TimelineCommand
         ("Select all clips in group", String::new(), C::SelectGroups),
     ];
     for (i, (label, shortcut, command)) in items.into_iter().enumerate() {
-        if i == 4 || i == 8 || i == 11 || i == 14 {
+        if i == 4 || i == 8 || i == 12 || i == 15 {
             ui.separator();
         }
         if menu_item(ui, label, shortcut) {
@@ -4887,6 +4934,8 @@ fn parse_volume(text: &str, value: f64) -> Option<f64> {
 
 /// Slider for the volume of clips; `edit` is set when it was changed.
 fn volume_slider(ui: &mut egui::Ui, volume: f64, edit: &mut Option<f64>) -> egui::Response {
+    // Rounded like the slider does, which must not count as an edit.
+    let volume = (volume * 10.0).round() / 10.0;
     let mut db = volume;
     let r = ui.horizontal(|ui| {
         ui.label("Volume");
@@ -4996,7 +5045,7 @@ mod tests {
         }
     }
 
-    fn frame(app: &mut FrameworkApp, ctx: &egui::Context, events: Vec<Event>) {
+    pub(super) fn frame(app: &mut FrameworkApp, ctx: &egui::Context, events: Vec<Event>) {
         let mut out = ctx.run_ui(input(events), |ui| app.ui(ui));
         out.textures_delta.clear();
     }
@@ -5011,7 +5060,7 @@ mod tests {
         }
     }
 
-    fn click(pos: egui::Pos2) -> Vec<Event> {
+    pub(super) fn click(pos: egui::Pos2) -> Vec<Event> {
         vec![
             Event::PointerMoved(pos),
             Event::PointerButton {
@@ -5035,7 +5084,7 @@ mod tests {
         std::env::temp_dir().join(format!("framework-app-ui-{}-{n}", std::process::id()))
     }
 
-    fn app_with_project() -> (egui::Context, FrameworkApp) {
+    pub(super) fn app_with_project() -> (egui::Context, FrameworkApp) {
         let dir = test_dir();
         std::fs::create_dir_all(&dir).unwrap();
         let video = dir.join("ui.mp4");
@@ -6478,7 +6527,7 @@ mod tests {
         assert_eq!(app.state.project.tracks.len(), lanes + 2);
     }
 
-    fn press(app: &mut FrameworkApp, ctx: &egui::Context, k: egui::Key) {
+    pub(super) fn press(app: &mut FrameworkApp, ctx: &egui::Context, k: egui::Key) {
         frame(app, ctx, vec![key(k, Modifiers::NONE)]);
     }
 
@@ -6728,7 +6777,12 @@ mod tests {
         }
     }
 
-    fn drag(app: &mut FrameworkApp, ctx: &egui::Context, from: egui::Pos2, to: egui::Pos2) {
+    pub(super) fn drag(
+        app: &mut FrameworkApp,
+        ctx: &egui::Context,
+        from: egui::Pos2,
+        to: egui::Pos2,
+    ) {
         frame(
             app,
             ctx,
@@ -8145,7 +8199,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(found.len(), 19 + 6, "{found:?}");
+        assert_eq!(found.len(), 20 + 6, "{found:?}");
         assert_eq!(shortcut_label(true, true, "G").split(' ').count(), 3);
     }
 

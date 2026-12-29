@@ -6,6 +6,7 @@
 pub mod clipboard;
 pub mod edit;
 pub mod generator;
+pub mod keyframe;
 pub mod package;
 pub mod profile;
 pub mod project;
@@ -16,6 +17,7 @@ pub mod volume;
 
 pub use clipboard::{Clipboard, CopiedClip, PasteTarget};
 pub use generator::{Generator, GeneratorCategory, GeneratorType, GradientKind, Point, Rgba};
+pub use keyframe::{Interpolation, Keyframe, Keyframes, Param};
 pub use package::{PROJECT_EXTENSION, PROJECT_MIME, SaveMode};
 pub use profile::{AudioCodec, AudioSettings, Container, ExportProfile, VideoCodec, VideoSettings};
 pub use project::{

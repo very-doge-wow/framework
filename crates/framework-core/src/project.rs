@@ -1,4 +1,5 @@
 use crate::generator::Generator;
+use crate::keyframe::Keyframes;
 use crate::settings::ProjectSettings;
 use crate::time::{Rational, Time};
 use serde::{Deserialize, Serialize};
@@ -7,7 +8,7 @@ use uuid::Uuid;
 
 /// Current on-disk project format version. Bump when the schema changes in a
 /// way that older readers cannot handle and add a migration in [`Project::from_json`].
-pub const PROJECT_FORMAT_VERSION: u32 = 9;
+pub const PROJECT_FORMAT_VERSION: u32 = 10;
 /// Version 3 added clip transforms; projects without them are still written as 2.
 const TRANSFORM_FORMAT_VERSION: u32 = 3;
 /// First format version with clip fades.
@@ -21,6 +22,8 @@ const PREVIEW_FORMAT_VERSION: u32 = 7;
 const STRETCH_FORMAT_VERSION: u32 = 8;
 /// First format version with volumes of clips and lanes.
 const VOLUME_FORMAT_VERSION: u32 = 9;
+/// First format version with keyframes.
+const KEYFRAME_FORMAT_VERSION: u32 = 10;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProjectError {
@@ -323,6 +326,9 @@ pub struct Clip {
     /// Volume in decibels; see [`crate::volume`] for the limits.
     #[serde(default, skip_serializing_if = "crate::volume::is_unity")]
     pub gain_db: f64,
+    /// Settings that change over time instead of having the values above.
+    #[serde(default, skip_serializing_if = "Keyframes::is_empty")]
+    pub keyframes: Keyframes,
 }
 
 impl Clip {
@@ -341,6 +347,7 @@ impl Clip {
             fade_out: Time::ZERO,
             transition_in: None,
             gain_db: 0.0,
+            keyframes: Keyframes::default(),
         }
     }
 
@@ -596,7 +603,9 @@ impl Project {
         let mut value = serde_json::to_value(self)?;
         let has_volume =
             self.tracks.iter().any(|t| t.gain_db != 0.0) || clips().any(|c| c.gain_db != 0.0);
-        value["format_version"] = if has_volume {
+        value["format_version"] = if clips().any(|c| !c.keyframes.is_empty()) {
+            KEYFRAME_FORMAT_VERSION
+        } else if has_volume {
             VOLUME_FORMAT_VERSION
         } else if clips().any(|c| c.transform.aspect != 1.0) {
             STRETCH_FORMAT_VERSION
@@ -632,6 +641,9 @@ impl Project {
         // Once loaded, the project is in the current model.
         let mut project: Self = serde_json::from_str(json)?;
         project.format_version = PROJECT_FORMAT_VERSION;
+        for clip in project.tracks.iter_mut().flat_map(|t| &mut t.clips) {
+            clip.keyframes.normalize();
+        }
         Ok(project)
     }
 }

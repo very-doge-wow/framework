@@ -159,6 +159,12 @@ pub fn menus() -> Vec<Menu> {
         item("Rename lane", T(C::RenameLane(None)), cmd("R")),
         Entry::Separator,
         item("Set clip duration…", T(C::SetDuration(None)), None),
+        Entry::Separator,
+        item(
+            "Remove all keyframes from all media",
+            T(C::RemoveKeyframesEverywhere),
+            None,
+        ),
     ];
     vec![
         Menu {

@@ -1,6 +1,6 @@
 use framework_core::{
     Clip, ClipId, Clipboard, ExportProfile, Generator, MAX_GAIN_DB, MIN_GAIN_DB, MediaAsset,
-    MediaId, PasteTarget, Project, ProjectError, ProjectSettings, SaveMode, Time, TrackId,
+    MediaId, Param, PasteTarget, Project, ProjectError, ProjectSettings, SaveMode, Time, TrackId,
     TrackKind, Transform, Transition, TransitionKind, edit::DurationLimit,
 };
 use std::path::{Path, PathBuf};
@@ -68,6 +68,8 @@ pub struct EditorState {
     redo_stack: Vec<Project>,
     /// Project before an ongoing drag, committed as one undo step when it ends.
     gesture: Option<Project>,
+    /// The playhead when the ongoing drag started.
+    gesture_playhead: Time,
 }
 
 impl Default for EditorState {
@@ -100,6 +102,7 @@ impl EditorState {
             redo_stack: Vec::new(),
             clipboard: Clipboard::default(),
             gesture: None,
+            gesture_playhead: Time::ZERO,
         };
         state.follow_project_picture();
         state
@@ -245,6 +248,7 @@ impl EditorState {
     pub fn begin_gesture(&mut self) {
         if self.gesture.is_none() {
             self.gesture = Some(self.project.clone());
+            self.gesture_playhead = self.playhead;
         }
     }
 
@@ -317,20 +321,133 @@ impl EditorState {
     /// step: callers wrap it in a gesture. Returns whether anything changed.
     pub fn update_transforms(&mut self, ids: &[ClipId], f: impl Fn(&mut Transform)) -> bool {
         let mut changed = false;
+        let near = self.keyframe_tolerance();
         for &id in ids {
             if let Some((t, c)) = self.project.locate(id) {
+                let at = self.edit_time(&self.project.tracks[t].clips[c]);
                 let clip = &mut self.project.tracks[t].clips[c];
-                let mut next = clip.transform;
+                let current = clip.transform_at(at);
+                let mut next = current;
                 f(&mut next);
                 let next = next.clamped();
-                changed |= next != clip.transform;
-                clip.transform = next;
+                changed |= next != current;
+                if !Param::TRANSFORM.iter().any(|p| clip.is_animated(*p)) {
+                    clip.transform = next;
+                    continue;
+                }
+                for param in Param::TRANSFORM {
+                    if let (Some(from), Some(to)) = (param.of(&current), param.of(&next))
+                        // The height is a product, so its last bits may differ.
+                        && (from - to).abs() > 1e-9
+                    {
+                        clip.set_value_at(param, at, to, near);
+                    }
+                }
             }
         }
         if changed {
             self.dirty = true;
         }
         changed
+    }
+
+    /// Sets the transform back and removes its keyframes, without an undo step
+    /// like [`Self::update_transforms`].
+    pub fn reset_transform(&mut self, id: ClipId) -> bool {
+        let Ok(clip) = self.project.clip_mut(id) else {
+            return false;
+        };
+        let before = clip.clone();
+        for param in Param::TRANSFORM {
+            clip.remove_keyframes(param, clip.start);
+        }
+        clip.transform = Transform::IDENTITY;
+        let changed = *clip != before;
+        self.dirty |= changed;
+        changed
+    }
+
+    /// The time at which the settings of `clip` are shown and changed: the
+    /// playhead, or the frame of the clip closest to it. It stays the same
+    /// during a drag, also when the project is playing.
+    pub fn edit_time(&self, clip: &Clip) -> Time {
+        let playhead = match self.gesture {
+            Some(_) => self.gesture_playhead,
+            None => self.playhead,
+        };
+        let last = clip.end() - self.min_clip_length();
+        playhead.min(last).max(clip.start)
+    }
+
+    /// Keyframes closer than this are on the same frame.
+    pub fn keyframe_tolerance(&self) -> Time {
+        Time::from_flicks(self.min_clip_length().flicks() / 2)
+    }
+
+    /// Changes one clip as an undo step.
+    pub fn edit_clip(&mut self, label: &str, id: ClipId, f: impl FnOnce(&mut Clip)) {
+        self.edit(label, |p| p.clip_mut(id).map(f));
+    }
+
+    /// Changes clips as an undo step; `f` also gets the time shown of each.
+    fn edit_clips_at(&mut self, label: &str, ids: &[ClipId], f: impl Fn(&mut Clip, Time)) {
+        let clips = ids.iter().filter_map(|id| self.project.clip(*id));
+        let times: Vec<_> = clips.map(|c| (c.id, self.edit_time(c))).collect();
+        self.edit(label, |p| {
+            for (id, t) in times {
+                if let Ok(clip) = p.clip_mut(id) {
+                    f(clip, t);
+                }
+            }
+            Ok(())
+        });
+    }
+
+    /// Adds keyframes at the playhead with the values shown there.
+    pub fn add_keyframes(&mut self, ids: &[ClipId], params: &[Param]) {
+        let near = self.keyframe_tolerance();
+        self.edit_clips_at("Added keyframe", ids, |clip, t| {
+            for param in params {
+                clip.add_keyframe(*param, t, near);
+            }
+        });
+    }
+
+    pub fn remove_keyframes_at_playhead(&mut self, ids: &[ClipId], params: &[Param]) {
+        let near = self.keyframe_tolerance();
+        self.edit_clips_at("Removed keyframe", ids, |clip, t| {
+            for param in params {
+                let key = clip.keyframes.index_near(*param, t - clip.start, near);
+                if let Some(index) = key {
+                    clip.remove_keyframe(*param, index);
+                }
+            }
+        });
+    }
+
+    /// Removes all keyframes of some settings, which keep the values shown.
+    pub fn remove_keyframes_of(&mut self, ids: &[ClipId], params: &[Param]) {
+        self.edit_clips_at("Removed keyframes", ids, |clip, t| {
+            for param in params {
+                clip.remove_keyframes(*param, t);
+            }
+        });
+    }
+
+    /// Removes the keyframes of all settings, of the selected clips or of the
+    /// whole project.
+    pub fn remove_all_keyframes(&mut self, everywhere: bool) {
+        let clips = self.project.tracks.iter().flat_map(|t| &t.clips);
+        let ids: Vec<ClipId> = clips
+            .filter(|c| everywhere || self.selected_clips.contains(&c.id))
+            .filter(|c| !c.keyframes.is_empty())
+            .map(|c| c.id)
+            .collect();
+        if ids.is_empty() {
+            self.status = "There are no keyframes to remove".into();
+            return;
+        }
+        self.edit_clips_at("Removed all keyframes", &ids, Clip::remove_all_keyframes);
     }
 
     /// The clips that play the sound of the selected ones: a video whose audio
@@ -376,11 +493,13 @@ impl EditorState {
     pub fn set_clip_volume(&mut self, ids: &[ClipId], db: f64) -> bool {
         let db = db.clamp(MIN_GAIN_DB, MAX_GAIN_DB);
         let mut changed = false;
+        let near = self.keyframe_tolerance();
         for &id in ids {
             if let Some((t, c)) = self.project.locate(id) {
-                let gain = &mut self.project.tracks[t].clips[c].gain_db;
-                changed |= *gain != db;
-                *gain = db;
+                let at = self.edit_time(&self.project.tracks[t].clips[c]);
+                let clip = &mut self.project.tracks[t].clips[c];
+                changed |= clip.gain_db_at(at) != db;
+                clip.set_value_at(Param::Volume, at, db, near);
             }
         }
         self.dirty |= changed;
